@@ -338,6 +338,22 @@ pub struct RetrievalBenchReport {
     pub mean_scan_ms: f64,
     pub mvecs_per_sec: f64,
     pub encode_ms: f64,
+    /// Stage timer: QueryPlan build (ms/q mean). Maps to `query_embed_ms` when
+    /// the bench feeds precomputed embeddings (plan-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_plan_ms: Option<f64>,
+    /// Stage timer: exact-IP shortlist rerank (ms/q mean).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_exact_rerank_ms: Option<f64>,
+    /// CS prune keep-rates (fraction of active vectors surviving each stage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_prefix: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_s1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_s4bud: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -432,6 +448,7 @@ pub fn run_retrieval_bench_params(
 /// Encoded bits are invariant to positive fold scaling, so this is a pure query-side sweep.
 ///
 /// When `out_dir` is set, each cell JSON is written immediately (crash-safe).
+/// When `collect_scan_stats` is true, prune keep-rates are recorded (parallel-safe).
 pub fn run_retrieval_sweep(
     data_dir: &Path,
     n_queries: Option<usize>,
@@ -441,6 +458,31 @@ pub fn run_retrieval_sweep(
     cs_values: &[f32],
     label_prefix: &str,
     out_dir: Option<&Path>,
+) -> Result<Vec<RetrievalBenchReport>, CorpusError> {
+    run_retrieval_sweep_ex(
+        data_dir,
+        n_queries,
+        strata,
+        shortlists,
+        w_s4_values,
+        cs_values,
+        label_prefix,
+        out_dir,
+        true,
+    )
+}
+
+/// Extended sweep with explicit keep-rate collection control.
+pub fn run_retrieval_sweep_ex(
+    data_dir: &Path,
+    n_queries: Option<usize>,
+    strata: StrataDepth,
+    shortlists: &[usize],
+    w_s4_values: &[f32],
+    cs_values: &[f32],
+    label_prefix: &str,
+    out_dir: Option<&Path>,
+    collect_scan_stats: bool,
 ) -> Result<Vec<RetrievalBenchReport>, CorpusError> {
     let data = RetrievalBenchData::load(data_dir)?;
     let dims = data.dims();
@@ -479,7 +521,7 @@ pub fn run_retrieval_sweep(
                     strata,
                     stratum4_weight: w,
                     cs_tolerance: cs,
-                    collect_scan_stats: false,
+                    collect_scan_stats,
                 };
                 let report = eval_retrieval_on_blocks(
                     &label,
@@ -535,6 +577,8 @@ fn eval_retrieval_on_blocks(
     let mut qrels_ndcg = 0.0;
     let mut qrels_n = 0usize;
     let mut scan_ms_sum = 0.0;
+    let mut plan_ms_sum = 0.0;
+    let mut exact_rerank_ms_sum = 0.0;
     let mut scan_stats = crate::scan::ScanStats::default();
     let pipe = match eden_fit {
         Some(fit) if prefix_codec == PrefixCodec::EdenProd => {
@@ -549,20 +593,34 @@ fn eval_retrieval_on_blocks(
         let truth10: HashSet<usize> = data.neighbors[qi].iter().take(10).copied().collect();
         let truth100: HashSet<usize> = data.neighbors[qi].iter().take(100).copied().collect();
 
-        let phase = pipe.scan_slab(
-            q,
-            blocks,
-            None,
-            None,
-            params.collect_scan_stats.then_some(&mut scan_stats),
-        );
-        scan_ms_sum += phase.scan_ms;
-        let ids = hit_ids(&phase.hits);
+        let t_plan = Instant::now();
+        let plan = pipe.build_plan(q);
+        let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+        plan_ms_sum += plan_ms;
+
+        let t_scan = Instant::now();
+        let hits = if params.collect_scan_stats {
+            crate::scan::scan_blocks_stats(
+                blocks,
+                &plan,
+                &cfg,
+                None,
+                None,
+                Some(&mut scan_stats),
+            )
+        } else {
+            crate::scan::scan_blocks(blocks, &plan, &cfg, None, None)
+        };
+        let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
+        scan_ms_sum += scan_ms;
+        let ids = hit_ids(&hits);
 
         let covered = truth10.iter().filter(|i| ids.contains(i)).count() as f64 / 10.0;
         coverage10 += covered;
 
+        let t_rr = Instant::now();
         let reranked = QueryPipeline::rerank_exact_rows(q, &ids, |i| data.corpus_vector(i));
+        exact_rerank_ms_sum += t_rr.elapsed().as_secs_f64() * 1000.0;
         let rerank_ids: Vec<usize> = reranked.into_iter().map(|(i, _)| i).collect();
 
         rerank10 += recall_at_k(&truth10, &rerank_ids, 10);
@@ -588,9 +646,18 @@ fn eval_retrieval_on_blocks(
     let mvecs = (n as f64 / (mean_scan_ms / 1000.0)) / 1e6;
     let qrels_denom = qrels_n.max(1) as f64;
 
-    if params.collect_scan_stats {
+    let (keep_prefix, keep_s1, keep_s4bud, pushed) = if params.collect_scan_stats {
         scan_stats.print_summary();
-    }
+        let a = scan_stats.active_vecs.max(1) as f64;
+        (
+            Some(scan_stats.after_prefix as f64 / a),
+            Some(scan_stats.after_s1 as f64 / a),
+            Some(scan_stats.after_s4_budget as f64 / a),
+            Some(scan_stats.pushed as f64 / a),
+        )
+    } else {
+        (None, None, None, None)
+    };
 
     RetrievalBenchReport {
         label: label.into(),
@@ -614,6 +681,12 @@ fn eval_retrieval_on_blocks(
         mean_scan_ms,
         mvecs_per_sec: mvecs,
         encode_ms,
+        mean_plan_ms: Some(plan_ms_sum / n_queries as f64),
+        mean_exact_rerank_ms: Some(exact_rerank_ms_sum / n_queries as f64),
+        keep_prefix,
+        keep_s1,
+        keep_s4bud,
+        pushed,
     }
 }
 
@@ -648,6 +721,23 @@ impl RetrievalBenchReport {
             "perf: encode={:.1} ms  scan={:.3} ms/q  ({:.2} Mvecs/s)",
             self.encode_ms, self.mean_scan_ms, self.mvecs_per_sec
         );
+        if let (Some(plan), Some(rr)) = (self.mean_plan_ms, self.mean_exact_rerank_ms) {
+            println!(
+                "stages: plan={:.3} ms/q  scan={:.3} ms/q  exact_rerank={:.3} ms/q",
+                plan, self.mean_scan_ms, rr
+            );
+        }
+        if let (Some(kp), Some(ks1), Some(ks4), Some(pu)) =
+            (self.keep_prefix, self.keep_s1, self.keep_s4bud, self.pushed)
+        {
+            println!(
+                "keep: prefix={:.2}%  s1={:.2}%  s4bud={:.2}%  pushed={:.2}%",
+                100.0 * kp,
+                100.0 * ks1,
+                100.0 * ks4,
+                100.0 * pu
+            );
+        }
     }
 }
 

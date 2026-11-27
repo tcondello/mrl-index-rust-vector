@@ -837,7 +837,7 @@ pub fn scan_blocks_into(
     scan_blocks_into_stats(blocks, plan, cfg, shortlist, time_lo, time_hi, None);
 }
 
-/// Like [`scan_blocks`], optionally accumulating prune counters (serial path).
+/// Like [`scan_blocks`], optionally accumulating prune counters (parallel-safe).
 pub fn scan_blocks_stats(
     blocks: &[PaxBlock64],
     plan: &QueryPlan,
@@ -865,12 +865,13 @@ fn scan_blocks_into_stats(
     }
 
     const PAR_THRESHOLD: usize = 64;
-    if cfg.numa_sharding && blocks.len() >= PAR_THRESHOLD && stats.is_none() {
+    if cfg.numa_sharding && blocks.len() >= PAR_THRESHOLD {
+        let want_stats = stats.is_some();
         let warmup = (cfg.shortlist_cand / VECTORS_PER_BLOCK + 1)
             .min(32)
             .min(blocks.len());
         for i in 0..warmup {
-            scan_block(
+            scan_block_stats(
                 &blocks[i],
                 i as u32,
                 plan,
@@ -878,20 +879,27 @@ fn scan_blocks_into_stats(
                 shortlist,
                 time_lo,
                 time_hi,
+                stats.as_deref_mut(),
             );
         }
         let rest = &blocks[warmup..];
         let shards = (rayon::current_num_threads() * 2).max(8);
         let chunk_size = rest.len().div_ceil(shards).max(16);
         let floor_tau = shortlist.threshold();
-        let partials: Vec<Shortlist> = rest
+        let partials: Vec<(Shortlist, ScanStats)> = rest
             .par_chunks(chunk_size)
             .enumerate()
             .map(|(ci, chunk)| {
                 let mut local = Shortlist::with_floor(cfg.shortlist_cand, floor_tau);
+                let mut local_stats = ScanStats::default();
                 let base_idx = (warmup + ci * chunk_size) as u32;
                 for (j, block) in chunk.iter().enumerate() {
-                    scan_block(
+                    let st = if want_stats {
+                        Some(&mut local_stats)
+                    } else {
+                        None
+                    };
+                    scan_block_stats(
                         block,
                         base_idx + j as u32,
                         plan,
@@ -899,14 +907,18 @@ fn scan_blocks_into_stats(
                         &mut local,
                         time_lo,
                         time_hi,
+                        st,
                     );
                 }
-                local
+                (local, local_stats)
             })
             .collect();
 
-        for p in &partials {
+        for (p, st) in &partials {
             shortlist.merge(p);
+            if let Some(s) = stats.as_deref_mut() {
+                s.merge(st);
+            }
         }
         return;
     }

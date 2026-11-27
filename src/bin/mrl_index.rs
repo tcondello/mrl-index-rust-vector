@@ -491,10 +491,18 @@ fn main() -> Result<()> {
                     "shortlist": report.shortlist,
                     "stratum4_weight": report.stratum4_weight,
                     "cs_tolerance": report.cs_tolerance,
+                    "cov@10": report.shortlist_coverage_at_10,
                     "reranked_R@10": report.reranked_recall_at_10,
+                    "reranked_R@100": report.reranked_recall_at_100,
                     "qrels_R@10": report.qrels_recall_at_10,
                     "qrels_nDCG@10": report.qrels_ndcg_at_10,
                     "mean_scan_ms": report.mean_scan_ms,
+                    "mean_plan_ms": report.mean_plan_ms,
+                    "mean_exact_rerank_ms": report.mean_exact_rerank_ms,
+                    "keep_prefix": report.keep_prefix,
+                    "keep_s1": report.keep_s1,
+                    "keep_s4bud": report.keep_s4bud,
+                    "pushed": report.pushed,
                 }));
             }
             let summary_path = out_dir.join("sweep_summary.json");

@@ -45,9 +45,17 @@ struct IndexManifest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryStats {
+    /// Query embedding (or plan build when embeddings are precomputed).
+    #[serde(alias = "query_embed_ms")]
     pub embed_ms: f64,
+    /// PaxBlock64 bitplane scan.
+    #[serde(alias = "paxblock64_scan_ms")]
     pub scan_ms: f64,
+    /// Passage text I/O from NVMe/mmap.
+    #[serde(alias = "passages_io_ms")]
     pub fetch_ms: f64,
+    /// JIT CPU text-embedding rerank.
+    #[serde(alias = "jit_text_rerank_ms")]
     pub rerank_ms: f64,
     pub total_ms: f64,
     pub blocks_scanned: usize,
