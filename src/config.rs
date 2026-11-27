@@ -201,6 +201,16 @@ pub struct EngineConfig {
     /// Stage-2 bits per dim (2 or 4). Ignored when disabled.
     #[serde(default = "default_stage2_bits")]
     pub stage2_bits: u8,
+    /// Opt-in Zstd-dictionary compression for `passages.bin` (default off).
+    #[serde(default)]
+    pub passages_zstd: bool,
+    /// Zstd dictionary size in bytes when `passages_zstd` (64–112 KiB typical).
+    #[serde(default = "default_passages_zstd_dict_bytes")]
+    pub passages_zstd_dict_bytes: usize,
+}
+
+fn default_passages_zstd_dict_bytes() -> usize {
+    64 * 1024
 }
 
 fn default_stage2_top_k() -> usize {
@@ -245,6 +255,8 @@ impl Default for EngineConfig {
             stage2_rerank: false,
             stage2_top_k: default_stage2_top_k(),
             stage2_bits: default_stage2_bits(),
+            passages_zstd: false,
+            passages_zstd_dict_bytes: default_passages_zstd_dict_bytes(),
         }
     }
 }
@@ -299,6 +311,14 @@ impl EngineConfig {
             }
             if self.stage2_bits != 2 && self.stage2_bits != 4 {
                 return Err("stage2_bits must be 2 or 4".into());
+            }
+        }
+        if self.passages_zstd {
+            let kib = self.passages_zstd_dict_bytes;
+            if !(32 * 1024..=128 * 1024).contains(&kib) {
+                return Err(
+                    "passages_zstd_dict_bytes must be in [32 KiB, 128 KiB]".into(),
+                );
             }
         }
         if self.use_gemma2 && self.embed_dims != 768 {

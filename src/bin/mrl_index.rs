@@ -194,6 +194,32 @@ enum Cmd {
         #[arg(long, default_value = "1.00,1.05,1.10")]
         cs: String,
     },
+    /// Exp05: Zstd-dict passages.bin disk / fetch latency / parity gate.
+    BenchPassages {
+        #[arg(long, default_value = "exp05-zstd")]
+        label: String,
+        /// Path to texts.jsonl (e.g. data/msmarco_gemma2/1m_bin/texts.jsonl).
+        #[arg(long)]
+        texts: PathBuf,
+        /// Uncompressed store directory.
+        #[arg(long, default_value = "bench_indexes/passages_raw")]
+        raw_dir: PathBuf,
+        /// Zstd-dict store directory.
+        #[arg(long, default_value = "bench_indexes/passages_zstd")]
+        zstd_dir: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = mrl_index::passage::DEFAULT_ZSTD_DICT_BYTES)]
+        dict_bytes: usize,
+        /// Zstd compression level (3 default; 6–9 for higher ratio).
+        #[arg(long, default_value_t = mrl_index::passage::DEFAULT_ZSTD_LEVEL)]
+        zstd_level: i32,
+        #[arg(long, default_value_t = 4)]
+        io_workers: usize,
+        /// Optional limit on passages (smoke).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 fn parse_strata(s: &str) -> Result<StrataDepth> {
@@ -551,6 +577,57 @@ fn main() -> Result<()> {
                 serde_json::to_string_pretty(&summary)?,
             )?;
             println!("wrote {} cells + {}", reports.len(), summary_path.display());
+        }
+        Cmd::BenchPassages {
+            label,
+            texts,
+            raw_dir,
+            zstd_dir,
+            out,
+            dict_bytes,
+            zstd_level,
+            io_workers,
+            limit,
+        } => {
+            let report = mrl_index::passage_bench::run_passage_zstd_bench_ex(
+                &label,
+                &texts,
+                &raw_dir,
+                &zstd_dir,
+                dict_bytes,
+                zstd_level,
+                io_workers,
+                limit,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            println!("=== passage zstd bench [{}] ===", report.label);
+            println!(
+                "n={}  dict={} KiB  ratio={:.2}×  (raw {:.1} MB → zstd {:.1} MB)",
+                report.n_passages,
+                report.dict_bytes as f64 / 1024.0,
+                report.compression_ratio,
+                report.raw_passages_mb,
+                report.zstd_passages_mb
+            );
+            for c in &report.cells {
+                println!(
+                    "  {:12} bin={:.1} MB  fetch128 p99={:.3} ms  fetch256 p99={:.3} ms  parity={:.1}%",
+                    c.mode,
+                    c.passages_bin_mb,
+                    c.fetch_128_p99_ms,
+                    c.fetch_256_p99_ms,
+                    c.parity_pct
+                );
+            }
+            println!(
+                "gate: {} — {}",
+                if report.gate_pass { "PASS" } else { "FAIL" },
+                report.gate_notes.join("; ")
+            );
+            if let Some(path) = out {
+                mrl_index::passage_bench::write_report(&path, &report)?;
+                println!("wrote {}", path.display());
+            }
         }
     }
     Ok(())

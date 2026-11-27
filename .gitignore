@@ -14,3 +14,9 @@ __pycache__/
 data/msmarco_gemma2/*/
 !data/msmarco_gemma2/README.md
 data/msmarco_gemma2/full_modal_salvage/
+
+# Local bench index slabs (large; rebuild via mrl-index)
+bench_indexes/
+
+# Local / generated bench result dumps (tracked milestones stay in index)
+bench_results/

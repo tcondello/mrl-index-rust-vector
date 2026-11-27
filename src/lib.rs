@@ -21,6 +21,7 @@ pub mod geometry;
 pub mod ivf;
 pub mod lowprec;
 pub mod passage;
+pub mod passage_bench;
 pub mod pipeline;
 pub mod quantize;
 pub mod retrieval_bench;
@@ -43,5 +44,7 @@ pub use pipeline::{QueryPipeline, ScanPhase};
 pub use embed::HashingEmbedder;
 pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};
 pub use gemma_embed::{Gemma2Config, Gemma2Embedder, PrefixKVCache};
-pub use passage::{OwnedPackedTokenBatch, PassageIndexEntry, PassageRecord, PassageStore};
+pub use passage::{
+    OwnedPackedTokenBatch, PassageIndexEntry, PassageManifest, PassageRecord, PassageStore,
+};
 pub use rerank::{Embedder, PackedTokenBatch, QuerySession, RerankHit, UnifiedEmbedder};
