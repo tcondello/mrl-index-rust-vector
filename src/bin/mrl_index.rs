@@ -132,6 +132,12 @@ enum Cmd {
         /// Print CS prune keep-rates (forces serial scan).
         #[arg(long, default_value_t = false)]
         scan_stats: bool,
+        /// IVF coarse lists (omit for flat scan).
+        #[arg(long)]
+        ivf_nlist: Option<usize>,
+        /// IVF probes per query (requires --ivf-nlist).
+        #[arg(long)]
+        ivf_nprobe: Option<usize>,
     },
     /// Compare fp32 / fp16 / int8 shortlist rerank parity (Step 4).
     BenchPrecisionRerank {
@@ -393,6 +399,8 @@ fn main() -> Result<()> {
             stratum4_weight,
             cs_tolerance,
             scan_stats,
+            ivf_nlist,
+            ivf_nprobe,
         } => {
             let strata = parse_strata(&strata)?;
             let params = mrl_index::retrieval_bench::RetrievalBenchParams {
@@ -401,6 +409,8 @@ fn main() -> Result<()> {
                 stratum4_weight,
                 cs_tolerance,
                 collect_scan_stats: scan_stats,
+                ivf_nlist,
+                ivf_nprobe,
             };
             let report = mrl_index::retrieval_bench::run_retrieval_bench_params(
                 &label,

@@ -18,6 +18,7 @@ pub mod encoder;
 pub mod engine;
 pub mod gemma_embed;
 pub mod geometry;
+pub mod ivf;
 pub mod lowprec;
 pub mod passage;
 pub mod pipeline;
@@ -36,6 +37,7 @@ pub use encoder::{
     QuantizeEncoder,
 };
 pub use geometry::SketchGeometry;
+pub use ivf::IvfIndex;
 pub use pipeline::{QueryPipeline, ScanPhase};
 pub use embed::HashingEmbedder;
 pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};

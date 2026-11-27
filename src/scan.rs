@@ -351,6 +351,19 @@ impl Shortlist {
         }
     }
 
+    /// Raise the rejection floor (IVF multi-slice / shared-τ probing).
+    #[inline]
+    pub fn raise_floor(&mut self, floor: f32) {
+        if floor > self.floor_tau {
+            self.floor_tau = floor;
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     #[inline]
     pub fn push(&mut self, hit: ScoredHit) {
         if hit.score < self.floor_tau {

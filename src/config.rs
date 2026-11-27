@@ -87,6 +87,10 @@ pub struct ScanConfig {
     pub numa_sharding: bool,
     /// Reserved RaBitQ confidence / z-score knob (propagated from [`EngineConfig`]).
     pub rabitq_confidence: f32,
+    #[serde(default)]
+    pub ivf_nlist: Option<usize>,
+    #[serde(default)]
+    pub ivf_nprobe: Option<usize>,
 }
 
 impl ScanConfig {
@@ -99,6 +103,8 @@ impl ScanConfig {
             temporal_filter_enable: cfg.temporal_filter_enable,
             numa_sharding: cfg.numa_sharding,
             rabitq_confidence: cfg.rabitq_confidence,
+            ivf_nlist: cfg.ivf_nlist,
+            ivf_nprobe: cfg.ivf_nprobe,
         }
     }
 
@@ -180,6 +186,12 @@ pub struct EngineConfig {
     /// Allow [`StrataDepth::L0Only`] through validate (ablation benches only).
     #[serde(default)]
     pub allow_l0_ablation: bool,
+    /// IVF coarse lists (`None` = flat scan). Typical 1024–4096 at 1M–8.8M.
+    #[serde(default)]
+    pub ivf_nlist: Option<usize>,
+    /// IVF probes per query (`None` = flat scan). Typical 8–64.
+    #[serde(default)]
+    pub ivf_nprobe: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -211,6 +223,8 @@ impl Default for EngineConfig {
             eden_seed: 1,
             mid_codec: MidCodec::Rabitq,
             allow_l0_ablation: false,
+            ivf_nlist: None,
+            ivf_nprobe: None,
         }
     }
 }
@@ -235,6 +249,20 @@ impl EngineConfig {
                 "strata_depth=L0Only is ablation-only; set allow_l0_ablation=true or use Full64b/L1Rabitq"
                     .into(),
             );
+        }
+        match (self.ivf_nlist, self.ivf_nprobe) {
+            (None, None) => {}
+            (Some(nlist), Some(nprobe)) => {
+                if !(16..=8192).contains(&nlist) {
+                    return Err("ivf_nlist must be in [16, 8192]".into());
+                }
+                if nprobe == 0 || nprobe > nlist {
+                    return Err("ivf_nprobe must be in [1, ivf_nlist]".into());
+                }
+            }
+            _ => {
+                return Err("ivf_nlist and ivf_nprobe must both be set or both omitted".into());
+            }
         }
         if self.use_gemma2 && self.embed_dims != 768 {
             return Err("use_gemma2 (--gemma2) requires embed_dims == 768".into());

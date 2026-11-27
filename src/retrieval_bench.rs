@@ -20,6 +20,7 @@ use crate::config::{EngineConfig, PrefixCodec, StrataDepth};
 use crate::corpus::CorpusError;
 use crate::eden::EdenFit;
 use crate::encoder::{encode_f32_corpus_par, EdenPrefixEncoder, QuantizeEncoder};
+use crate::ivf::{encode_ivf_packed, scan_ivf_blocks, IvfIndex};
 use crate::pipeline::{scored_hits_to_row_ids, QueryPipeline};
 use crate::scan::ScoredHit;
 
@@ -257,24 +258,60 @@ fn read_f32_matrix(path: &Path, rows: usize, dims: usize) -> Result<Vec<f32>, Co
     Ok(out)
 }
 
-fn encode_corpus_mmap(emb: &MmapF32Matrix, prefix_codec: PrefixCodec, eden_seed: u64) -> (Vec<PaxBlock64>, Option<EdenFit>) {
+fn encode_corpus_mmap(
+    emb: &MmapF32Matrix,
+    prefix_codec: PrefixCodec,
+    eden_seed: u64,
+) -> (Vec<PaxBlock64>, Option<EdenFit>) {
+    let (blocks, fit, _) = encode_corpus_mmap_ivf(emb, prefix_codec, eden_seed, None);
+    (blocks, fit)
+}
+
+fn encode_corpus_mmap_ivf(
+    emb: &MmapF32Matrix,
+    prefix_codec: PrefixCodec,
+    eden_seed: u64,
+    ivf_nlist: Option<usize>,
+) -> (Vec<PaxBlock64>, Option<EdenFit>, Option<IvfIndex>) {
     match prefix_codec {
         PrefixCodec::EdenProd => {
-            let fit = EdenFit::fit_prefix(
-                (0..emb.rows()).map(|i| emb.row(i)),
-                4,
-                eden_seed,
-            );
+            let fit = EdenFit::fit_prefix((0..emb.rows()).map(|i| emb.row(i)), 4, eden_seed);
             let enc = EdenPrefixEncoder::new(emb.dims(), fit.clone());
-            let blocks = encode_f32_corpus_par(&enc, emb.as_slice(), emb.rows(), source::DOC);
-            (blocks, Some(fit))
+            if let Some(nlist) = ivf_nlist {
+                let (blocks, ivf) = encode_ivf_packed(
+                    &enc,
+                    |i| emb.row(i),
+                    emb.rows(),
+                    nlist,
+                    eden_seed,
+                    source::DOC,
+                );
+                (blocks, Some(fit), Some(ivf))
+            } else {
+                let blocks =
+                    encode_f32_corpus_par(&enc, emb.as_slice(), emb.rows(), source::DOC);
+                (blocks, Some(fit), None)
+            }
         }
         PrefixCodec::MinMax4 => {
             let enc = QuantizeEncoder::new(emb.dims());
-            (
-                encode_f32_corpus_par(&enc, emb.as_slice(), emb.rows(), source::DOC),
-                None,
-            )
+            if let Some(nlist) = ivf_nlist {
+                let (blocks, ivf) = encode_ivf_packed(
+                    &enc,
+                    |i| emb.row(i),
+                    emb.rows(),
+                    nlist,
+                    eden_seed,
+                    source::DOC,
+                );
+                (blocks, None, Some(ivf))
+            } else {
+                (
+                    encode_f32_corpus_par(&enc, emb.as_slice(), emb.rows(), source::DOC),
+                    None,
+                    None,
+                )
+            }
         }
     }
 }
@@ -354,6 +391,14 @@ pub struct RetrievalBenchReport {
     pub keep_s4bud: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranked_recall_at_256: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ivf_nlist: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ivf_nprobe: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks_probed_frac: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -364,6 +409,8 @@ pub struct RetrievalBenchParams {
     pub cs_tolerance: f32,
     /// When true, accumulate CS prune counters (forces serial scan).
     pub collect_scan_stats: bool,
+    pub ivf_nlist: Option<usize>,
+    pub ivf_nprobe: Option<usize>,
 }
 
 impl Default for RetrievalBenchParams {
@@ -375,6 +422,8 @@ impl Default for RetrievalBenchParams {
             stratum4_weight: crate::rotate::DEFAULT_STRATUM4_WEIGHT,
             cs_tolerance: 1.0,
             collect_scan_stats: false,
+            ivf_nlist: None,
+            ivf_nprobe: None,
         }
     }
 }
@@ -422,8 +471,16 @@ pub fn run_retrieval_bench_params(
     let t_enc = Instant::now();
     let prefix_codec = EngineConfig::default().prefix_codec;
     let eden_seed = EngineConfig::default().eden_seed;
-    eprintln!("encode PaxBlocks n={n} dims={dims} prefix={prefix_codec:?} …");
-    let (blocks, eden_fit) = encode_corpus_mmap(&data.corpus_embeddings, prefix_codec, eden_seed);
+    eprintln!(
+        "encode PaxBlocks n={n} dims={dims} prefix={prefix_codec:?} ivf_nlist={:?} …",
+        params.ivf_nlist
+    );
+    let (blocks, eden_fit, ivf) = encode_corpus_mmap_ivf(
+        &data.corpus_embeddings,
+        prefix_codec,
+        eden_seed,
+        params.ivf_nlist,
+    );
     let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
     eprintln!(
         "encode done: {} blocks in {:.1} s",
@@ -441,6 +498,7 @@ pub fn run_retrieval_bench_params(
         encode_ms,
         prefix_codec,
         eden_fit.as_ref(),
+        ivf.as_ref(),
     ))
 }
 
@@ -522,6 +580,8 @@ pub fn run_retrieval_sweep_ex(
                     stratum4_weight: w,
                     cs_tolerance: cs,
                     collect_scan_stats,
+                    ivf_nlist: None,
+                    ivf_nprobe: None,
                 };
                 let report = eval_retrieval_on_blocks(
                     &label,
@@ -532,6 +592,7 @@ pub fn run_retrieval_sweep_ex(
                     encode_ms,
                     prefix_codec,
                     eden_fit.as_ref(),
+                    None,
                 );
                 report.print_summary();
                 if let Some(dir) = out_dir {
@@ -556,6 +617,7 @@ fn eval_retrieval_on_blocks(
     encode_ms: f64,
     prefix_codec: PrefixCodec,
     eden_fit: Option<&EdenFit>,
+    ivf: Option<&IvfIndex>,
 ) -> RetrievalBenchReport {
     let dims = data.dims();
     let n = data.n_corpus();
@@ -569,16 +631,20 @@ fn eval_retrieval_on_blocks(
     cfg.cs_tolerance = params.cs_tolerance;
     cfg.temporal_filter_enable = false;
     cfg.prefix_codec = prefix_codec;
+    cfg.ivf_nlist = params.ivf_nlist;
+    cfg.ivf_nprobe = params.ivf_nprobe;
 
     let mut coverage10 = 0.0;
     let mut rerank10 = 0.0;
     let mut rerank100 = 0.0;
+    let mut rerank256 = 0.0;
     let mut qrels_r10 = 0.0;
     let mut qrels_ndcg = 0.0;
     let mut qrels_n = 0usize;
     let mut scan_ms_sum = 0.0;
     let mut plan_ms_sum = 0.0;
     let mut exact_rerank_ms_sum = 0.0;
+    let mut blocks_probed_sum = 0.0;
     let mut scan_stats = crate::scan::ScanStats::default();
     let pipe = match eden_fit {
         Some(fit) if prefix_codec == PrefixCodec::EdenProd => {
@@ -592,6 +658,7 @@ fn eval_retrieval_on_blocks(
         let q = data.query_vector(qi);
         let truth10: HashSet<usize> = data.neighbors[qi].iter().take(10).copied().collect();
         let truth100: HashSet<usize> = data.neighbors[qi].iter().take(100).copied().collect();
+        let truth256: HashSet<usize> = data.neighbors[qi].iter().take(256).copied().collect();
 
         let t_plan = Instant::now();
         let plan = pipe.build_plan(q);
@@ -599,7 +666,19 @@ fn eval_retrieval_on_blocks(
         plan_ms_sum += plan_ms;
 
         let t_scan = Instant::now();
-        let hits = if params.collect_scan_stats {
+        let hits = if let (Some(ivf_idx), Some(nprobe)) = (ivf, params.ivf_nprobe) {
+            let clusters = ivf_idx.select_clusters(q, nprobe);
+            let probed: usize = clusters
+                .iter()
+                .map(|&c| {
+                    let (lo, hi) = ivf_idx.cluster_ranges[c];
+                    hi.saturating_sub(lo) as usize
+                })
+                .sum();
+            blocks_probed_sum += probed as f64;
+            scan_ivf_blocks(blocks, &plan, &cfg, ivf_idx, nprobe, q)
+        } else if params.collect_scan_stats {
+            blocks_probed_sum += blocks.len() as f64;
             crate::scan::scan_blocks_stats(
                 blocks,
                 &plan,
@@ -609,11 +688,16 @@ fn eval_retrieval_on_blocks(
                 Some(&mut scan_stats),
             )
         } else {
+            blocks_probed_sum += blocks.len() as f64;
             crate::scan::scan_blocks(blocks, &plan, &cfg, None, None)
         };
         let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
         scan_ms_sum += scan_ms;
-        let ids = hit_ids(&hits);
+        let ids = if let Some(ivf_idx) = ivf {
+            ivf_idx.remap_hits(&hits)
+        } else {
+            hit_ids(&hits)
+        };
 
         let covered = truth10.iter().filter(|i| ids.contains(i)).count() as f64 / 10.0;
         coverage10 += covered;
@@ -625,6 +709,7 @@ fn eval_retrieval_on_blocks(
 
         rerank10 += recall_at_k(&truth10, &rerank_ids, 10);
         rerank100 += recall_at_k(&truth100, &rerank_ids, 100);
+        rerank256 += recall_at_k(&truth256, &rerank_ids, 256);
 
         if let Some(rels) = data.qrels.get(&qi) {
             qrels_r10 += recall_at_k(rels, &rerank_ids, 10);
@@ -687,6 +772,10 @@ fn eval_retrieval_on_blocks(
         keep_s1,
         keep_s4bud,
         pushed,
+        reranked_recall_at_256: Some(rerank256 / n_queries as f64),
+        ivf_nlist: params.ivf_nlist,
+        ivf_nprobe: params.ivf_nprobe,
+        blocks_probed_frac: Some((blocks_probed_sum / n_queries as f64) / blocks.len().max(1) as f64),
     }
 }
 
