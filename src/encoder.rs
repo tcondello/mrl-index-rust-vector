@@ -257,14 +257,9 @@ pub fn encode_pending_embeddings_eden(
 ) -> PaxBlock64 {
     assert!(!embeddings.is_empty());
     let dims = embeddings[0].len();
-    match eden {
-        Some(fit) => EdenPrefixEncoder {
-            dims,
-            fit: Arc::new(fit.clone()),
-        }
-        .encode_block(embeddings, timestamps, sources),
-        None => QuantizeEncoder::new(dims).encode_block(embeddings, timestamps, sources),
-    }
+    // Call the quantize path directly — avoid cloning `EdenFit` into an `Arc`
+    // just to encode a single flush block.
+    encode_block_with_fit(embeddings, timestamps, sources, dims, eden)
 }
 
 #[cfg(test)]

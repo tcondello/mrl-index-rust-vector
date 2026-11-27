@@ -117,7 +117,7 @@ pub fn rerank_batch(
         })
         .collect();
 
-    hits.sort_by(|a, b| b.exact_score.partial_cmp(&a.exact_score).unwrap());
+    hits.sort_by(|a, b| b.exact_score.total_cmp(&a.exact_score));
     hits.truncate(top_k.max(1));
     hits
 }
@@ -148,7 +148,7 @@ pub fn rerank_with_query_vec(
         })
         .collect();
 
-    hits.sort_by(|a, b| b.exact_score.partial_cmp(&a.exact_score).unwrap());
+    hits.sort_by(|a, b| b.exact_score.total_cmp(&a.exact_score));
     hits.truncate(top_k.max(1));
     hits
 }

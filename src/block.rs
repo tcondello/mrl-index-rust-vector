@@ -189,11 +189,24 @@ impl PaxBlock64 {
         self.header.crc32c = crc32fast::hash(bytes);
     }
 
+    /// Verify CRC without copying the 4 KiB block.
+    ///
+    /// `crc32c` sits at byte offset 24 in [`BlockHeader`]; the stored field is
+    /// hashed as zero so encode / verify stay aligned with [`Self::recompute_crc`].
     pub fn verify_crc(&self) -> bool {
-        let mut copy = *self;
-        let expected = copy.header.crc32c;
-        copy.header.crc32c = 0;
-        crc32fast::hash(bytemuck::bytes_of(&copy)) == expected
+        const CRC_OFF: usize = 24;
+        const CRC_LEN: usize = 4;
+        debug_assert_eq!(
+            std::mem::offset_of!(BlockHeader, crc32c),
+            CRC_OFF,
+            "BlockHeader crc32c offset drifted"
+        );
+        let bytes = bytemuck::bytes_of(self);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&bytes[..CRC_OFF]);
+        hasher.update(&[0u8; CRC_LEN]);
+        hasher.update(&bytes[CRC_OFF + CRC_LEN..]);
+        hasher.finalize() == self.header.crc32c
     }
 }
 
@@ -219,5 +232,33 @@ impl VectorId {
             block: (v >> 16) as u32,
             slot: (v & 0xffff) as u16,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc_roundtrip_without_full_copy() {
+        let mut block = PaxBlock64::zeroed();
+        block.header.min_timestamp = 10;
+        block.header.max_timestamp = 20;
+        block.header.source_mask = source::DOC;
+        block.header.tombstone_mask = 0;
+        block.meta[0] = VectorMeta::from_f32(0.1, -0.2, 0.5, 128);
+        block.recompute_crc();
+        assert!(block.verify_crc());
+
+        block.header.min_timestamp = 11;
+        assert!(!block.verify_crc());
+        block.recompute_crc();
+        assert!(block.verify_crc());
+    }
+
+    #[test]
+    fn vector_id_pack_roundtrip() {
+        let id = VectorId::new(42, 7);
+        assert_eq!(VectorId::from_u64(id.as_u64()), id);
     }
 }

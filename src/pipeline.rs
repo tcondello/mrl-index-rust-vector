@@ -10,7 +10,8 @@ use crate::config::{EngineConfig, MidCodec, PrefixCodec};
 use crate::eden::EdenFit;
 use crate::embed::dot;
 use crate::scan::{
-    scan_block, scan_blocks, scan_blocks_stats, QueryPlan, ScanStats, ScoredHit, Shortlist,
+    scan_block, scan_blocks, scan_blocks_into, scan_blocks_stats, QueryPlan, ScanStats, ScoredHit,
+    Shortlist,
 };
 use crate::segment::SegmentReader;
 
@@ -111,9 +112,8 @@ impl<'a> QueryPipeline<'a> {
     ) -> usize {
         let n_blocks = reader.block_count();
         if let Some(blocks) = reader.as_slice() {
-            for hit in scan_blocks(blocks, plan, self.cfg, time_lo, time_hi) {
-                shortlist.push(hit);
-            }
+            // Scan directly into the caller's shortlist (avoids allocate → sort → re-push).
+            scan_blocks_into(blocks, plan, self.cfg, shortlist, time_lo, time_hi);
         } else {
             for i in 0..n_blocks {
                 if let Some(block) = reader.block(i) {
@@ -164,7 +164,7 @@ impl<'a> QueryPipeline<'a> {
             .copied()
             .map(|i| (i, dot(query, corpus_row(i))))
             .collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         ranked
     }
 }

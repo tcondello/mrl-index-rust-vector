@@ -117,9 +117,8 @@ impl SegmentReader {
                     owned.reserve(n);
                     for i in 0..n {
                         let start = i * BLOCK_BYTES;
-                        let block = PaxBlock64::from_bytes(&mmap[start..start + BLOCK_BYTES])
-                            .expect("aligned block")
-                            .clone();
+                        let block = *PaxBlock64::from_bytes(&mmap[start..start + BLOCK_BYTES])
+                            .expect("aligned block");
                         owned.push(block);
                     }
                     return Ok(Self {
@@ -146,9 +145,8 @@ impl SegmentReader {
                 let mut owned = Vec::with_capacity(n);
                 for i in 0..n {
                     let start = i * BLOCK_BYTES;
-                    let block = PaxBlock64::from_bytes(&buf[start..start + BLOCK_BYTES])
-                        .expect("block")
-                        .clone();
+                    let block = *PaxBlock64::from_bytes(&buf[start..start + BLOCK_BYTES])
+                        .expect("block");
                     owned.push(block);
                 }
                 Ok(Self {
@@ -221,9 +219,8 @@ impl SegmentReader {
                 self.owned.reserve(n + 1);
                 for i in 0..n {
                     let start = i * BLOCK_BYTES;
-                    let b = PaxBlock64::from_bytes(&mmap[start..start + BLOCK_BYTES])
-                        .expect("aligned block")
-                        .clone();
+                    let b = *PaxBlock64::from_bytes(&mmap[start..start + BLOCK_BYTES])
+                        .expect("aligned block");
                     self.owned.push(b);
                 }
             }

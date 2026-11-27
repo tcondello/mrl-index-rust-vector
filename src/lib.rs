@@ -3,7 +3,7 @@
 //! Architecture (v3.5):
 //! - 4 KB `PaxBlock64` macro-blocks (64 B/vec) with progressive bitplane strata
 //! - Vertical POPCNT-friendly scans + Cauchy–Schwarz pruning
-//! - Zero full-precision L2 store on disk; JIT batch rerank from `passages.jsonl`
+//! - Zero full-precision L2 store on disk; JIT batch rerank from `passages.bin`
 //! - Append-only ring buffer for 0 ms ingest visibility
 
 #![allow(clippy::needless_range_loop)]

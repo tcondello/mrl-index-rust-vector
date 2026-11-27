@@ -76,7 +76,8 @@ fn embed_one(text: &str, dims: usize) -> Vec<f32> {
 }
 
 fn tokenize(text: &str) -> Vec<String> {
-    text.to_lowercase()
+    let lower = text.to_lowercase();
+    lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -87,9 +88,13 @@ fn tokenize(text: &str) -> Vec<String> {
 ///
 /// Production swaps this for the real SentencePiece / BPE vocabulary IDs from the
 /// embedder; the demo hashing embedder uses the same tokenizer alphabet.
+///
+/// Hashes `&str` slices in place after one lowercase pass (no per-token `String`).
 pub fn tokenize_u16(text: &str) -> Vec<u16> {
-    tokenize(text)
-        .into_iter()
+    let lower = text.to_lowercase();
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
         .map(|tok| {
             let mut h = DefaultHasher::new();
             tok.hash(&mut h);

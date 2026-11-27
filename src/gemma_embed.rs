@@ -241,10 +241,10 @@ pub fn gemm_strided_f32(
 /// Vectorized `vForce` `gelu_tanh(gate[i]) * up[i]` in-place across L1-sized chunks.
 #[inline]
 fn gelu_tanh_chunk(gate: &mut [f32], up: &[f32]) {
-    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-    const CHUNK: usize = 2048;
     #[cfg(target_os = "macos")]
     {
+        const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+        const CHUNK: usize = 2048;
         let mut arg = [0.0f32; CHUNK];
         let mut th = [0.0f32; CHUNK];
         let mut offset = 0usize;
@@ -2395,7 +2395,7 @@ impl UnifiedEmbedder for Gemma2Embedder {
                 })
                 .collect();
 
-            stage1_scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            stage1_scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
             let keep = ((k_cand as f32 * self.cfg.stage1_keep_ratio).ceil() as usize)
                 .max(top_k * 2)
                 .min(k_cand);
@@ -2424,7 +2424,7 @@ impl UnifiedEmbedder for Gemma2Embedder {
             .map(|(orig_idx, emb)| (orig_idx, dot_768(&session.query_f32, emb)))
             .collect();
 
-        final_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        final_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         final_scores.truncate(top_k.max(1));
         final_scores
     }

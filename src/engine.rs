@@ -273,8 +273,12 @@ impl IndexEngine {
             )?
         };
 
-        let embeds = self.embedder.embed(&[text.clone()]);
-        let embedding = embeds.into_iter().next().unwrap();
+        // Borrow the owned `text` for embed — avoid a third `String` clone.
+        let embeds = self.embedder.embed(std::slice::from_ref(&text));
+        let embedding = embeds
+            .into_iter()
+            .next()
+            .expect("embedder returns one vector per input text");
 
         let pending = PendingVector::new(id, embedding, timestamp, src, text);
 
@@ -625,10 +629,9 @@ impl IndexEngine {
         drop(id_map);
 
         if !disk_pids.is_empty() {
-            if let Ok(fetched) = self.passages.fetch_many(&disk_pids) {
-                for ((pid, text), score) in fetched.into_iter().zip(disk_scores.into_iter()) {
-                    candidates.push((pid, text, score));
-                }
+            let fetched = self.passages.fetch_many(&disk_pids)?;
+            for ((pid, text), score) in fetched.into_iter().zip(disk_scores) {
+                candidates.push((pid, text, score));
             }
         }
         let fetch_ms = t_fetch.elapsed().as_secs_f64() * 1000.0;
@@ -723,9 +726,10 @@ impl IndexEngine {
         // Ring hits already have exact embeddings in memory
         let mut scored_all: Vec<(u64, f32, f32, Option<String>)> =
             Vec::with_capacity(scanned.len());
+        // Parallel arrays keep disk shortlist order (fetch_tokens_packed may reorder
+        // by LBA; we rebuild priors via a compact pid→score map only when needed).
         let mut disk_pids: Vec<u64> = Vec::with_capacity(scanned.len());
-        let mut disk_approx_map: std::collections::HashMap<u64, f32> =
-            std::collections::HashMap::with_capacity(scanned.len());
+        let mut disk_scores: Vec<f32> = Vec::with_capacity(scanned.len());
 
         for hit in &scanned {
             if hit.id.block == u32::MAX {
@@ -743,7 +747,7 @@ impl IndexEngine {
                 continue;
             }
             disk_pids.push(pid);
-            disk_approx_map.insert(pid, hit.score);
+            disk_scores.push(hit.score);
         }
         drop(ring);
         drop(id_map);
@@ -763,10 +767,16 @@ impl IndexEngine {
                 .map(|p| p.num_sequences())
                 .unwrap_or(0);
         if let Some(ref packed) = packed_tokens {
+            // `fetch_tokens_packed` may reorder by disk offset; rebuild priors by pid.
+            let prior_by_pid: std::collections::HashMap<u64, f32> = disk_pids
+                .iter()
+                .copied()
+                .zip(disk_scores.iter().copied())
+                .collect();
             let prior_scores: Vec<f32> = packed
                 .ids
                 .iter()
-                .map(|pid| disk_approx_map.get(pid).copied().unwrap_or(0.0))
+                .map(|pid| prior_by_pid.get(pid).copied().unwrap_or(0.0))
                 .collect();
             let exact_scores = u_embed.score_shortlist_packed(
                 &session,
@@ -782,9 +792,7 @@ impl IndexEngine {
         }
 
         scored_all.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         });
         scored_all.truncate(self.config.final_top_k);
 

@@ -113,7 +113,7 @@ impl RingBuffer {
             .enumerate()
             .map(|(i, p)| (i, dot(&p.embedding, query), p))
             .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored.truncate(top_k);
         scored
     }

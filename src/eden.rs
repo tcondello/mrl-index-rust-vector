@@ -56,7 +56,7 @@ pub fn lloyd_max_normal(bits: u8) -> &'static [f32] {
 
 #[inline]
 pub fn nearest_centroid(codebook: &[f32], z: f32) -> usize {
-    match codebook.binary_search_by(|c| c.partial_cmp(&z).unwrap()) {
+    match codebook.binary_search_by(|c| c.total_cmp(&z)) {
         Ok(i) => i,
         Err(0) => 0,
         Err(i) if i >= codebook.len() => codebook.len() - 1,

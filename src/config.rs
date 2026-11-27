@@ -8,10 +8,15 @@ use crate::geometry::SketchGeometry;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PrefixCodec {
-    /// Per-vector affine min–max on raw prefix coords (production default).
+    /// Per-vector affine min–max on raw prefix coords.
+    ///
+    /// Kept as the **serde** default so older `manifest.json` files that omit
+    /// `prefix_codec` keep historical min–max bits. New indexes via
+    /// [`EngineConfig::default`] use [`Self::EdenProd`].
     #[default]
     MinMax4,
     /// EDEN-prod: center → normalize → structured Hadamard → Lloyd–Max (unbiased).
+    /// Production default for newly created indexes.
     EdenProd,
 }
 

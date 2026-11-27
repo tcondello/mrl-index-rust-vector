@@ -388,13 +388,18 @@ impl Shortlist {
     }
 
     pub fn into_sorted(mut self) -> Vec<ScoredHit> {
+        // `total_cmp` is NaN-safe (unlike `partial_cmp(...).unwrap()`).
         self.heap
-            .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+            .sort_by(|a, b| b.score.total_cmp(&a.score));
         self.heap
     }
 
     pub fn len(&self) -> usize {
         self.heap.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.heap.is_empty()
     }
 }
 
@@ -809,6 +814,21 @@ pub fn scan_blocks(
     scan_blocks_stats(blocks, plan, cfg, time_lo, time_hi, None)
 }
 
+/// Fill an existing [`Shortlist`] from a contiguous block slab (no intermediate `Vec`).
+///
+/// Prefer this over [`scan_blocks`] when the caller already owns a shortlist
+/// (e.g. [`crate::pipeline::QueryPipeline::scan_segments_into`]).
+pub fn scan_blocks_into(
+    blocks: &[PaxBlock64],
+    plan: &QueryPlan,
+    cfg: &EngineConfig,
+    shortlist: &mut Shortlist,
+    time_lo: Option<u32>,
+    time_hi: Option<u32>,
+) {
+    scan_blocks_into_stats(blocks, plan, cfg, shortlist, time_lo, time_hi, None);
+}
+
 /// Like [`scan_blocks`], optionally accumulating prune counters (serial path).
 pub fn scan_blocks_stats(
     blocks: &[PaxBlock64],
@@ -816,11 +836,24 @@ pub fn scan_blocks_stats(
     cfg: &EngineConfig,
     time_lo: Option<u32>,
     time_hi: Option<u32>,
-    mut stats: Option<&mut ScanStats>,
+    stats: Option<&mut ScanStats>,
 ) -> Vec<ScoredHit> {
     let mut shortlist = Shortlist::new(cfg.shortlist_cand);
+    scan_blocks_into_stats(blocks, plan, cfg, &mut shortlist, time_lo, time_hi, stats);
+    shortlist.into_sorted()
+}
+
+fn scan_blocks_into_stats(
+    blocks: &[PaxBlock64],
+    plan: &QueryPlan,
+    cfg: &EngineConfig,
+    shortlist: &mut Shortlist,
+    time_lo: Option<u32>,
+    time_hi: Option<u32>,
+    mut stats: Option<&mut ScanStats>,
+) {
     if blocks.is_empty() {
-        return Vec::new();
+        return;
     }
 
     const PAR_THRESHOLD: usize = 64;
@@ -834,14 +867,14 @@ pub fn scan_blocks_stats(
                 i as u32,
                 plan,
                 cfg,
-                &mut shortlist,
+                shortlist,
                 time_lo,
                 time_hi,
             );
         }
         let rest = &blocks[warmup..];
         let shards = (rayon::current_num_threads() * 2).max(8);
-        let chunk_size = ((rest.len() + shards - 1) / shards).max(16);
+        let chunk_size = rest.len().div_ceil(shards).max(16);
         let floor_tau = shortlist.threshold();
         let partials: Vec<Shortlist> = rest
             .par_chunks(chunk_size)
@@ -867,7 +900,7 @@ pub fn scan_blocks_stats(
         for p in &partials {
             shortlist.merge(p);
         }
-        return shortlist.into_sorted();
+        return;
     }
 
     for (i, block) in blocks.iter().enumerate() {
@@ -876,13 +909,12 @@ pub fn scan_blocks_stats(
             i as u32,
             plan,
             cfg,
-            &mut shortlist,
+            shortlist,
             time_lo,
             time_hi,
             stats.as_deref_mut(),
         );
     }
-    shortlist.into_sorted()
 }
 
 #[cfg(test)]
@@ -1005,6 +1037,28 @@ mod tests {
         assert!(plan.q_mid_norm > 0.0);
         assert!(plan.q_tail_norm > 0.0);
         assert_eq!(plan.q_after_s1, plan.q_tail_norm);
+    }
+
+    #[test]
+    fn scan_blocks_into_matches_scan_blocks() {
+        let dims = 768;
+        let (block, rows) = synth_block(11, 64, dims);
+        let plan = QueryPlan::from_query(&rows[1], dims);
+        let mut cfg = EngineConfig::default();
+        cfg.embed_dims = dims;
+        cfg.shortlist_cand = 16;
+        cfg.numa_sharding = false;
+
+        let direct = scan_blocks(&[block], &plan, &cfg, None, None);
+        let mut shortlist = Shortlist::new(cfg.shortlist_cand);
+        scan_blocks_into(&[block], &plan, &cfg, &mut shortlist, None, None);
+        let via_into = shortlist.into_sorted();
+        assert_eq!(direct.len(), via_into.len());
+        for (a, b) in direct.iter().zip(via_into.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.score.to_bits(), b.score.to_bits());
+        }
+        assert!(!via_into.is_empty() || cfg.shortlist_cand == 0);
     }
 
     #[test]
