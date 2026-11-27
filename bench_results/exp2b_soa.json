@@ -1,0 +1,32 @@
+{
+  "experiment": "exp/02b-block-soa-hugepages",
+  "git_commit": "9898fd5c2e4501741466a9c57f7fda9fd12bf6e2",
+  "changes": [
+    "BlockMetaSoA",
+    "MID_RATIO_LUT",
+    "RHO_LUT",
+    "contiguous_prefix_planes",
+    "MmapHugepage",
+    "_mm_prefetch"
+  ],
+  "sl256_full": {
+    "r10": 0.8836962750716261,
+    "r100": 0.5396189111747858,
+    "mean_scan_ms": 23.31344494283661,
+    "baseline_exp0_scan_ms": 21.126,
+    "delta_pct": -10.354278816797356
+  },
+  "gate": {
+    "name": "exp2b_soa_hugepages",
+    "required": "additional scan reduction vs prior with unchanged R@10/R@100",
+    "quality_parity": true,
+    "decision": "REGRESS_ARCHIVE",
+    "reason": "sl256 scan 23.31 ms vs exp0 21.13 ms (+10.3%); SoA per-vector access + layout change regresses without F16C batch kernel. Quality identical (R@10=0.8837).",
+    "recorded_at_utc": "2026-11-27T09:21:47.170113+00:00"
+  },
+  "host": {
+    "cpus": 4,
+    "rayon_num_threads": 4,
+    "cache": "warm OS page cache"
+  }
+}
