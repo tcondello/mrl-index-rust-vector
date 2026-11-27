@@ -1,0 +1,73 @@
+{
+  "experiment": "exp/04-nvme-stage2-rerank",
+  "branch": "cursor/exp-04-nvme-stage2-rerank-9e69",
+  "stage2": {
+    "bits": 4,
+    "bytes_per_vec": 386,
+    "total_mb_1m": 368.11834716796875,
+    "ordering": "corpus_row",
+    "opt_in_default": false
+  },
+  "baselines_remeasured_np128": {
+    "sl128": {
+      "r10": 0.8214183381088789,
+      "r100": 0.41932378223495836,
+      "scan_ms": 3.246500115759317
+    },
+    "sl256": {
+      "r10": 0.8758022922636041,
+      "r100": 0.5473151862464176,
+      "scan_ms": 3.404568008166169
+    },
+    "sl1024": {
+      "r10": 0.9408166189111634,
+      "r100": 0.7660931232091626,
+      "scan_ms": 4.218799287392545
+    }
+  },
+  "milestone_exp3c_baselines": {
+    "sl256": {
+      "r10": 0.876,
+      "r100": 0.547,
+      "scan_ms": 3.44
+    },
+    "sl1024": {
+      "r10": 0.941,
+      "r100": 0.766,
+      "scan_ms": 4.4
+    }
+  },
+  "cells": [
+    {
+      "mode": "IVF768+Stage2",
+      "output_funnel": 128,
+      "shortlist": 1024,
+      "r10": 0.940716332378212,
+      "r100": 0.7220630372492821,
+      "scan_ms": 4.270870645988542,
+      "stage2_ms": 0.6657994286532948,
+      "total_ms": 4.936670074641837
+    },
+    {
+      "mode": "IVF768+Stage2",
+      "output_funnel": 256,
+      "shortlist": 1024,
+      "r10": 0.9408166189111634,
+      "r100": 0.7643452722062973,
+      "scan_ms": 4.254980636389676,
+      "stage2_ms": 0.6597136637535824,
+      "total_ms": 4.914694300143259
+    }
+  ],
+  "gate": {
+    "rule": "PASS if sl1024\u2192Stage2(128) R@10\u22650.930 AND stage2_ms\u22642.5 AND scan+stage2\u22647.0",
+    "r10": 0.940716332378212,
+    "retain_pct_of_sl1024": 99.98934048028748,
+    "stage2_ms": 0.6657994286532948,
+    "total_ms": 4.936670074641837,
+    "status": "PASS"
+  },
+  "tests": "cargo test --release --lib: 39 passed",
+  "status": "AWAITING_INSTRUCTIONS",
+  "no_merge": true
+}

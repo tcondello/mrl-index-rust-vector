@@ -25,6 +25,7 @@ use crate::ivf::{
 };
 use crate::pipeline::{scored_hits_to_row_ids, QueryPipeline};
 use crate::scan::ScoredHit;
+use crate::stage2::{Stage2Bits, Stage2Store};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RetrievalManifest {
@@ -410,6 +411,15 @@ pub struct RetrievalBenchReport {
     pub mean_centroid_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ivf_cluster_dims: Option<usize>,
+    /// Mean Stage-2 quantized refine time (ms/q).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_stage2_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage2_top_k: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage2_bits: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage2_bytes_per_vec: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -424,6 +434,10 @@ pub struct RetrievalBenchParams {
     pub ivf_nprobe: Option<usize>,
     /// IVF k-means / scoring dimensionality (`None` → full embed dims when IVF on).
     pub ivf_cluster_dims: Option<usize>,
+    /// Opt-in Stage-2 refine after shortlist.
+    pub stage2_rerank: bool,
+    pub stage2_top_k: usize,
+    pub stage2_bits: u8,
 }
 
 impl Default for RetrievalBenchParams {
@@ -438,6 +452,9 @@ impl Default for RetrievalBenchParams {
             ivf_nlist: None,
             ivf_nprobe: None,
             ivf_cluster_dims: None,
+            stage2_rerank: false,
+            stage2_top_k: 128,
+            stage2_bits: 4,
         }
     }
 }
@@ -475,20 +492,24 @@ pub fn run_retrieval_bench_params(
     n_queries: Option<usize>,
     params: RetrievalBenchParams,
 ) -> Result<RetrievalBenchReport, CorpusError> {
-    run_retrieval_bench_params_ex(label, data_dir, n_queries, params, None)
+    run_retrieval_bench_params_ex(label, data_dir, n_queries, params, None, None)
 }
 
-/// Like [`run_retrieval_bench_params`], with optional IVF index cache directory.
+/// Like [`run_retrieval_bench_params`], with optional IVF / Stage-2 cache paths.
 ///
 /// When `ivf_index_dir` is set and contains a valid `blocks.bin` + `ivf.json`
 /// matching the requested `ivf_nlist` / `ivf_cluster_dims`, the index is loaded
 /// instead of rebuilt. Otherwise the index is built and persisted there.
+///
+/// When `params.stage2_rerank` is set, `stage2_path` (or `ivf_index_dir/stage2.bin`)
+/// is opened or built from the corpus embeddings.
 pub fn run_retrieval_bench_params_ex(
     label: &str,
     data_dir: &Path,
     n_queries: Option<usize>,
     params: RetrievalBenchParams,
     ivf_index_dir: Option<&Path>,
+    stage2_path: Option<&Path>,
 ) -> Result<RetrievalBenchReport, CorpusError> {
     let data = RetrievalBenchData::load(data_dir)?;
     let dims = data.dims();
@@ -606,6 +627,66 @@ pub fn run_retrieval_bench_params_ex(
         (blocks, eden_fit, ivf, encode_ms)
     };
 
+    let stage2 = if params.stage2_rerank {
+        let bits = Stage2Bits::from_u8(params.stage2_bits).ok_or_else(|| {
+            CorpusError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("stage2_bits must be 2 or 4, got {}", params.stage2_bits),
+            ))
+        })?;
+        let path_buf = stage2_path
+            .map(Path::to_path_buf)
+            .or_else(|| ivf_index_dir.map(|d| d.join("stage2.bin")))
+            .ok_or_else(|| {
+                CorpusError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "stage2_rerank requires --stage2-path or --ivf-index-dir",
+                ))
+            })?;
+        let store = match Stage2Store::open(&path_buf) {
+            Ok(s)
+                if s.meta().n == n
+                    && s.meta().dims == dims
+                    && s.meta().bits == bits =>
+            {
+                eprintln!(
+                    "loaded Stage-2 from {} (n={}, bits={:?}, {} B/vec)",
+                    path_buf.display(),
+                    s.meta().n,
+                    s.meta().bits,
+                    s.bytes_per_vec()
+                );
+                s
+            }
+            Ok(_) | Err(_) => {
+                eprintln!(
+                    "building Stage-2 ({bits:?}) → {} …",
+                    path_buf.display()
+                );
+                data.corpus_embeddings.advise_sequential();
+                let t0 = Instant::now();
+                let s = Stage2Store::build_from_f32(
+                    &path_buf,
+                    |i| data.corpus_embeddings.row(i),
+                    n,
+                    dims,
+                    bits,
+                )
+                .map_err(CorpusError::Io)?;
+                eprintln!(
+                    "Stage-2 built in {:.1}s ({} B/vec)",
+                    t0.elapsed().as_secs_f64(),
+                    s.bytes_per_vec()
+                );
+                data.corpus_embeddings.advise_random();
+                s
+            }
+        };
+        Some(store)
+    } else {
+        None
+    };
+
     Ok(eval_retrieval_on_blocks(
         label,
         &data,
@@ -616,6 +697,7 @@ pub fn run_retrieval_bench_params_ex(
         prefix_codec,
         eden_fit.as_ref(),
         ivf.as_ref(),
+        stage2.as_ref(),
     ))
 }
 
@@ -700,6 +782,9 @@ pub fn run_retrieval_sweep_ex(
                     ivf_nlist: None,
                     ivf_nprobe: None,
                     ivf_cluster_dims: None,
+                    stage2_rerank: false,
+                    stage2_top_k: 128,
+                    stage2_bits: 4,
                 };
                 let report = eval_retrieval_on_blocks(
                     &label,
@@ -710,6 +795,7 @@ pub fn run_retrieval_sweep_ex(
                     encode_ms,
                     prefix_codec,
                     eden_fit.as_ref(),
+                    None,
                     None,
                 );
                 report.print_summary();
@@ -736,6 +822,7 @@ fn eval_retrieval_on_blocks(
     prefix_codec: PrefixCodec,
     eden_fit: Option<&EdenFit>,
     ivf: Option<&IvfIndex>,
+    stage2: Option<&Stage2Store>,
 ) -> RetrievalBenchReport {
     let dims = data.dims();
     let n = data.n_corpus();
@@ -751,6 +838,9 @@ fn eval_retrieval_on_blocks(
     cfg.prefix_codec = prefix_codec;
     cfg.ivf_nlist = params.ivf_nlist;
     cfg.ivf_nprobe = params.ivf_nprobe;
+    cfg.stage2_rerank = params.stage2_rerank && stage2.is_some();
+    cfg.stage2_top_k = params.stage2_top_k;
+    cfg.stage2_bits = params.stage2_bits;
 
     let mut coverage10 = 0.0;
     let mut rerank10 = 0.0;
@@ -763,6 +853,7 @@ fn eval_retrieval_on_blocks(
     let mut plan_ms_sum = 0.0;
     let mut exact_rerank_ms_sum = 0.0;
     let mut centroid_ms_sum = 0.0;
+    let mut stage2_ms_sum = 0.0;
     let mut blocks_probed_sum = 0.0;
     let mut scan_stats = crate::scan::ScanStats::default();
     let pipe = match eden_fit {
@@ -813,7 +904,7 @@ fn eval_retrieval_on_blocks(
         };
         let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
         scan_ms_sum += scan_ms;
-        let ids = if let Some(ivf_idx) = ivf {
+        let mut ids = if let Some(ivf_idx) = ivf {
             ivf_idx.remap_hits(&hits)
         } else {
             hit_ids(&hits)
@@ -821,6 +912,13 @@ fn eval_retrieval_on_blocks(
 
         let covered = truth10.iter().filter(|i| ids.contains(i)).count() as f64 / 10.0;
         coverage10 += covered;
+
+        if let Some(s2) = stage2 {
+            let t_s2 = Instant::now();
+            let top = s2.rerank_top_k(q, &ids, params.stage2_top_k);
+            stage2_ms_sum += t_s2.elapsed().as_secs_f64() * 1000.0;
+            ids = top.into_iter().map(|(i, _)| i).collect();
+        }
 
         let t_rr = Instant::now();
         let reranked = QueryPipeline::rerank_exact_rows(q, &ids, |i| data.corpus_vector(i));
@@ -902,6 +1000,18 @@ fn eval_retrieval_on_blocks(
             None
         },
         ivf_cluster_dims: ivf.map(|i| i.cluster_dims).or(params.ivf_cluster_dims),
+        mean_stage2_ms: if stage2.is_some() {
+            Some(stage2_ms_sum / n_queries as f64)
+        } else {
+            None
+        },
+        stage2_top_k: if stage2.is_some() {
+            Some(params.stage2_top_k)
+        } else {
+            None
+        },
+        stage2_bits: stage2.map(|s| s.meta().bits.as_u8()),
+        stage2_bytes_per_vec: stage2.map(|s| s.bytes_per_vec()),
     }
 }
 
@@ -950,6 +1060,16 @@ impl RetrievalBenchReport {
                 self.ivf_cluster_dims,
                 c,
                 self.blocks_probed_frac.unwrap_or(0.0)
+            );
+        }
+        if let Some(s2) = self.mean_stage2_ms {
+            println!(
+                "stage2: bits={:?} top_k={:?} bpv={:?} stage2={:.3} ms/q  scan+s2={:.3} ms/q",
+                self.stage2_bits,
+                self.stage2_top_k,
+                self.stage2_bytes_per_vec,
+                s2,
+                self.mean_scan_ms + s2
             );
         }
         if let (Some(kp), Some(ks1), Some(ks4), Some(pu)) =

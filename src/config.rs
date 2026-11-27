@@ -192,6 +192,23 @@ pub struct EngineConfig {
     /// IVF probes per query (`None` = flat scan). Typical 8–64.
     #[serde(default)]
     pub ivf_nprobe: Option<usize>,
+    /// Opt-in Stage-2 NVMe quantized refine (default off — base 64 B/vec unchanged).
+    #[serde(default)]
+    pub stage2_rerank: bool,
+    /// Keep top-`stage2_top_k` after Stage-2 (typical 128). Ignored when disabled.
+    #[serde(default = "default_stage2_top_k")]
+    pub stage2_top_k: usize,
+    /// Stage-2 bits per dim (2 or 4). Ignored when disabled.
+    #[serde(default = "default_stage2_bits")]
+    pub stage2_bits: u8,
+}
+
+fn default_stage2_top_k() -> usize {
+    128
+}
+
+fn default_stage2_bits() -> u8 {
+    4
 }
 
 impl Default for EngineConfig {
@@ -225,6 +242,9 @@ impl Default for EngineConfig {
             allow_l0_ablation: false,
             ivf_nlist: None,
             ivf_nprobe: None,
+            stage2_rerank: false,
+            stage2_top_k: default_stage2_top_k(),
+            stage2_bits: default_stage2_bits(),
         }
     }
 }
@@ -262,6 +282,23 @@ impl EngineConfig {
             }
             _ => {
                 return Err("ivf_nlist and ivf_nprobe must both be set or both omitted".into());
+            }
+        }
+        if self.stage2_rerank {
+            if !(2..=self.shortlist_cand).contains(&self.stage2_top_k) {
+                return Err(format!(
+                    "stage2_top_k ({}) must be in [2, shortlist_cand ({})]",
+                    self.stage2_top_k, self.shortlist_cand
+                ));
+            }
+            if self.stage2_top_k < self.final_top_k {
+                return Err(format!(
+                    "stage2_top_k ({}) must be >= final_top_k ({})",
+                    self.stage2_top_k, self.final_top_k
+                ));
+            }
+            if self.stage2_bits != 2 && self.stage2_bits != 4 {
+                return Err("stage2_bits must be 2 or 4".into());
             }
         }
         if self.use_gemma2 && self.embed_dims != 768 {

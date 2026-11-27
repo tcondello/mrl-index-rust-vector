@@ -29,6 +29,7 @@ pub mod ring;
 pub mod rotate;
 pub mod scan;
 pub mod segment;
+pub mod stage2;
 
 pub use block::{PaxBlock64, VectorId, VECTORS_PER_BLOCK, BLOCK_BYTES};
 pub use config::{EngineConfig, MidCodec, PrefixCodec, ScanConfig, SlabResidency, StrataDepth};

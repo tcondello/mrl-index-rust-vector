@@ -144,6 +144,18 @@ enum Cmd {
         /// Directory to load/save IVF slab (`blocks.bin` + `ivf.json`).
         #[arg(long)]
         ivf_index_dir: Option<PathBuf>,
+        /// Opt-in Stage-2 quantized refine after shortlist.
+        #[arg(long, default_value_t = false)]
+        stage2_rerank: bool,
+        /// Keep top-K after Stage-2 (default 128).
+        #[arg(long, default_value_t = 128)]
+        stage2_top_k: usize,
+        /// Stage-2 bits per dim (2 or 4).
+        #[arg(long, default_value_t = 4)]
+        stage2_bits: u8,
+        /// Stage-2 codes path (default: `<ivf-index-dir>/stage2.bin`).
+        #[arg(long)]
+        stage2_path: Option<PathBuf>,
     },
     /// Compare fp32 / fp16 / int8 shortlist rerank parity (Step 4).
     BenchPrecisionRerank {
@@ -409,6 +421,10 @@ fn main() -> Result<()> {
             ivf_nprobe,
             ivf_cluster_dims,
             ivf_index_dir,
+            stage2_rerank,
+            stage2_top_k,
+            stage2_bits,
+            stage2_path,
         } => {
             let strata = parse_strata(&strata)?;
             let params = mrl_index::retrieval_bench::RetrievalBenchParams {
@@ -420,6 +436,9 @@ fn main() -> Result<()> {
                 ivf_nlist,
                 ivf_nprobe,
                 ivf_cluster_dims,
+                stage2_rerank,
+                stage2_top_k,
+                stage2_bits,
             };
             let report = mrl_index::retrieval_bench::run_retrieval_bench_params_ex(
                 &label,
@@ -427,6 +446,7 @@ fn main() -> Result<()> {
                 queries,
                 params,
                 ivf_index_dir.as_deref(),
+                stage2_path.as_deref(),
             )
             .with_context(|| {
                 format!(
