@@ -1,8 +1,9 @@
 //! IVF coarse centroid routing over [`BlockHeader::coarse_cluster_id`].
 //!
-//! At ingest: CPU k-means on the MRL prefix (64-d) → pack same-cluster vectors
-//! into contiguous [`PaxBlock64`] ranges. At query: rank centroids, probe the
-//! top-`nprobe` cluster slices through the existing scan kernel.
+//! At ingest: CPU k-means on a configurable subspace (`cluster_dims`: 64-d MRL
+//! prefix or full 768-d) → pack same-cluster vectors into contiguous
+//! [`PaxBlock64`] ranges. At query: rank centroids, probe the top-`nprobe`
+//! cluster slices through the existing scan kernel.
 
 use rand::Rng;
 use rand_chacha::rand_core::SeedableRng;
@@ -10,7 +11,11 @@ use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::block::{PaxBlock64, MRL_PREFIX_DIMS, VECTORS_PER_BLOCK};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::Path;
+
+use crate::block::{PaxBlock64, BLOCK_BYTES, VECTORS_PER_BLOCK};
 use crate::config::EngineConfig;
 use crate::encoder::Encoder;
 use crate::scan::{scan_block, QueryPlan, ScoredHit, Shortlist};
@@ -35,16 +40,39 @@ impl IvfIndex {
         nprobe.clamp(1, self.nlist.max(1))
     }
 
-    /// Rank centroids by inner product with the query prefix; return top-`nprobe` ids.
+    /// Rank centroids by inner product with the query; return top-`nprobe` ids.
+    ///
+    /// Uses the full [`Self::cluster_dims`] (64-d prefix or full embed width).
     pub fn select_clusters(&self, query: &[f32], nprobe: usize) -> Vec<usize> {
-        let d = self.cluster_dims.min(query.len()).min(MRL_PREFIX_DIMS);
+        self.select_clusters_timed(query, nprobe).0
+    }
+
+    /// Like [`Self::select_clusters`], also returning wall time in milliseconds.
+    pub fn select_clusters_timed(&self, query: &[f32], nprobe: usize) -> (Vec<usize>, f64) {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let d = self.cluster_dims.min(query.len());
         let nprobe = self.nprobe_clamped(nprobe);
+        let q = &query[..d];
+        let cd = self.cluster_dims;
+        // Parallel GEMV over centroids — 1024×768 is L3-resident but serial IP is ~0.6 ms.
         let mut scores: Vec<(f32, usize)> = (0..self.nlist)
+            .into_par_iter()
             .map(|c| {
-                let base = c * self.cluster_dims;
+                let base = c * cd;
+                let cent = &self.centroids[base..base + d];
                 let mut ip = 0.0f32;
-                for i in 0..d {
-                    ip += query[i] * self.centroids[base + i];
+                let mut i = 0;
+                while i + 4 <= d {
+                    ip += q[i] * cent[i]
+                        + q[i + 1] * cent[i + 1]
+                        + q[i + 2] * cent[i + 2]
+                        + q[i + 3] * cent[i + 3];
+                    i += 4;
+                }
+                while i < d {
+                    ip += q[i] * cent[i];
+                    i += 1;
                 }
                 (ip, c)
             })
@@ -55,7 +83,8 @@ impl IvfIndex {
             scores.truncate(k);
         }
         scores.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scores.into_iter().map(|(_, c)| c).collect()
+        let ids = scores.into_iter().map(|(_, c)| c).collect();
+        (ids, t0.elapsed().as_secs_f64() * 1000.0)
     }
 
     /// Map packed scan hits back to original corpus row ids.
@@ -86,9 +115,20 @@ pub fn scan_ivf_blocks(
     query: &[f32],
 ) -> Vec<ScoredHit> {
     let clusters = ivf.select_clusters(query, nprobe);
+    scan_ivf_blocks_with_clusters(blocks, plan, cfg, ivf, &clusters)
+}
+
+/// Scan using a precomputed cluster list (avoids double centroid scoring).
+pub fn scan_ivf_blocks_with_clusters(
+    blocks: &[PaxBlock64],
+    plan: &QueryPlan,
+    cfg: &EngineConfig,
+    ivf: &IvfIndex,
+    clusters: &[usize],
+) -> Vec<ScoredHit> {
     // Gather probed absolute block indices (deduped, sorted for prefetch locality).
     let mut idxs: Vec<usize> = Vec::new();
-    for &c in &clusters {
+    for &c in clusters {
         let (lo, hi) = ivf.cluster_ranges[c];
         if lo >= hi {
             continue;
@@ -149,7 +189,11 @@ where
     F: Sync + Fn(usize) -> &'a [f32],
 {
     let nlist = nlist.clamp(1, n_rows.max(1));
-    let d = cluster_dims.min(MRL_PREFIX_DIMS);
+    let d = if n_rows == 0 {
+        cluster_dims.max(1)
+    } else {
+        cluster_dims.min(rows(0).len()).max(1)
+    };
     let sample_n = sample_n.min(n_rows).max(nlist);
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
@@ -249,18 +293,25 @@ fn nearest_centroid(row: &[f32], centroids: &[f32], nlist: usize, d: usize) -> u
 }
 
 /// Encode corpus rows packed by IVF assignment; stamp `coarse_cluster_id` + radius.
+///
+/// `cluster_dims` selects the k-means subspace (e.g. 64 = MRL prefix, 768 = full Gemma).
 pub fn encode_ivf_packed<'a, F>(
     encoder: &dyn Encoder,
     rows: F,
     n_rows: usize,
     nlist: usize,
+    cluster_dims: usize,
     seed: u64,
     default_source: u32,
 ) -> (Vec<PaxBlock64>, IvfIndex)
 where
     F: Sync + Fn(usize) -> &'a [f32],
 {
-    let d = MRL_PREFIX_DIMS;
+    let row0 = rows(0);
+    let d = cluster_dims
+        .min(row0.len())
+        .min(encoder.embed_dims())
+        .max(1);
     let sample_n = (n_rows / 8).clamp(nlist.max(4096), 65_536);
     eprintln!("IVF fit: nlist={nlist} dims={d} sample={sample_n} n_rows={n_rows} …");
     let (centroids, assign) = fit_assign_prefix(&rows, n_rows, nlist, d, sample_n, 12, seed);
@@ -328,6 +379,53 @@ where
             cluster_radius,
         },
     )
+}
+
+/// Persist IVF slab + routing table under `dir` (`blocks.bin` + `ivf.json`).
+pub fn save_ivf_index(
+    dir: impl AsRef<Path>,
+    blocks: &[PaxBlock64],
+    ivf: &IvfIndex,
+) -> std::io::Result<()> {
+    let dir = dir.as_ref();
+    fs::create_dir_all(dir)?;
+    let mut f = File::create(dir.join("blocks.bin"))?;
+    for b in blocks {
+        f.write_all(b.as_bytes())?;
+    }
+    let meta = serde_json::to_vec_pretty(ivf).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+    })?;
+    fs::write(dir.join("ivf.json"), meta)?;
+    Ok(())
+}
+
+/// Load IVF slab + routing table previously written by [`save_ivf_index`].
+pub fn load_ivf_index(
+    dir: impl AsRef<Path>,
+) -> std::io::Result<(Vec<PaxBlock64>, IvfIndex)> {
+    let dir = dir.as_ref();
+    let meta = fs::metadata(dir.join("blocks.bin"))?;
+    let size = meta.len() as usize;
+    if size % BLOCK_BYTES != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("blocks.bin size {size} not multiple of {BLOCK_BYTES}"),
+        ));
+    }
+    let n = size / BLOCK_BYTES;
+    // `PaxBlock64` is `align(4096)`; allocate typed storage then read into it
+    // (a `Vec<u8>` slice is not page-aligned, so `from_bytes` would fail).
+    let mut blocks = vec![PaxBlock64::zeroed(); n];
+    {
+        let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut blocks);
+        File::open(dir.join("blocks.bin"))?.read_exact(dst)?;
+    }
+    let meta = fs::read_to_string(dir.join("ivf.json"))?;
+    let ivf: IvfIndex = serde_json::from_str(&meta).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+    })?;
+    Ok((blocks, ivf))
 }
 
 #[cfg(test)]

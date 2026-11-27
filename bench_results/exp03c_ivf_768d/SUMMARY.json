@@ -1,0 +1,118 @@
+{
+  "experiment": "exp/03c-ivf-768d-centroids",
+  "branch": "cursor/exp-03c-ivf-768d-centroids-9e69",
+  "centroid_dim": "768-d",
+  "centroid_scoring_ms_mean": 0.1529897749522444,
+  "centroid_scoring_ms_by_cell": {
+    "np64-sl256": 0.12809643166189175,
+    "np64-sl1024": 0.17459324111747837,
+    "np128-sl256": 0.13183320315186214,
+    "np128-sl1024": 0.182548663610315,
+    "np256-sl256": 0.13459816461318044,
+    "np256-sl1024": 0.16626894555873864
+  },
+  "packing": {
+    "avg_active_per_block": 62.007812984436036,
+    "capacity": 64,
+    "total_ivf_blocks": 16127,
+    "total_flat_blocks": 15625,
+    "padding_waste_pct": 3.1127922118186935,
+    "nlist": 1024,
+    "cluster_dims": 768
+  },
+  "baseline_64d": [
+    {
+      "nprobe": 128,
+      "shortlist_cand": 256,
+      "r10": 0.822,
+      "r100": 0.513,
+      "scan_ms": 3.46
+    },
+    {
+      "nprobe": 256,
+      "shortlist_cand": 1024,
+      "r10": 0.923,
+      "r100": 0.735,
+      "scan_ms": 7.62
+    }
+  ],
+  "cells": [
+    {
+      "centroid_dim": "768-d",
+      "nprobe": 64,
+      "shortlist_cand": 256,
+      "r10": 0.8619770773638898,
+      "r100": 0.547213467048711,
+      "scan_ms": 1.9365956551575938,
+      "centroid_ms": 0.12809643166189175,
+      "blocks_probed_frac": 0.06895569070929299,
+      "n_queries": 6980
+    },
+    {
+      "centroid_dim": "768-d",
+      "nprobe": 64,
+      "shortlist_cand": 1024,
+      "r10": 0.9216332378223396,
+      "r100": 0.7599871060171826,
+      "scan_ms": 2.577082394842408,
+      "centroid_ms": 0.17459324111747837,
+      "blocks_probed_frac": 0.06895569070929299,
+      "n_queries": 6980
+    },
+    {
+      "centroid_dim": "768-d",
+      "nprobe": 128,
+      "shortlist_cand": 256,
+      "r10": 0.8758022922636041,
+      "r100": 0.5473151862464176,
+      "scan_ms": 3.4443458918338203,
+      "centroid_ms": 0.13183320315186214,
+      "blocks_probed_frac": 0.13557600549932902,
+      "n_queries": 6980
+    },
+    {
+      "centroid_dim": "768-d",
+      "nprobe": 128,
+      "shortlist_cand": 1024,
+      "r10": 0.9408166189111634,
+      "r100": 0.7660931232091626,
+      "scan_ms": 4.400382704154731,
+      "centroid_ms": 0.182548663610315,
+      "blocks_probed_frac": 0.13557600549932902,
+      "n_queries": 6980
+    },
+    {
+      "centroid_dim": "768-d",
+      "nprobe": 256,
+      "shortlist_cand": 256,
+      "r10": 0.8814756446991315,
+      "r100": 0.5446948424068783,
+      "scan_ms": 6.384098588252161,
+      "centroid_ms": 0.13459816461318044,
+      "blocks_probed_frac": 0.2659311841200301,
+      "n_queries": 6980
+    },
+    {
+      "centroid_dim": "768-d",
+      "nprobe": 256,
+      "shortlist_cand": 1024,
+      "r10": 0.9506017191976966,
+      "r100": 0.7656389684813659,
+      "scan_ms": 7.456592108595959,
+      "centroid_ms": 0.16626894555873864,
+      "blocks_probed_frac": 0.2659311841200301,
+      "n_queries": 6980
+    }
+  ],
+  "gate": {
+    "rule": "PASS if 768-d improves R@10 at nprobe=128 by \u2265+2.0pp (vs 0.822) OR (nprobe=128,sl1024 R@10\u22650.90 in <5.0ms), AND centroid_ms<0.5",
+    "delta_pp_np128_sl256": 5.380229226360411,
+    "np128_sl1024_r10": 0.9408166189111634,
+    "np128_sl1024_scan_ms": 4.400382704154731,
+    "centroid_ms_max": 0.182548663610315,
+    "status": "PASS"
+  },
+  "tests": "cargo test --release --lib: 36 passed",
+  "status": "AWAITING_INSTRUCTIONS",
+  "no_merge": true
+}

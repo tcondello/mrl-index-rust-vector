@@ -138,6 +138,12 @@ enum Cmd {
         /// IVF probes per query (requires --ivf-nlist).
         #[arg(long)]
         ivf_nprobe: Option<usize>,
+        /// IVF k-means / scoring dims (default: full embed dims, e.g. 768).
+        #[arg(long)]
+        ivf_cluster_dims: Option<usize>,
+        /// Directory to load/save IVF slab (`blocks.bin` + `ivf.json`).
+        #[arg(long)]
+        ivf_index_dir: Option<PathBuf>,
     },
     /// Compare fp32 / fp16 / int8 shortlist rerank parity (Step 4).
     BenchPrecisionRerank {
@@ -401,6 +407,8 @@ fn main() -> Result<()> {
             scan_stats,
             ivf_nlist,
             ivf_nprobe,
+            ivf_cluster_dims,
+            ivf_index_dir,
         } => {
             let strata = parse_strata(&strata)?;
             let params = mrl_index::retrieval_bench::RetrievalBenchParams {
@@ -411,12 +419,14 @@ fn main() -> Result<()> {
                 collect_scan_stats: scan_stats,
                 ivf_nlist,
                 ivf_nprobe,
+                ivf_cluster_dims,
             };
-            let report = mrl_index::retrieval_bench::run_retrieval_bench_params(
+            let report = mrl_index::retrieval_bench::run_retrieval_bench_params_ex(
                 &label,
                 &data,
                 queries,
                 params,
+                ivf_index_dir.as_deref(),
             )
             .with_context(|| {
                 format!(

@@ -20,7 +20,9 @@ use crate::config::{EngineConfig, PrefixCodec, StrataDepth};
 use crate::corpus::CorpusError;
 use crate::eden::EdenFit;
 use crate::encoder::{encode_f32_corpus_par, EdenPrefixEncoder, QuantizeEncoder};
-use crate::ivf::{encode_ivf_packed, scan_ivf_blocks, IvfIndex};
+use crate::ivf::{
+    encode_ivf_packed, load_ivf_index, save_ivf_index, scan_ivf_blocks_with_clusters, IvfIndex,
+};
 use crate::pipeline::{scored_hits_to_row_ids, QueryPipeline};
 use crate::scan::ScoredHit;
 
@@ -263,7 +265,7 @@ fn encode_corpus_mmap(
     prefix_codec: PrefixCodec,
     eden_seed: u64,
 ) -> (Vec<PaxBlock64>, Option<EdenFit>) {
-    let (blocks, fit, _) = encode_corpus_mmap_ivf(emb, prefix_codec, eden_seed, None);
+    let (blocks, fit, _) = encode_corpus_mmap_ivf(emb, prefix_codec, eden_seed, None, None);
     (blocks, fit)
 }
 
@@ -272,7 +274,9 @@ fn encode_corpus_mmap_ivf(
     prefix_codec: PrefixCodec,
     eden_seed: u64,
     ivf_nlist: Option<usize>,
+    ivf_cluster_dims: Option<usize>,
 ) -> (Vec<PaxBlock64>, Option<EdenFit>, Option<IvfIndex>) {
+    let cluster_dims = ivf_cluster_dims.unwrap_or(emb.dims());
     match prefix_codec {
         PrefixCodec::EdenProd => {
             let fit = EdenFit::fit_prefix((0..emb.rows()).map(|i| emb.row(i)), 4, eden_seed);
@@ -283,6 +287,7 @@ fn encode_corpus_mmap_ivf(
                     |i| emb.row(i),
                     emb.rows(),
                     nlist,
+                    cluster_dims,
                     eden_seed,
                     source::DOC,
                 );
@@ -301,6 +306,7 @@ fn encode_corpus_mmap_ivf(
                     |i| emb.row(i),
                     emb.rows(),
                     nlist,
+                    cluster_dims,
                     eden_seed,
                     source::DOC,
                 );
@@ -399,6 +405,11 @@ pub struct RetrievalBenchReport {
     pub ivf_nprobe: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks_probed_frac: Option<f64>,
+    /// Mean IVF centroid-scoring time (ms/q); separate from bitplane `mean_scan_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_centroid_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ivf_cluster_dims: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -411,6 +422,8 @@ pub struct RetrievalBenchParams {
     pub collect_scan_stats: bool,
     pub ivf_nlist: Option<usize>,
     pub ivf_nprobe: Option<usize>,
+    /// IVF k-means / scoring dimensionality (`None` → full embed dims when IVF on).
+    pub ivf_cluster_dims: Option<usize>,
 }
 
 impl Default for RetrievalBenchParams {
@@ -424,6 +437,7 @@ impl Default for RetrievalBenchParams {
             collect_scan_stats: false,
             ivf_nlist: None,
             ivf_nprobe: None,
+            ivf_cluster_dims: None,
         }
     }
 }
@@ -461,33 +475,136 @@ pub fn run_retrieval_bench_params(
     n_queries: Option<usize>,
     params: RetrievalBenchParams,
 ) -> Result<RetrievalBenchReport, CorpusError> {
+    run_retrieval_bench_params_ex(label, data_dir, n_queries, params, None)
+}
+
+/// Like [`run_retrieval_bench_params`], with optional IVF index cache directory.
+///
+/// When `ivf_index_dir` is set and contains a valid `blocks.bin` + `ivf.json`
+/// matching the requested `ivf_nlist` / `ivf_cluster_dims`, the index is loaded
+/// instead of rebuilt. Otherwise the index is built and persisted there.
+pub fn run_retrieval_bench_params_ex(
+    label: &str,
+    data_dir: &Path,
+    n_queries: Option<usize>,
+    params: RetrievalBenchParams,
+    ivf_index_dir: Option<&Path>,
+) -> Result<RetrievalBenchReport, CorpusError> {
     let data = RetrievalBenchData::load(data_dir)?;
     let dims = data.dims();
     let n = data.n_corpus();
     let q_total = data.n_queries();
     let n_queries = n_queries.unwrap_or(q_total).min(q_total);
 
-    data.corpus_embeddings.advise_sequential();
-    let t_enc = Instant::now();
     let prefix_codec = EngineConfig::default().prefix_codec;
     let eden_seed = EngineConfig::default().eden_seed;
-    eprintln!(
-        "encode PaxBlocks n={n} dims={dims} prefix={prefix_codec:?} ivf_nlist={:?} …",
-        params.ivf_nlist
-    );
-    let (blocks, eden_fit, ivf) = encode_corpus_mmap_ivf(
-        &data.corpus_embeddings,
-        prefix_codec,
-        eden_seed,
-        params.ivf_nlist,
-    );
-    let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-    eprintln!(
-        "encode done: {} blocks in {:.1} s",
-        blocks.len(),
-        encode_ms / 1000.0
-    );
-    data.corpus_embeddings.advise_random();
+    let cluster_dims = params.ivf_cluster_dims.unwrap_or(dims);
+
+    let rebuild_and_save = |dir: &Path, nlist: usize| {
+        data.corpus_embeddings.advise_sequential();
+        let t_enc = Instant::now();
+        eprintln!(
+            "encode PaxBlocks n={n} dims={dims} prefix={prefix_codec:?} ivf_nlist={nlist:?} cluster_dims={cluster_dims} → {} …",
+            dir.display()
+        );
+        let (blocks, eden_fit, ivf) = encode_corpus_mmap_ivf(
+            &data.corpus_embeddings,
+            prefix_codec,
+            eden_seed,
+            Some(nlist),
+            Some(cluster_dims),
+        );
+        let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        if let Some(ref ivf_idx) = ivf {
+            if let Err(e) = save_ivf_index(dir, &blocks, ivf_idx) {
+                eprintln!("warn: failed to save IVF index to {}: {e}", dir.display());
+            } else {
+                eprintln!("saved IVF index to {}", dir.display());
+            }
+        }
+        if let Some(ref fit) = eden_fit {
+            if let Ok(s) = serde_json::to_string(fit) {
+                let _ = std::fs::write(dir.join("eden_fit.json"), s);
+            }
+        }
+        data.corpus_embeddings.advise_random();
+        (blocks, eden_fit, ivf, encode_ms)
+    };
+
+    let (blocks, eden_fit, ivf, encode_ms) = if let (Some(dir), Some(nlist)) =
+        (ivf_index_dir, params.ivf_nlist)
+    {
+        match load_ivf_index(dir) {
+            Ok((blocks, ivf))
+                if ivf.nlist == nlist && ivf.cluster_dims == cluster_dims =>
+            {
+                eprintln!(
+                    "loaded IVF index from {} ({} blocks, nlist={}, dims={})",
+                    dir.display(),
+                    blocks.len(),
+                    ivf.nlist,
+                    ivf.cluster_dims
+                );
+                let fit = match prefix_codec {
+                    PrefixCodec::EdenProd => {
+                        let eden_path = dir.join("eden_fit.json");
+                        match std::fs::read_to_string(&eden_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<EdenFit>(&s).ok())
+                        {
+                            Some(fit) => Some(fit),
+                            None => {
+                                eprintln!("re-fitting EdenProd (no eden_fit.json cache) …");
+                                Some(EdenFit::fit_prefix(
+                                    (0..data.corpus_embeddings.rows())
+                                        .map(|i| data.corpus_embeddings.row(i)),
+                                    4,
+                                    eden_seed,
+                                ))
+                            }
+                        }
+                    }
+                    PrefixCodec::MinMax4 => None,
+                };
+                (blocks, fit, Some(ivf), 0.0)
+            }
+            Ok((_, ivf)) => {
+                eprintln!(
+                    "IVF cache mismatch at {} (have nlist={} dims={}, want nlist={nlist} dims={cluster_dims}); rebuilding …",
+                    dir.display(),
+                    ivf.nlist,
+                    ivf.cluster_dims
+                );
+                rebuild_and_save(dir, nlist)
+            }
+            Err(e) => {
+                eprintln!("IVF cache load failed ({}): {e}; rebuilding …", dir.display());
+                rebuild_and_save(dir, nlist)
+            }
+        }
+    } else {
+        data.corpus_embeddings.advise_sequential();
+        let t_enc = Instant::now();
+        eprintln!(
+            "encode PaxBlocks n={n} dims={dims} prefix={prefix_codec:?} ivf_nlist={:?} cluster_dims={cluster_dims} …",
+            params.ivf_nlist
+        );
+        let (blocks, eden_fit, ivf) = encode_corpus_mmap_ivf(
+            &data.corpus_embeddings,
+            prefix_codec,
+            eden_seed,
+            params.ivf_nlist,
+            Some(cluster_dims),
+        );
+        let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "encode done: {} blocks in {:.1} s",
+            blocks.len(),
+            encode_ms / 1000.0
+        );
+        data.corpus_embeddings.advise_random();
+        (blocks, eden_fit, ivf, encode_ms)
+    };
 
     Ok(eval_retrieval_on_blocks(
         label,
@@ -582,6 +699,7 @@ pub fn run_retrieval_sweep_ex(
                     collect_scan_stats,
                     ivf_nlist: None,
                     ivf_nprobe: None,
+                    ivf_cluster_dims: None,
                 };
                 let report = eval_retrieval_on_blocks(
                     &label,
@@ -644,6 +762,7 @@ fn eval_retrieval_on_blocks(
     let mut scan_ms_sum = 0.0;
     let mut plan_ms_sum = 0.0;
     let mut exact_rerank_ms_sum = 0.0;
+    let mut centroid_ms_sum = 0.0;
     let mut blocks_probed_sum = 0.0;
     let mut scan_stats = crate::scan::ScanStats::default();
     let pipe = match eden_fit {
@@ -667,7 +786,8 @@ fn eval_retrieval_on_blocks(
 
         let t_scan = Instant::now();
         let hits = if let (Some(ivf_idx), Some(nprobe)) = (ivf, params.ivf_nprobe) {
-            let clusters = ivf_idx.select_clusters(q, nprobe);
+            let (clusters, centroid_ms) = ivf_idx.select_clusters_timed(q, nprobe);
+            centroid_ms_sum += centroid_ms;
             let probed: usize = clusters
                 .iter()
                 .map(|&c| {
@@ -676,7 +796,7 @@ fn eval_retrieval_on_blocks(
                 })
                 .sum();
             blocks_probed_sum += probed as f64;
-            scan_ivf_blocks(blocks, &plan, &cfg, ivf_idx, nprobe, q)
+            scan_ivf_blocks_with_clusters(blocks, &plan, &cfg, ivf_idx, &clusters)
         } else if params.collect_scan_stats {
             blocks_probed_sum += blocks.len() as f64;
             crate::scan::scan_blocks_stats(
@@ -776,6 +896,12 @@ fn eval_retrieval_on_blocks(
         ivf_nlist: params.ivf_nlist,
         ivf_nprobe: params.ivf_nprobe,
         blocks_probed_frac: Some((blocks_probed_sum / n_queries as f64) / blocks.len().max(1) as f64),
+        mean_centroid_ms: if ivf.is_some() {
+            Some(centroid_ms_sum / n_queries as f64)
+        } else {
+            None
+        },
+        ivf_cluster_dims: ivf.map(|i| i.cluster_dims).or(params.ivf_cluster_dims),
     }
 }
 
@@ -814,6 +940,16 @@ impl RetrievalBenchReport {
             println!(
                 "stages: plan={:.3} ms/q  scan={:.3} ms/q  exact_rerank={:.3} ms/q",
                 plan, self.mean_scan_ms, rr
+            );
+        }
+        if let Some(c) = self.mean_centroid_ms {
+            println!(
+                "ivf:  nlist={:?} nprobe={:?} cluster_dims={:?} centroid={:.3} ms/q  blocks_probed_frac={:.4}",
+                self.ivf_nlist,
+                self.ivf_nprobe,
+                self.ivf_cluster_dims,
+                c,
+                self.blocks_probed_frac.unwrap_or(0.0)
             );
         }
         if let (Some(kp), Some(ks1), Some(ks4), Some(pu)) =
