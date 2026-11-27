@@ -96,34 +96,19 @@ pub fn rerank_batch(
     if candidates.is_empty() {
         return Vec::new();
     }
-
-    let mut texts: Vec<String> = Vec::with_capacity(candidates.len() + 1);
-    texts.push(query_text.to_string());
-    for (_, t, _) in candidates {
-        texts.push(t.clone());
-    }
-
-    let embeds = embedder.embed(&texts);
-    let q = &embeds[0];
-
-    let mut hits: Vec<RerankHit> = candidates
-        .iter()
-        .enumerate()
-        .map(|(i, (id, text, scan))| RerankHit {
-            passage_id: *id,
-            text: text.clone(),
-            scan_score: *scan,
-            exact_score: dot(q, &embeds[i + 1]),
-        })
-        .collect();
-
-    hits.sort_by(|a, b| b.exact_score.total_cmp(&a.exact_score));
-    hits.truncate(top_k.max(1));
-    hits
+    let q_text = query_text.to_string();
+    let q = embedder
+        .embed(std::slice::from_ref(&q_text))
+        .into_iter()
+        .next()
+        .expect("embedder returns one vector per input");
+    rerank_with_query_vec(embedder, &q, candidates, top_k)
 }
 
-/// Re-embed candidate texts in one batch against an already-computed `query_vec`
-/// (avoids re-embedding the query a second time during `IndexEngine::query_filtered`).
+/// Re-embed candidate texts against an already-computed `query_vec`.
+///
+/// Scores first, partially selects `top_k`, then clones text only for winners.
+/// Embedding calls are chunked by 64 to bound peak batch size (JIT latency budget).
 pub fn rerank_with_query_vec(
     embedder: &dyn Embedder,
     query_vec: &[f32],
@@ -133,22 +118,86 @@ pub fn rerank_with_query_vec(
     if candidates.is_empty() {
         return Vec::new();
     }
+    let k = top_k.max(1).min(candidates.len());
+    const CHUNK: usize = 64;
 
-    let texts: Vec<String> = candidates.iter().map(|(_, t, _)| t.clone()).collect();
-    let embeds = embedder.embed(&texts);
+    let mut scored: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
+    for chunk_start in (0..candidates.len()).step_by(CHUNK) {
+        let end = (chunk_start + CHUNK).min(candidates.len());
+        let texts: Vec<String> = candidates[chunk_start..end]
+            .iter()
+            .map(|(_, t, _)| t.clone())
+            .collect();
+        let embeds = embedder.embed(&texts);
+        for (j, emb) in embeds.into_iter().enumerate() {
+            let i = chunk_start + j;
+            scored.push((i, dot(query_vec, &emb)));
+        }
+    }
 
-    let mut hits: Vec<RerankHit> = candidates
-        .iter()
-        .enumerate()
-        .map(|(i, (id, text, scan))| RerankHit {
-            passage_id: *id,
-            text: text.clone(),
-            scan_score: *scan,
-            exact_score: dot(query_vec, &embeds[i]),
+    // Partial select top-k by exact score (NaN-safe), then sort only the winners.
+    if scored.len() > k {
+        scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+        scored.truncate(k);
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    scored
+        .into_iter()
+        .map(|(i, exact)| {
+            let (id, text, scan) = &candidates[i];
+            RerankHit {
+                passage_id: *id,
+                text: text.clone(),
+                scan_score: *scan,
+                exact_score: exact,
+            }
         })
-        .collect();
+        .collect()
+}
 
-    hits.sort_by(|a, b| b.exact_score.total_cmp(&a.exact_score));
-    hits.truncate(top_k.max(1));
-    hits
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeEmbedder;
+
+    impl Embedder for FakeEmbedder {
+        fn embed(&self, texts: &[String]) -> Vec<Vec<f32>> {
+            texts
+                .iter()
+                .map(|t| {
+                    // Score from first char code so ranking is deterministic.
+                    let s = t.chars().next().map(|c| c as u32 as f32).unwrap_or(0.0);
+                    vec![s, 0.0, 0.0]
+                })
+                .collect()
+        }
+        fn dimensions(&self) -> usize {
+            3
+        }
+    }
+
+    #[test]
+    fn rerank_handles_nan_scores_without_panic() {
+        let cands = vec![
+            (1u64, "a".into(), 0.1),
+            (2u64, "b".into(), f32::NAN),
+            (3u64, "c".into(), 0.2),
+        ];
+        let hits = rerank_with_query_vec(&FakeEmbedder, &[1.0, 0.0, 0.0], &cands, 2);
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn rerank_batch_delegates_and_keeps_top_k() {
+        let cands = vec![
+            (1u64, "a".into(), 0.0),
+            (2u64, "z".into(), 0.0),
+            (3u64, "m".into(), 0.0),
+        ];
+        let hits = rerank_batch(&FakeEmbedder, "q", &cands, 2);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].passage_id, 2); // 'z' highest
+    }
 }

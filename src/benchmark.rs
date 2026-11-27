@@ -123,6 +123,7 @@ fn run_scan_on_vectors(
     cfg.embed_dims = dims;
     cfg.shortlist_cand = shortlist;
     cfg.strata_depth = strata;
+    cfg.allow_l0_ablation = matches!(strata, StrataDepth::L0Only);
     cfg.temporal_filter_enable = false;
 
     let mut coverage10 = 0.0;

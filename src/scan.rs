@@ -23,16 +23,14 @@ pub struct QueryPlan {
     pub prefix_codec: PrefixCodec,
     pub mid_codec: MidCodec,
     pub prefix: [f32; MRL_PREFIX_DIMS],
-    /// Per-dim weights for bits 0..3: `q_d * 2^k`.
-    pub bit_weights: [[f32; 4]; MRL_PREFIX_DIMS],
+    /// Per-dim MSB weight for MinMax L0 ablation: `q_d * 8`.
+    pub bit_weight_msb: [f32; MRL_PREFIX_DIMS],
     pub rabitq_q: [f32; RABITQ_DIMS],
     pub rabitq_scale: f32,
     /// `2.0 * rabitq_q[d] * rabitq_scale` for single-pass bit=1 accumulation.
     pub rabitq_weights2: [f32; RABITQ_DIMS],
     /// `- Σ_d rabitq_q[d] * rabitq_scale` baseline when all bits are 0.
     pub rabitq_base: f32,
-    /// 4-dim LUTs for dense Stratum-1 evaluation (`32 × 16` floats = 2 KiB).
-    pub rabitq_lut: [[f32; 16]; RABITQ_DIMS / 4],
     /// FWHT(fold(q[192:])) — Step-3 stratum4 query side.
     pub tail_fold_q: [f32; TAIL_FOLD_DIMS],
     pub tail_fold_weights2: [f32; TAIL_FOLD_DIMS],
@@ -48,8 +46,6 @@ pub struct QueryPlan {
     pub q_after_s1: f32,
     /// Σ_d |tail_fold_q[d] · bit_scale| — max |s4_dot| over bit assignments.
     pub s4_abs_budget: f32,
-    /// Σ |q_d| over prefix — for bitplane residual slack.
-    pub prefix_l1: f32,
     /// Σ q_d over prefix — for O(1) affine offset dot product.
     pub prefix_sum: f32,
     /// EDEN: R(q_prefix) in codebook domain.
@@ -68,6 +64,13 @@ pub struct QueryPlan {
     pub eden_mid_inv_sqrt_d: f32,
     /// EDEN mid: Lloyd–Max b=1 centroids (±√(2/π)).
     pub eden_mid_codebook: [f32; 2],
+    /// Precomputed EDEN-mid all-zero baseline `Σ c0 · q_rot · inv_sqrt`.
+    pub eden_mid_base: f32,
+    /// Precomputed EDEN-mid bit=1 deltas `(c1−c0)·q_rot·inv_sqrt`.
+    pub eden_mid_deltas: [f32; RABITQ_DIMS],
+    /// EDEN L0 ablation: weight for sign-bit → ± extreme codebook levels.
+    pub eden_l0_weights: [f32; MRL_PREFIX_DIMS],
+    pub eden_l0_base: f32,
 }
 
 impl QueryPlan {
@@ -126,23 +129,20 @@ impl QueryPlan {
         let mut prefix = [0.0f32; MRL_PREFIX_DIMS];
         prefix.copy_from_slice(&query[..MRL_PREFIX_DIMS]);
 
-        let mut bit_weights = [[0.0f32; 4]; MRL_PREFIX_DIMS];
-        let mut prefix_l1 = 0.0f32;
+        let mut bit_weight_msb = [0.0f32; MRL_PREFIX_DIMS];
         let mut prefix_sum = 0.0f32;
         for d in 0..MRL_PREFIX_DIMS {
             let q = prefix[d];
-            prefix_l1 += q.abs();
             prefix_sum += q;
-            bit_weights[d][0] = q * 1.0;
-            bit_weights[d][1] = q * 2.0;
-            bit_weights[d][2] = q * 4.0;
-            bit_weights[d][3] = q * 8.0;
+            bit_weight_msb[d] = q * 8.0;
         }
 
         let mut eden_q_rot = [0.0f32; MRL_PREFIX_DIMS];
         let mut eden_mean_ip = 0.0f32;
         let mut eden_inv_sqrt_d = 1.0 / (MRL_PREFIX_DIMS as f32).sqrt();
         let mut eden_codebook = [0.0f32; 16];
+        let mut eden_l0_weights = [0.0f32; MRL_PREFIX_DIMS];
+        let mut eden_l0_base = 0.0f32;
         if let Some(fit) = eden {
             let rot = rotate_query(fit, query);
             eden_q_rot.copy_from_slice(&rot);
@@ -154,12 +154,22 @@ impl QueryPlan {
             for (i, &c) in cb.iter().enumerate() {
                 eden_codebook[i] = c;
             }
+            // L0 ablation: map sign bit → extreme Lloyd levels (0 vs 15).
+            let c0 = eden_codebook[0];
+            let c15 = eden_codebook[15];
+            for d in 0..MRL_PREFIX_DIMS {
+                let q = eden_q_rot[d] * eden_inv_sqrt_d;
+                eden_l0_base += c0 * q;
+                eden_l0_weights[d] = (c15 - c0) * q;
+            }
         }
 
         let mut eden_mid_q_rot = [0.0f32; RABITQ_DIMS];
         let mut eden_mid_mean_ip = 0.0f32;
         let mut eden_mid_inv_sqrt_d = 1.0 / (RABITQ_DIMS as f32).sqrt();
         let mut eden_mid_codebook = [0.0f32; 2];
+        let mut eden_mid_base = 0.0f32;
+        let mut eden_mid_deltas = [0.0f32; RABITQ_DIMS];
         if let Some(mf) = eden_mid {
             let mid_raw = &query[MRL_PREFIX_DIMS..MRL_PREFIX_DIMS + RABITQ_DIMS];
             let rot = rotate_query(mf, mid_raw);
@@ -171,6 +181,13 @@ impl QueryPlan {
             let cb = lloyd_max_normal(1);
             eden_mid_codebook[0] = cb[0];
             eden_mid_codebook[1] = cb[1];
+            let c0 = cb[0];
+            let c1 = cb[1];
+            for d in 0..RABITQ_DIMS {
+                let q = eden_mid_q_rot[d] * eden_mid_inv_sqrt_d;
+                eden_mid_base += c0 * q;
+                eden_mid_deltas[d] = (c1 - c0) * q;
+            }
         }
 
         let mid = &query[MRL_PREFIX_DIMS..MRL_PREFIX_DIMS + RABITQ_DIMS];
@@ -183,21 +200,6 @@ impl QueryPlan {
             let pos = rabitq_q[d] * rabitq_scale;
             rabitq_base -= pos;
             rabitq_weights2[d] = 2.0 * pos;
-        }
-
-        let mut rabitq_lut = [[0.0f32; 16]; RABITQ_DIMS / 4];
-        for g in 0..(RABITQ_DIMS / 4) {
-            let p0 = rabitq_q[4 * g] * rabitq_scale;
-            let p1 = rabitq_q[4 * g + 1] * rabitq_scale;
-            let p2 = rabitq_q[4 * g + 2] * rabitq_scale;
-            let p3 = rabitq_q[4 * g + 3] * rabitq_scale;
-            for mask in 0..16usize {
-                let s0 = if (mask & 1) != 0 { p0 } else { -p0 };
-                let s1 = if (mask & 2) != 0 { p1 } else { -p1 };
-                let s2 = if (mask & 4) != 0 { p2 } else { -p2 };
-                let s3 = if (mask & 8) != 0 { p3 } else { -p3 };
-                rabitq_lut[g][mask] = s0 + s1 + s2 + s3;
-            }
         }
 
         let mut q_tail_sq = 0.0f32;
@@ -237,12 +239,11 @@ impl QueryPlan {
             prefix_codec,
             mid_codec,
             prefix,
-            bit_weights,
+            bit_weight_msb,
             rabitq_q,
             rabitq_scale,
             rabitq_weights2,
             rabitq_base,
-            rabitq_lut,
             tail_fold_q,
             tail_fold_weights2,
             tail_fold_base,
@@ -252,7 +253,6 @@ impl QueryPlan {
             q_after_prefix,
             q_after_s1: q_tail_norm,
             s4_abs_budget,
-            prefix_l1,
             prefix_sum,
             eden_q_rot,
             eden_mean_ip,
@@ -262,6 +262,10 @@ impl QueryPlan {
             eden_mid_mean_ip,
             eden_mid_inv_sqrt_d,
             eden_mid_codebook,
+            eden_mid_base,
+            eden_mid_deltas,
+            eden_l0_weights,
+            eden_l0_base,
         }
     }
 }
@@ -524,21 +528,10 @@ pub fn stage_prefix_ip_and_cs_split(ctx: &BlockScanCtx<'_>, state: &mut BlockSca
 /// Stage: RaBitQ 1-bit mid-band IP (or EDEN b=1) for current survivors.
 pub fn stage_rabitq_ip(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
     if ctx.plan.mid_codec == MidCodec::EdenB1 {
-        // All-zero level baseline + deltas for bit=1 (Lloyd–Max b=1).
-        let mut base = 0.0f32;
-        let mut deltas = [0.0f32; RABITQ_DIMS];
-        let c0 = ctx.plan.eden_mid_codebook[0];
-        let c1 = ctx.plan.eden_mid_codebook[1];
-        let inv = ctx.plan.eden_mid_inv_sqrt_d;
-        for d in 0..RABITQ_DIMS {
-            let q = ctx.plan.eden_mid_q_rot[d] * inv;
-            base += c0 * q;
-            deltas[d] = (c1 - c0) * q;
-        }
-        let mut cw_dot = [base; VECTORS_PER_BLOCK];
+        let mut cw_dot = [ctx.plan.eden_mid_base; VECTORS_PER_BLOCK];
         for d in 0..RABITQ_DIMS {
             let mut bits = ctx.block.stratum1_rabitq.dim_bits[d] & state.survivors;
-            let delta = deltas[d];
+            let delta = ctx.plan.eden_mid_deltas[d];
             while bits != 0 {
                 let v = bits.trailing_zeros() as usize;
                 cw_dot[v] += delta;
@@ -756,12 +749,23 @@ pub fn scan_block_stats(
     };
 
     if !scan.strata_depth.includes_prefix_4bit() {
-        let mut code_dot = [0.0f32; VECTORS_PER_BLOCK];
+        // L0 ablation: MSB/sign plane only. EdenProd must not use MinMax affine.
+        let use_eden = plan.prefix_codec == PrefixCodec::EdenProd;
+        let mut code_dot = if use_eden {
+            [plan.eden_l0_base; VECTORS_PER_BLOCK]
+        } else {
+            [0.0f32; VECTORS_PER_BLOCK]
+        };
         for d in 0..MRL_PREFIX_DIMS {
+            let w = if use_eden {
+                plan.eden_l0_weights[d]
+            } else {
+                plan.bit_weight_msb[d]
+            };
             accum_plane(
                 block.stratum0_sign.dim_bits[d],
                 active,
-                plan.bit_weights[d][3],
+                w,
                 &mut code_dot,
             );
         }
@@ -772,8 +776,12 @@ pub fn scan_block_stats(
                 continue;
             }
             let scale = block.meta[v].scale_f32();
-            let offset = block.meta[v].offset_f32();
-            let prefix_ip = code_dot[v] * scale + offset * plan.prefix_sum;
+            let prefix_ip = if use_eden {
+                plan.eden_mean_ip + scale * code_dot[v]
+            } else {
+                let offset = block.meta[v].offset_f32();
+                code_dot[v] * scale + offset * plan.prefix_sum
+            };
             state.scores[v] = prefix_ip;
             let x_rest = block.meta[v].tail_norm_f32().max(0.0);
             let ub = prefix_ip + alpha * plan.q_after_prefix * x_rest;

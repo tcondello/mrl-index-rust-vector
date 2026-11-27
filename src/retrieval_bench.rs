@@ -522,6 +522,7 @@ fn eval_retrieval_on_blocks(
     cfg.embed_dims = dims;
     cfg.shortlist_cand = params.shortlist;
     cfg.strata_depth = params.strata;
+    cfg.allow_l0_ablation = matches!(params.strata, StrataDepth::L0Only);
     cfg.stratum4_weight = params.stratum4_weight;
     cfg.cs_tolerance = params.cs_tolerance;
     cfg.temporal_filter_enable = false;
@@ -704,6 +705,7 @@ pub fn run_precision_rerank_bench(
     cfg.embed_dims = dims;
     cfg.shortlist_cand = shortlist;
     cfg.strata_depth = strata;
+    cfg.allow_l0_ablation = matches!(strata, StrataDepth::L0Only);
     cfg.temporal_filter_enable = false;
     cfg.prefix_codec = prefix_codec;
 
