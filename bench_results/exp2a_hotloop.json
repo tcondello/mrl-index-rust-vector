@@ -1,0 +1,42 @@
+{
+  "experiment": "exp/02a-scan-hotloop",
+  "git_commit": "ed10dad3ddb08b3c94dc0a20b1535796bc1c2fc4",
+  "label": "exp02a-scan-hotloop",
+  "changes": [
+    "eden_dim_lut",
+    "hoisted_codec_loops",
+    "AtomicU32_global_tau",
+    "binary_min_heap_shortlist"
+  ],
+  "sl256_full": {
+    "r10": 0.8836962750716261,
+    "r100": 0.5396189111747858,
+    "mean_scan_ms": 22.040967363037225,
+    "baseline_exp0_scan_ms": 21.126,
+    "speedup_vs_exp0": 0.9584878763274416,
+    "delta_pct": -4.331001434427834
+  },
+  "sl1024_1k": {
+    "r10": 0.9399999999999964,
+    "r100": 0.7182999999999995,
+    "mean_scan_ms": 23.954015777,
+    "exp01_sweep_scan_ms": 35.625,
+    "speedup_vs_exp01": 1.487224536029828
+  },
+  "gate": {
+    "name": "exp2a_hotloop",
+    "required": ">=15% scan reduction at sl256 AND sl1024 with R@10/R@100 parity",
+    "sl256_pass": false,
+    "sl1024_pass": true,
+    "quality_parity": true,
+    "decision": "REGRESS_ARCHIVE",
+    "reason": "sl256 scan flat/slightly worse vs exp0 (22.05 vs 21.13 ms); min-heap wins at sl1024 (~24 vs 35.6 ms) but gate requires both. Quality identical (R@10=0.8837).",
+    "recorded_at_utc": "2026-11-27T09:14:23.241936+00:00"
+  },
+  "host": {
+    "cpu_model": "Intel(R) Xeon(R) Processor",
+    "cpus": 4,
+    "rayon_num_threads": 4,
+    "cache": "warm OS page cache"
+  }
+}
