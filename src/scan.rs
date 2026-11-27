@@ -311,13 +311,14 @@ pub struct ScoredHit {
     pub score: f32,
 }
 
-/// Fixed-capacity top-K tracker with cached O(1) minimum threshold.
+/// Fixed-capacity top-K tracker as a binary min-heap (`heap[0]` = threshold).
+///
+/// Cherry-picked from archived `exp/02a` for Exp03b IVF shortlist audit
+/// (no LUT / hoisted prefix / SoA — heap only).
 #[derive(Debug, Clone)]
 pub struct Shortlist {
     capacity: usize,
     heap: Vec<ScoredHit>,
-    min_idx: usize,
-    min_score: f32,
     floor_tau: f32,
 }
 
@@ -326,8 +327,6 @@ impl Shortlist {
         Self {
             capacity: capacity.max(1),
             heap: Vec::with_capacity(capacity),
-            min_idx: 0,
-            min_score: f32::INFINITY,
             floor_tau: f32::NEG_INFINITY,
         }
     }
@@ -336,8 +335,6 @@ impl Shortlist {
         Self {
             capacity: capacity.max(1),
             heap: Vec::with_capacity(capacity),
-            min_idx: 0,
-            min_score: f32::INFINITY,
             floor_tau,
         }
     }
@@ -347,7 +344,7 @@ impl Shortlist {
         if self.heap.len() < self.capacity {
             self.floor_tau
         } else {
-            self.min_score.max(self.floor_tau)
+            self.heap[0].score.max(self.floor_tau)
         }
     }
 
@@ -370,32 +367,43 @@ impl Shortlist {
             return;
         }
         if self.heap.len() < self.capacity {
-            let idx = self.heap.len();
-            if hit.score < self.min_score {
-                self.min_score = hit.score;
-                self.min_idx = idx;
-            }
             self.heap.push(hit);
+            let mut i = self.heap.len() - 1;
+            while i > 0 {
+                let parent = (i - 1) / 2;
+                if self.heap[i].score >= self.heap[parent].score {
+                    break;
+                }
+                self.heap.swap(i, parent);
+                i = parent;
+            }
             return;
         }
-        if hit.score > self.min_score {
-            self.heap[self.min_idx] = hit;
-            self.recompute_min();
+        if hit.score > self.heap[0].score {
+            self.heap[0] = hit;
+            self.sift_down(0);
         }
     }
 
     #[inline]
-    fn recompute_min(&mut self) {
-        let mut min_idx = 0;
-        let mut min_score = f32::INFINITY;
-        for (i, h) in self.heap.iter().enumerate() {
-            if h.score < min_score {
-                min_score = h.score;
-                min_idx = i;
+    fn sift_down(&mut self, mut i: usize) {
+        let n = self.heap.len();
+        loop {
+            let left = 2 * i + 1;
+            let right = left + 1;
+            let mut smallest = i;
+            if left < n && self.heap[left].score < self.heap[smallest].score {
+                smallest = left;
             }
+            if right < n && self.heap[right].score < self.heap[smallest].score {
+                smallest = right;
+            }
+            if smallest == i {
+                break;
+            }
+            self.heap.swap(i, smallest);
+            i = smallest;
         }
-        self.min_idx = min_idx;
-        self.min_score = min_score;
     }
 
     pub fn merge(&mut self, other: &Shortlist) {
