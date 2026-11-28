@@ -152,6 +152,7 @@ fn main() -> anyhow::Result<()> {
         stage2_rerank: true,
         stage2_top_k: 128,
         stage2_bits: 4,
+        stage2_io_mode: mrl_index::Stage2IoMode::Auto,
     };
     let main_report = run_retrieval_bench_params_ex(
         "p02-main-ivf",

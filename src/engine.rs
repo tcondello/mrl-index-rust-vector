@@ -94,7 +94,11 @@ impl IndexEngine {
         let passages = PassageStore::open(&dir)?;
         let seg_path = dir.join("segments").join("000001.pax");
         let segment_writer = SegmentWriter::create(&seg_path)?;
-        let segment_reader = SegmentReader::open(&seg_path, config.slab_residency)?;
+        let segment_reader = SegmentReader::open_with_prefault(
+            &seg_path,
+            config.slab_residency,
+            config.prefault_pax,
+        )?;
         let ring = RingBuffer::new(config.ring_buffer_size);
         let embedder = Box::new(HashingEmbedder::new(config.embed_dims));
 
@@ -148,7 +152,11 @@ impl IndexEngine {
         let passages = PassageStore::open(&dir)?;
         let seg_path = dir.join("segments").join("000001.pax");
         let segment_writer = SegmentWriter::open_append(&seg_path)?;
-        let segment_reader = SegmentReader::open(&seg_path, config.slab_residency)?;
+        let segment_reader = SegmentReader::open_with_prefault(
+            &seg_path,
+            config.slab_residency,
+            config.prefault_pax,
+        )?;
         let ring = RingBuffer::new(config.ring_buffer_size);
         let embedder = Box::new(HashingEmbedder::new(config.embed_dims));
 

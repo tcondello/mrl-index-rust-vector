@@ -442,6 +442,7 @@ pub struct RetrievalBenchParams {
     pub stage2_rerank: bool,
     pub stage2_top_k: usize,
     pub stage2_bits: u8,
+    pub stage2_io_mode: crate::config::Stage2IoMode,
 }
 
 impl Default for RetrievalBenchParams {
@@ -459,6 +460,7 @@ impl Default for RetrievalBenchParams {
             stage2_rerank: false,
             stage2_top_k: 128,
             stage2_bits: 4,
+            stage2_io_mode: crate::config::Stage2IoMode::Auto,
         }
     }
 }
@@ -649,14 +651,19 @@ pub fn run_retrieval_bench_params_ex(
                     "stage2_rerank requires --stage2-path or --ivf-index-dir",
                 ))
             })?;
-        let store = match Stage2Store::open(&path_buf) {
+        let store = match Stage2Store::open_with_mode(
+            &path_buf,
+            params.stage2_io_mode,
+            2 * 1024 * 1024 * 1024,
+        ) {
             Ok(s) if s.meta().n == n && s.meta().dims == dims && s.meta().bits == bits => {
                 eprintln!(
-                    "loaded Stage-2 from {} (n={}, bits={:?}, {} B/vec)",
+                    "loaded Stage-2 from {} (n={}, bits={:?}, {} B/vec, io={:?})",
                     path_buf.display(),
                     s.meta().n,
                     s.meta().bits,
-                    s.bytes_per_vec()
+                    s.bytes_per_vec(),
+                    s.io_mode()
                 );
                 s
             }
@@ -788,6 +795,7 @@ pub fn run_retrieval_sweep_ex(
                     stage2_rerank: false,
                     stage2_top_k: 128,
                     stage2_bits: 4,
+                    stage2_io_mode: crate::config::Stage2IoMode::Auto,
                 };
                 let report = eval_retrieval_on_blocks(EvalRetrievalArgs {
                     label: &label,

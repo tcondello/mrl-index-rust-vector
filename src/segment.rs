@@ -87,6 +87,16 @@ pub struct SegmentReader {
 
 impl SegmentReader {
     pub fn open(path: impl AsRef<Path>, residency: SlabResidency) -> Result<Self, SegmentError> {
+        Self::open_with_prefault(path, residency, false)
+    }
+
+    /// Open a `.pax` slab; when `prefault_pax` is set, apply `MADV_WILLNEED`
+    /// and touch pages so cold-open latency is paid at open time.
+    pub fn open_with_prefault(
+        path: impl AsRef<Path>,
+        residency: SlabResidency,
+        prefault_pax: bool,
+    ) -> Result<Self, SegmentError> {
         let path = path.as_ref().to_path_buf();
         if !path.exists() {
             return Ok(Self {
@@ -107,8 +117,24 @@ impl SegmentReader {
                 let mmap = unsafe { MmapOptions::new().map(&file)? };
                 #[cfg(unix)]
                 {
-                    // Advise sequential / willneed; ignore errors on unsupported FS.
-                    let _ = mmap.advise(memmap2::Advice::WillNeed);
+                    // Advise willneed when residency asks or when explicitly prefaulting.
+                    if matches!(residency, SlabResidency::MmapWillneed) || prefault_pax {
+                        let _ = mmap.advise(memmap2::Advice::WillNeed);
+                    }
+                    if prefault_pax {
+                        let mut acc = 0u64;
+                        let bytes: &[u8] = &mmap;
+                        let mut off = 0usize;
+                        while off < bytes.len() {
+                            acc = acc.wrapping_add(bytes[off] as u64);
+                            off += 4096;
+                        }
+                        std::hint::black_box(acc);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = prefault_pax;
                 }
                 let mut owned = Vec::new();
                 if matches!(residency, SlabResidency::RamLocked) {

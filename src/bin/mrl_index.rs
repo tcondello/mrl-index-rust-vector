@@ -477,6 +477,7 @@ fn main() -> Result<()> {
                 stage2_rerank,
                 stage2_top_k,
                 stage2_bits,
+                stage2_io_mode: mrl_index::Stage2IoMode::Auto,
             };
             let report = mrl_index::retrieval_bench::run_retrieval_bench_params_ex(
                 &label,

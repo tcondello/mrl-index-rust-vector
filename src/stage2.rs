@@ -6,15 +6,20 @@
 //!
 //! Disabled by default (`EngineConfig::stage2_rerank = false`) so the base
 //! 64 B/vec Pax index is unchanged when the feature is off.
+//!
+//! I/O residency is selected via [`crate::config::Stage2IoMode`]: mmap,
+//! mmap+prefault, or parallel `pread` (no full-file mmap for >RAM files).
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
 use half::f16;
-use memmap2::{Advice, Mmap, MmapOptions};
+use memmap2::{Advice, Mmap, MmapOptions, UncheckedAdvice};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::config::Stage2IoMode;
 
 pub const STAGE2_MAGIC: u32 = u32::from_le_bytes(*b"S2QR");
 pub const STAGE2_VERSION: u32 = 1;
@@ -92,11 +97,20 @@ impl Stage2Meta {
     }
 }
 
-/// Memory-mapped Stage-2 code slab.
+enum Stage2Backing {
+    Mmap(Mmap),
+    /// ParallelPread: keep a seekable fd; no full-file mmap.
+    File(File),
+}
+
+/// Stage-2 code slab with configurable I/O residency.
 pub struct Stage2Store {
-    mmap: Mmap,
+    backing: Stage2Backing,
     meta: Stage2Meta,
     path: PathBuf,
+    /// Resolved mode (`Auto` never stored — always concrete).
+    io_mode: Stage2IoMode,
+    file_bytes: u64,
 }
 
 impl Stage2Store {
@@ -112,8 +126,36 @@ impl Stage2Store {
         self.meta.bytes_per_vec
     }
 
+    pub fn io_mode(&self) -> Stage2IoMode {
+        self.io_mode
+    }
+
+    pub fn file_bytes(&self) -> u64 {
+        self.file_bytes
+    }
+
+    /// Resolve [`Stage2IoMode::Auto`] against `file_bytes` / RAM budget.
+    pub fn resolve_mode(
+        requested: Stage2IoMode,
+        file_bytes: u64,
+        auto_mmap_bytes: u64,
+    ) -> Stage2IoMode {
+        match requested {
+            Stage2IoMode::Auto => {
+                if file_bytes <= auto_mmap_bytes {
+                    Stage2IoMode::MmapPrefault
+                } else {
+                    Stage2IoMode::ParallelPread
+                }
+            }
+            other => other,
+        }
+    }
+
     pub fn advise_random(&self) {
-        let _ = self.mmap.advise(Advice::Random);
+        if let Stage2Backing::Mmap(mmap) = &self.backing {
+            let _ = mmap.advise(Advice::Random);
+        }
     }
 
     /// Build contiguous Stage-2 file from fp32 rows (corpus-row order).
@@ -161,81 +203,119 @@ impl Stage2Store {
         Self::open(path)
     }
 
+    /// Open with default [`Stage2IoMode::Auto`] and 2 GiB Auto budget.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::open_with_mode(path, Stage2IoMode::Auto, 2 * 1024 * 1024 * 1024)
+    }
+
+    /// Open Stage-2 with an explicit I/O mode (and Auto mmap size budget).
+    pub fn open_with_mode(
+        path: impl AsRef<Path>,
+        requested: Stage2IoMode,
+        auto_mmap_bytes: u64,
+    ) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
-        // SAFETY: file is not mutated while mapped; we only read.
-        let mmap = unsafe { MmapOptions::new().map(&file)? };
-        if mmap.len() < STAGE2_HEADER_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stage2 file too small",
-            ));
-        }
-        let magic = u32::from_le_bytes(mmap[0..4].try_into().unwrap());
-        if magic != STAGE2_MAGIC {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("bad stage2 magic {magic:#x}"),
-            ));
-        }
-        let version = u32::from_le_bytes(mmap[4..8].try_into().unwrap());
-        if version != STAGE2_VERSION {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("unsupported stage2 version {version}"),
-            ));
-        }
-        let n = u64::from_le_bytes(mmap[8..16].try_into().unwrap()) as usize;
-        let dims = u32::from_le_bytes(mmap[16..20].try_into().unwrap()) as usize;
-        let bits_u = u32::from_le_bytes(mmap[20..24].try_into().unwrap()) as u8;
-        let bits = Stage2Bits::from_u8(bits_u).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("bad stage2 bits {bits_u}"),
-            )
-        })?;
-        let bytes_per_vec = u32::from_le_bytes(mmap[24..28].try_into().unwrap()) as usize;
-        let expected = STAGE2_HEADER_BYTES + n * bytes_per_vec;
-        if mmap.len() < expected {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "stage2 size {} < expected {expected} (n={n} bpv={bytes_per_vec})",
-                    mmap.len()
-                ),
-            ));
-        }
-        let meta = Stage2Meta {
-            n,
-            dims,
-            bits,
-            bytes_per_vec,
-            ordering: "corpus_row".into(),
+        let file_bytes = file.metadata()?.len();
+        let meta = read_meta_from_file(&file, file_bytes)?;
+        let io_mode = Self::resolve_mode(requested, file_bytes, auto_mmap_bytes);
+
+        let backing = match io_mode {
+            Stage2IoMode::ParallelPread => Stage2Backing::File(file),
+            Stage2IoMode::Mmap | Stage2IoMode::MmapPrefault => {
+                // SAFETY: file is not mutated while mapped; we only read.
+                let mmap = unsafe { MmapOptions::new().map(&file)? };
+                drop(file);
+                if io_mode == Stage2IoMode::MmapPrefault {
+                    prefault_mmap(&mmap)?;
+                } else {
+                    let _ = mmap.advise(Advice::Random);
+                }
+                Stage2Backing::Mmap(mmap)
+            }
+            Stage2IoMode::Auto => unreachable!("resolve_mode never returns Auto"),
         };
-        let store = Self { mmap, meta, path };
-        store.advise_random();
-        Ok(store)
+
+        Ok(Self {
+            backing,
+            meta,
+            path,
+            io_mode,
+            file_bytes,
+        })
+    }
+
+    /// Drop Stage-2 pages from the page cache (cold-start benches).
+    pub fn drop_page_cache(&self) -> std::io::Result<()> {
+        match &self.backing {
+            Stage2Backing::Mmap(mmap) => {
+                // SAFETY: MADV_DONTNEED is supported on Linux; pages may be discarded.
+                let _ = unsafe { mmap.unchecked_advise(UncheckedAdvice::DontNeed) };
+                // Also advise via a fresh fd for kernel page-cache eviction.
+                Self::drop_page_cache_path(&self.path)?;
+                Ok(())
+            }
+            Stage2Backing::File(file) => {
+                #[cfg(unix)]
+                {
+                    fadvise_dontneed(file)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = file;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Also drop via a fresh fd (useful after mmap-backed open).
+    pub fn drop_page_cache_path(path: impl AsRef<Path>) -> std::io::Result<()> {
+        let file = File::open(path)?;
+        #[cfg(unix)]
+        {
+            fadvise_dontneed(&file)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+        }
+        Ok(())
     }
 
     #[inline]
-    fn row_bytes(&self, row: usize) -> &[u8] {
-        debug_assert!(row < self.meta.n);
-        let start = STAGE2_HEADER_BYTES + row * self.meta.bytes_per_vec;
-        &self.mmap[start..start + self.meta.bytes_per_vec]
-    }
-
-    /// Asymmetric IP: fp32 query × quantized corpus row.
-    #[inline]
-    pub fn score_one(&self, query: &[f32], row: usize) -> f32 {
-        debug_assert_eq!(query.len(), self.meta.dims);
-        let bytes = self.row_bytes(row);
+    fn score_bytes(&self, query: &[f32], bytes: &[u8]) -> f32 {
         let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
         let codes = &bytes[2..];
         let half = self.meta.bits.half_levels();
         match self.meta.bits {
             Stage2Bits::Bit4 => score_bit4(query, codes, scale, half),
             Stage2Bits::Bit2 => score_bit2(query, codes, scale, half),
+        }
+    }
+
+    #[inline]
+    fn row_offset(&self, row: usize) -> u64 {
+        (STAGE2_HEADER_BYTES + row * self.meta.bytes_per_vec) as u64
+    }
+
+    /// Asymmetric IP: fp32 query × quantized corpus row.
+    #[inline]
+    pub fn score_one(&self, query: &[f32], row: usize) -> f32 {
+        debug_assert_eq!(query.len(), self.meta.dims);
+        debug_assert!(row < self.meta.n);
+        match &self.backing {
+            Stage2Backing::Mmap(mmap) => {
+                let start = STAGE2_HEADER_BYTES + row * self.meta.bytes_per_vec;
+                self.score_bytes(query, &mmap[start..start + self.meta.bytes_per_vec])
+            }
+            Stage2Backing::File(file) => {
+                use std::os::unix::fs::FileExt;
+                let mut buf = vec![0u8; self.meta.bytes_per_vec];
+                file.read_exact_at(&mut buf, self.row_offset(row))
+                    .expect("stage2 pread");
+                self.score_bytes(query, &buf)
+            }
         }
     }
 
@@ -252,6 +332,7 @@ impl Stage2Store {
         }
         let dims = self.meta.dims;
         let bpv = self.meta.bytes_per_vec;
+        let mode = self.io_mode;
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
         let mut buf = vec![0u8; bpv];
         for i in 0..n {
@@ -267,20 +348,41 @@ impl Stage2Store {
         file.write_all(&(new_n as u64).to_le_bytes())?;
         file.sync_all()?;
         drop(file);
-        // Remap.
-        *self = Self::open(&self.path)?;
+        // Remap with the same resolved mode (not Auto).
+        *self = Self::open_with_mode(&self.path, mode, u64::MAX)?;
         Ok(())
     }
 
     /// Score `ids` and keep the top-`k` by approx IP (desc).
     pub fn rerank_top_k(&self, query: &[f32], ids: &[usize], k: usize) -> Vec<(usize, f32)> {
         let k = k.min(ids.len()).max(1);
-        let mut scored: Vec<(usize, f32)> = ids
-            .par_iter()
-            .copied()
-            .filter(|&id| id < self.meta.n)
-            .map(|id| (id, self.score_one(query, id)))
-            .collect();
+        let scored = match &self.backing {
+            Stage2Backing::Mmap(_) => ids
+                .par_iter()
+                .copied()
+                .filter(|&id| id < self.meta.n)
+                .map(|id| (id, self.score_one(query, id)))
+                .collect::<Vec<_>>(),
+            Stage2Backing::File(file) => {
+                use std::os::unix::fs::FileExt;
+                let bpv = self.meta.bytes_per_vec;
+                let n = self.meta.n;
+                let mut order: Vec<usize> = ids.iter().copied().filter(|&id| id < n).collect();
+                // Sort by file offset / vector_id for disk queue locality.
+                order.sort_unstable();
+                order
+                    .par_iter()
+                    .copied()
+                    .map(|id| {
+                        let mut buf = vec![0u8; bpv];
+                        file.read_exact_at(&mut buf, self.row_offset(id))
+                            .expect("stage2 parallel pread");
+                        (id, self.score_bytes(query, &buf))
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let mut scored = scored;
         if scored.len() > k {
             scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
             scored.truncate(k);
@@ -288,6 +390,104 @@ impl Stage2Store {
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored
     }
+}
+
+fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Meta> {
+    use std::io::Read;
+    if file_bytes < STAGE2_HEADER_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stage2 file too small",
+        ));
+    }
+    let mut header = [0u8; STAGE2_HEADER_BYTES];
+    // Re-open style: seek not needed if we read from start — but File may be at 0.
+    let mut f = file.try_clone()?;
+    f.seek(std::io::SeekFrom::Start(0))?;
+    f.read_exact(&mut header)?;
+    let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    if magic != STAGE2_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("bad stage2 magic {magic:#x}"),
+        ));
+    }
+    let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    if version != STAGE2_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsupported stage2 version {version}"),
+        ));
+    }
+    let n = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
+    let dims = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+    let bits_u = u32::from_le_bytes(header[20..24].try_into().unwrap()) as u8;
+    let bits = Stage2Bits::from_u8(bits_u).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("bad stage2 bits {bits_u}"),
+        )
+    })?;
+    let bytes_per_vec = u32::from_le_bytes(header[24..28].try_into().unwrap()) as usize;
+    let expected = STAGE2_HEADER_BYTES as u64 + n as u64 * bytes_per_vec as u64;
+    if file_bytes < expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("stage2 size {file_bytes} < expected {expected} (n={n} bpv={bytes_per_vec})"),
+        ));
+    }
+    Ok(Stage2Meta {
+        n,
+        dims,
+        bits,
+        bytes_per_vec,
+        ordering: "corpus_row".into(),
+    })
+}
+
+fn prefault_mmap(mmap: &Mmap) -> std::io::Result<()> {
+    let _ = mmap.advise(Advice::WillNeed);
+    // Force first-touch so cold query path does not pay page faults.
+    let mut acc = 0u64;
+    const STRIDE: usize = 4096;
+    let bytes: &[u8] = mmap;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        acc = acc.wrapping_add(bytes[off] as u64);
+        off += STRIDE;
+    }
+    if !bytes.is_empty() {
+        acc = acc.wrapping_add(*bytes.last().unwrap() as u64);
+    }
+    std::hint::black_box(acc);
+    let _ = mmap.advise(Advice::Random);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fadvise_dontneed(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // POSIX_FADV_DONTNEED = 4 on Linux.
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    let rc = unsafe { libc_posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+unsafe fn libc_posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32 {
+    // Avoid adding a libc crate dep: declare the symbol we need.
+    extern "C" {
+        fn posix_fadvise(
+            fd: std::os::raw::c_int,
+            offset: std::os::raw::c_long,
+            len: std::os::raw::c_long,
+            advice: std::os::raw::c_int,
+        ) -> std::os::raw::c_int;
+    }
+    posix_fadvise(fd, offset as _, len as _, advice)
 }
 
 fn encode_row(v: &[f32], bits: Stage2Bits, dims: usize, out: &mut [u8]) {
@@ -425,5 +625,60 @@ mod tests {
         assert_eq!(store.meta().n, 4);
         assert_eq!(store.meta().bits, Stage2Bits::Bit4);
         assert_eq!(store.bytes_per_vec(), 386);
+    }
+
+    #[test]
+    fn bit_exact_scores_across_io_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s2.bin");
+        let rows: Vec<Vec<f32>> = (0..64).map(unit_vec).collect();
+        Stage2Store::build_from_f32(
+            &path,
+            |i| rows[i].as_slice(),
+            64,
+            EMBED_DIMS_768,
+            Stage2Bits::Bit4,
+        )
+        .unwrap();
+        let q = unit_vec(17);
+        let ids: Vec<usize> = (0..64).collect();
+        let modes = [
+            Stage2IoMode::Mmap,
+            Stage2IoMode::MmapPrefault,
+            Stage2IoMode::ParallelPread,
+        ];
+        let mut baselines: Option<Vec<(usize, f32)>> = None;
+        for mode in modes {
+            let store = Stage2Store::open_with_mode(&path, mode, 0).unwrap();
+            assert_eq!(store.io_mode(), mode);
+            let top = store.rerank_top_k(&q, &ids, 16);
+            if let Some(ref base) = baselines {
+                assert_eq!(top.len(), base.len());
+                for (a, b) in top.iter().zip(base.iter()) {
+                    assert_eq!(a.0, b.0, "id mismatch under {mode:?}");
+                    assert_eq!(
+                        a.1.to_bits(),
+                        b.1.to_bits(),
+                        "score bits mismatch under {mode:?}: {} vs {}",
+                        a.1,
+                        b.1
+                    );
+                }
+            } else {
+                baselines = Some(top);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_resolves_by_file_size() {
+        assert_eq!(
+            Stage2Store::resolve_mode(Stage2IoMode::Auto, 100, 2 << 30),
+            Stage2IoMode::MmapPrefault
+        );
+        assert_eq!(
+            Stage2Store::resolve_mode(Stage2IoMode::Auto, (2 << 30) + 1, 2 << 30),
+            Stage2IoMode::ParallelPread
+        );
     }
 }

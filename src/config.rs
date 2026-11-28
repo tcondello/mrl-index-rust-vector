@@ -85,6 +85,24 @@ pub enum SlabResidency {
     DirectNvme,
 }
 
+/// How Stage-2 quantized codes are resident / fetched at query time.
+///
+/// On-disk Stage-2 format is unchanged; modes only affect open / fetch policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage2IoMode {
+    /// Existing mmap path (random advise, no pre-fault).
+    Mmap,
+    /// Mmap + `MADV_WILLNEED` (and page touch) at open for <RAM indexes.
+    MmapPrefault,
+    /// No full-file mmap; parallel `pread` of shortlist rows by file offset.
+    ParallelPread,
+    /// `MmapPrefault` when Stage-2 file ≤ [`EngineConfig::stage2_auto_mmap_bytes`],
+    /// else `ParallelPread`.
+    #[default]
+    Auto,
+}
+
 /// Scan-time policy knobs (subset of [`EngineConfig`] consumed by the scan kernel).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScanConfig {
@@ -207,6 +225,15 @@ pub struct EngineConfig {
     /// Promote flat delta-only (0-centroid) indexes to IVF past this row count.
     #[serde(default = "default_ivf_auto_promote_threshold")]
     pub ivf_auto_promote_threshold: usize,
+    /// Stage-2 I/O / residency policy (default [`Stage2IoMode::Auto`]).
+    #[serde(default)]
+    pub stage2_io_mode: Stage2IoMode,
+    /// Auto threshold: prefer `MmapPrefault` at or below this Stage-2 file size.
+    #[serde(default = "default_stage2_auto_mmap_bytes")]
+    pub stage2_auto_mmap_bytes: u64,
+    /// Opt-in `MADV_WILLNEED` on `.pax` slabs at open (default off).
+    #[serde(default)]
+    pub prefault_pax: bool,
 }
 
 fn default_passages_zstd_dict_bytes() -> usize {
@@ -227,6 +254,10 @@ fn default_delta_compact_threshold() -> usize {
 
 fn default_ivf_auto_promote_threshold() -> usize {
     50_000
+}
+
+fn default_stage2_auto_mmap_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
 }
 
 impl Default for EngineConfig {
@@ -264,6 +295,9 @@ impl Default for EngineConfig {
             passages_zstd_dict_bytes: default_passages_zstd_dict_bytes(),
             delta_compact_threshold: default_delta_compact_threshold(),
             ivf_auto_promote_threshold: default_ivf_auto_promote_threshold(),
+            stage2_io_mode: Stage2IoMode::Auto,
+            stage2_auto_mmap_bytes: default_stage2_auto_mmap_bytes(),
+            prefault_pax: false,
         }
     }
 }

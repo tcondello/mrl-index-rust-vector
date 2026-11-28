@@ -35,7 +35,9 @@ pub mod segment;
 pub mod stage2;
 
 pub use block::{PaxBlock64, VectorId, BLOCK_BYTES, VECTORS_PER_BLOCK};
-pub use config::{EngineConfig, MidCodec, PrefixCodec, ScanConfig, SlabResidency, StrataDepth};
+pub use config::{
+    EngineConfig, MidCodec, PrefixCodec, ScanConfig, SlabResidency, Stage2IoMode, StrataDepth,
+};
 pub use delta::{DeltaBuffer, DeltaError};
 pub use embed::HashingEmbedder;
 #[cfg(feature = "ablation")]
