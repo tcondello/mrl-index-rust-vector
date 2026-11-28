@@ -66,8 +66,27 @@ pub struct IvfIndex {
 }
 
 impl IvfIndex {
+    /// Empty (0-centroid) routing table for flat delta-only bootstrap indexes.
+    pub fn empty(cluster_dims: usize) -> Self {
+        Self {
+            nlist: 0,
+            cluster_dims,
+            centroids: Vec::new(),
+            centroids_mrl: Vec::new(),
+            cluster_ranges: Vec::new(),
+            row_perm: Vec::new(),
+            cluster_radius: Vec::new(),
+            pass1_secs: 0.0,
+            active_per_block: 0.0,
+        }
+    }
+
     /// Rebuild `centroids_mrl` from the leading 64 dims of `centroids` if missing.
     pub fn ensure_mrl_prefix(&mut self) {
+        if self.nlist == 0 {
+            self.centroids_mrl.clear();
+            return;
+        }
         if self.centroids_mrl.len() == self.nlist * MRL_CENTROID_DIMS
             && self.cluster_dims >= MRL_CENTROID_DIMS
         {
@@ -83,7 +102,10 @@ impl IvfIndex {
     }
 
     pub fn nprobe_clamped(&self, nprobe: usize) -> usize {
-        nprobe.clamp(1, self.nlist.max(1))
+        if self.nlist == 0 {
+            return 0;
+        }
+        nprobe.clamp(1, self.nlist)
     }
 
     /// Rank centroids by inner product with the query; return top-`nprobe` ids.
@@ -97,6 +119,9 @@ impl IvfIndex {
     /// then refines the top `M = (nprobe * 4).clamp(256, nlist)` at full width.
     pub fn select_clusters_timed(&self, query: &[f32], nprobe: usize) -> (Vec<usize>, f64) {
         let t0 = Instant::now();
+        if self.nlist == 0 {
+            return (Vec::new(), t0.elapsed().as_secs_f64() * 1000.0);
+        }
         let nprobe = self.nprobe_clamped(nprobe);
         let d = self.cluster_dims.min(query.len());
         assert!(

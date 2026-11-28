@@ -7,8 +7,8 @@
 //! Disabled by default (`EngineConfig::stage2_rerank = false`) so the base
 //! 64 B/vec Pax index is unchanged when the feature is off.
 
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
 use half::f16;
@@ -237,6 +237,39 @@ impl Stage2Store {
             Stage2Bits::Bit4 => score_bit4(query, codes, scale, half),
             Stage2Bits::Bit2 => score_bit2(query, codes, scale, half),
         }
+    }
+
+    /// Append `n` new corpus-row codes (must continue from `meta.n`).
+    pub fn append_rows<'a, F>(&mut self, rows: F, n: usize, bits: Stage2Bits) -> std::io::Result<()>
+    where
+        F: Fn(usize) -> &'a [f32],
+    {
+        if bits != self.meta.bits {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stage2 append bits mismatch",
+            ));
+        }
+        let dims = self.meta.dims;
+        let bpv = self.meta.bytes_per_vec;
+        let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        let mut buf = vec![0u8; bpv];
+        for i in 0..n {
+            encode_row(rows(i), bits, dims, &mut buf);
+            file.write_all(&buf)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        // Rewrite header n.
+        let new_n = self.meta.n + n;
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        file.seek(std::io::SeekFrom::Start(8))?;
+        file.write_all(&(new_n as u64).to_le_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        // Remap.
+        *self = Self::open(&self.path)?;
+        Ok(())
     }
 
     /// Score `ids` and keep the top-`k` by approx IP (desc).

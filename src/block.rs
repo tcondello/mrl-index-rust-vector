@@ -183,6 +183,22 @@ impl PaxBlock64 {
         slot < VECTORS_PER_BLOCK && (self.header.tombstone_mask & (1u64 << slot)) != 0
     }
 
+    /// Mark `slot` deleted and refresh CRC (in-place soft delete).
+    pub fn set_tombstone(&mut self, slot: usize) {
+        if slot < VECTORS_PER_BLOCK {
+            self.header.tombstone_mask |= 1u64 << slot;
+            self.recompute_crc();
+        }
+    }
+
+    /// Clear tombstone bit for `slot` (e.g. in-place refill) and refresh CRC.
+    pub fn clear_tombstone(&mut self, slot: usize) {
+        if slot < VECTORS_PER_BLOCK {
+            self.header.tombstone_mask &= !(1u64 << slot);
+            self.recompute_crc();
+        }
+    }
+
     pub fn recompute_crc(&mut self) {
         self.header.crc32c = 0;
         let bytes = bytemuck::bytes_of(self);

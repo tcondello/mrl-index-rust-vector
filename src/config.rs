@@ -201,6 +201,12 @@ pub struct EngineConfig {
     /// Zstd dictionary size in bytes when `passages_zstd` (64–112 KiB typical).
     #[serde(default = "default_passages_zstd_dict_bytes")]
     pub passages_zstd_dict_bytes: usize,
+    /// Auto-compact WAL delta into IVF when live delta rows reach this size.
+    #[serde(default = "default_delta_compact_threshold")]
+    pub delta_compact_threshold: usize,
+    /// Promote flat delta-only (0-centroid) indexes to IVF past this row count.
+    #[serde(default = "default_ivf_auto_promote_threshold")]
+    pub ivf_auto_promote_threshold: usize,
 }
 
 fn default_passages_zstd_dict_bytes() -> usize {
@@ -213,6 +219,14 @@ fn default_stage2_top_k() -> usize {
 
 fn default_stage2_bits() -> u8 {
     4
+}
+
+fn default_delta_compact_threshold() -> usize {
+    16_384
+}
+
+fn default_ivf_auto_promote_threshold() -> usize {
+    50_000
 }
 
 impl Default for EngineConfig {
@@ -248,6 +262,8 @@ impl Default for EngineConfig {
             stage2_bits: default_stage2_bits(),
             passages_zstd: false,
             passages_zstd_dict_bytes: default_passages_zstd_dict_bytes(),
+            delta_compact_threshold: default_delta_compact_threshold(),
+            ivf_auto_promote_threshold: default_ivf_auto_promote_threshold(),
         }
     }
 }
@@ -277,9 +293,12 @@ impl EngineConfig {
         }
         match (self.ivf_nlist, self.ivf_nprobe) {
             (None, None) => {}
+            (Some(0), Some(_)) => {
+                // Zero-centroid bootstrap: all rows live in the flat delta buffer.
+            }
             (Some(nlist), Some(nprobe)) => {
                 if !(16..=16_384).contains(&nlist) {
-                    return Err("ivf_nlist must be in [16, 16384]".into());
+                    return Err("ivf_nlist must be in [16, 16384] (or 0 for bootstrap)".into());
                 }
                 if nprobe == 0 || nprobe > nlist {
                     return Err("ivf_nprobe must be in [1, ivf_nlist]".into());
@@ -288,6 +307,12 @@ impl EngineConfig {
             _ => {
                 return Err("ivf_nlist and ivf_nprobe must both be set or both omitted".into());
             }
+        }
+        if self.delta_compact_threshold < 64 {
+            return Err("delta_compact_threshold must be >= 64".into());
+        }
+        if self.ivf_auto_promote_threshold < 1_000 {
+            return Err("ivf_auto_promote_threshold must be >= 1000".into());
         }
         if self.stage2_rerank {
             if !(2..=self.shortlist_cand).contains(&self.stage2_top_k) {
