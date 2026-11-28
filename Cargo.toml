@@ -26,6 +26,8 @@ bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 half = { version = "2", features = ["bytemuck"] }
+# Default `std`/SIMD only — do NOT enable `threading` (Rayon owns outer parallelism).
+matrixmultiply = "0.3.11"
 memmap2 = "0.9"
 parking_lot = "0.12"
 rand = "0.8"

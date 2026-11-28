@@ -1,10 +1,19 @@
 //! IVF coarse centroid routing over [`BlockHeader::coarse_cluster_id`].
 //!
-//! At ingest: CPU k-means on a configurable subspace (`cluster_dims`: 64-d MRL
-//! prefix or full 768-d) → pack same-cluster vectors into contiguous
-//! [`PaxBlock64`] ranges. At query: rank centroids, probe the top-`nprobe`
-//! cluster slices through the existing scan kernel.
+//! **Mandatory MRL layout:** every IVF build requires `cluster_dims >= 64` and
+//! maintains a contiguous `nlist × 64` centroid-prefix table beside the full
+//! `nlist × D` matrix. Assignment and (when `nlist > 256`) query routing use a
+//! two-stage MRL cascade:
+//!
+//! 1. **Stage A (64-d):** score against all prefixes via `matrixmultiply::sgemm`
+//! 2. **Stage B (full D):** refine only the top-`M` candidates at full width
+//!
+//! Pass-1 training is pure-Rust **e-means** (arXiv:2611.09501): mini-batch EMA
+//! updates with cosine-annealed step, dead-cluster revival, and last-epoch-mean
+//! finalization. Peak build RSS stays under 4 GiB by streaming batches (no full
+//! distance matrix).
 
+use rand::seq::SliceRandom;
 use rand::Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -14,66 +23,140 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use crate::block::{PaxBlock64, BLOCK_BYTES, VECTORS_PER_BLOCK};
 use crate::config::EngineConfig;
 use crate::encoder::Encoder;
 use crate::scan::{scan_block, QueryPlan, ScoredHit, Shortlist};
 
+/// Mandatory MRL centroid-prefix width (always scored in Stage A).
+pub const MRL_CENTROID_DIMS: usize = 64;
+/// Default Stage-A/B assign batch size (SGEMM left dimension).
+pub const ASSIGN_BATCH: usize = 256;
+/// Full-dim refine shortlist size during assignment.
+pub const ASSIGN_REFINE_M: usize = 64;
+/// Default e-means epochs.
+pub const EMEANS_EPOCHS: usize = 3;
+/// Query-time two-stage gate: below this, score full-dim against all centroids.
+pub const QUERY_TWOSTAGE_NLIST: usize = 256;
+
 /// Persisted / in-memory IVF routing table for a packed PaxBlock slab.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IvfIndex {
     pub nlist: usize,
     pub cluster_dims: usize,
-    /// Row-major `nlist × cluster_dims` L2-normalized centroids.
+    /// Row-major `nlist × cluster_dims` L2-normalized centroids (full width).
     pub centroids: Vec<f32>,
+    /// Contiguous cache-hot `nlist × 64` MRL prefixes (L2-normalized on 64-d).
+    #[serde(default)]
+    pub centroids_mrl: Vec<f32>,
     /// Per-cluster `[start_block, end_block)` ranges into the packed slab.
     pub cluster_ranges: Vec<(u32, u32)>,
     /// `packed_row → original corpus row` (length = n_vectors).
     pub row_perm: Vec<u32>,
     /// Per-cluster max ‖x − c‖ on the clustering subspace.
     pub cluster_radius: Vec<f32>,
+    /// Pass-1 (e-means) wall time in seconds (0 when loaded from cache).
+    #[serde(default)]
+    pub pass1_secs: f64,
+    /// Mean active vectors per packed PaxBlock64 after encode.
+    #[serde(default)]
+    pub active_per_block: f64,
 }
 
 impl IvfIndex {
+    /// Rebuild `centroids_mrl` from the leading 64 dims of `centroids` if missing.
+    pub fn ensure_mrl_prefix(&mut self) {
+        if self.centroids_mrl.len() == self.nlist * MRL_CENTROID_DIMS
+            && self.cluster_dims >= MRL_CENTROID_DIMS
+        {
+            return;
+        }
+        assert!(
+            self.cluster_dims >= MRL_CENTROID_DIMS,
+            "IVF cluster_dims {} < mandatory MRL {}",
+            self.cluster_dims,
+            MRL_CENTROID_DIMS
+        );
+        self.centroids_mrl = extract_mrl_prefixes(&self.centroids, self.nlist, self.cluster_dims);
+    }
+
     pub fn nprobe_clamped(&self, nprobe: usize) -> usize {
         nprobe.clamp(1, self.nlist.max(1))
     }
 
     /// Rank centroids by inner product with the query; return top-`nprobe` ids.
-    ///
-    /// Uses the full [`Self::cluster_dims`] (64-d prefix or full embed width).
     pub fn select_clusters(&self, query: &[f32], nprobe: usize) -> Vec<usize> {
         self.select_clusters_timed(query, nprobe).0
     }
 
     /// Like [`Self::select_clusters`], also returning wall time in milliseconds.
+    ///
+    /// When `nlist > 256`, scores all centroids on the 64-d MRL prefix first,
+    /// then refines the top `M = (nprobe * 4).clamp(256, nlist)` at full width.
     pub fn select_clusters_timed(&self, query: &[f32], nprobe: usize) -> (Vec<usize>, f64) {
-        use std::time::Instant;
         let t0 = Instant::now();
-        let d = self.cluster_dims.min(query.len());
         let nprobe = self.nprobe_clamped(nprobe);
-        let q = &query[..d];
-        let cd = self.cluster_dims;
-        // Parallel GEMV over centroids — 1024×768 is L3-resident but serial IP is ~0.6 ms.
+        let d = self.cluster_dims.min(query.len());
+        assert!(
+            d >= MRL_CENTROID_DIMS,
+            "query/cluster dims {d} < mandatory MRL {MRL_CENTROID_DIMS}"
+        );
+        let mrl = if self.centroids_mrl.len() == self.nlist * MRL_CENTROID_DIMS {
+            &self.centroids_mrl
+        } else {
+            // Fallback for legacy ivf.json without prefixes.
+            return self.select_clusters_full_only(query, nprobe, t0);
+        };
+
+        // Two-stage when the refine shortlist is a proper subset of nlist; otherwise
+        // full-dim scoring is cheaper/identical in quality (L3-resident at nlist≤~2k).
+        let m_lo = 256usize.min(self.nlist);
+        let m_refine = (nprobe.saturating_mul(4)).clamp(m_lo, self.nlist);
+        let ids = if self.nlist > QUERY_TWOSTAGE_NLIST && m_refine * 2 < self.nlist {
+            let mut coarse = score_mrl_prefix_all(query, mrl, self.nlist);
+            let k = m_refine.min(coarse.len());
+            if k < coarse.len() {
+                coarse.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
+                coarse.truncate(k);
+            }
+            let mut refined: Vec<(f32, usize)> = coarse
+                .into_iter()
+                .map(|(_, c)| {
+                    let ip = dot_full(query, &self.centroids[c * d..c * d + d], d);
+                    (ip, c)
+                })
+                .collect();
+            let k2 = nprobe.min(refined.len());
+            if k2 < refined.len() {
+                refined.select_nth_unstable_by(k2, |a, b| b.0.total_cmp(&a.0));
+                refined.truncate(k2);
+            }
+            refined.sort_by(|a, b| b.0.total_cmp(&a.0));
+            refined.into_iter().map(|(_, c)| c).collect()
+        } else {
+            self.select_top_full(query, nprobe, d)
+        };
+        (ids, t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn select_clusters_full_only(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        t0: Instant,
+    ) -> (Vec<usize>, f64) {
+        let d = self.cluster_dims.min(query.len());
+        let ids = self.select_top_full(query, nprobe, d);
+        (ids, t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn select_top_full(&self, query: &[f32], nprobe: usize, d: usize) -> Vec<usize> {
         let mut scores: Vec<(f32, usize)> = (0..self.nlist)
             .into_par_iter()
             .map(|c| {
-                let base = c * cd;
-                let cent = &self.centroids[base..base + d];
-                let mut ip = 0.0f32;
-                let mut i = 0;
-                while i + 4 <= d {
-                    ip += q[i] * cent[i]
-                        + q[i + 1] * cent[i + 1]
-                        + q[i + 2] * cent[i + 2]
-                        + q[i + 3] * cent[i + 3];
-                    i += 4;
-                }
-                while i < d {
-                    ip += q[i] * cent[i];
-                    i += 1;
-                }
+                let ip = dot_full(query, &self.centroids[c * d..c * d + d], d);
                 (ip, c)
             })
             .collect();
@@ -83,13 +166,10 @@ impl IvfIndex {
             scores.truncate(k);
         }
         scores.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let ids = scores.into_iter().map(|(_, c)| c).collect();
-        (ids, t0.elapsed().as_secs_f64() * 1000.0)
+        scores.into_iter().map(|(_, c)| c).collect()
     }
 
     /// Map packed scan hits back to original corpus row ids.
-    ///
-    /// `row_perm` is block-major (`blocks × 64`), with `u32::MAX` for tombstoned slots.
     pub fn remap_hits(&self, hits: &[ScoredHit]) -> Vec<usize> {
         hits.iter()
             .filter(|h| h.id.block != u32::MAX)
@@ -102,6 +182,24 @@ impl IvfIndex {
                     .map(|r| r as usize)
             })
             .collect()
+    }
+
+    /// Per-cluster live vector counts (non-tombstone slots).
+    pub fn cluster_vec_counts(&self) -> Vec<u32> {
+        let mut counts = vec![0u32; self.nlist];
+        for (c, &(lo, hi)) in self.cluster_ranges.iter().enumerate() {
+            let mut n = 0u32;
+            for bi in lo..hi {
+                let base = bi as usize * VECTORS_PER_BLOCK;
+                for s in 0..VECTORS_PER_BLOCK {
+                    if self.row_perm.get(base + s).copied().unwrap_or(u32::MAX) != u32::MAX {
+                        n += 1;
+                    }
+                }
+            }
+            counts[c] = n;
+        }
+        counts
     }
 }
 
@@ -126,7 +224,6 @@ pub fn scan_ivf_blocks_with_clusters(
     ivf: &IvfIndex,
     clusters: &[usize],
 ) -> Vec<ScoredHit> {
-    // Gather probed absolute block indices (deduped, sorted for prefetch locality).
     let mut idxs: Vec<usize> = Vec::new();
     for &c in clusters {
         let (lo, hi) = ivf.cluster_ranges[c];
@@ -147,7 +244,6 @@ pub fn scan_ivf_blocks_with_clusters(
         return shortlist.into_sorted();
     }
 
-    // Parallel over probed blocks (same kernel as flat scan, sparse index set).
     let floor_tau = shortlist.threshold();
     let shards = (rayon::current_num_threads() * 2).max(8);
     let chunk = idxs.len().div_ceil(shards).max(1);
@@ -167,124 +263,305 @@ pub fn scan_ivf_blocks_with_clusters(
     shortlist.into_sorted()
 }
 
-/// Fit k-means on `cluster_dims`-prefix of corpus rows; return centroids + assignments.
+/// Result of Pass-1 e-means + Pass-2 assignment.
+pub struct FitAssignResult {
+    pub centroids: Vec<f32>,
+    pub centroids_mrl: Vec<f32>,
+    pub assignments: Vec<u16>,
+    pub pass1_secs: f64,
+    pub pass2_secs: f64,
+}
+
+/// Fit e-means on the full `cluster_dims` subspace; assign all rows via MRL cascade.
 pub fn fit_assign_prefix<'a, F>(
     rows: F,
     n_rows: usize,
     nlist: usize,
     cluster_dims: usize,
-    sample_n: usize,
-    iters: usize,
+    _sample_n: usize,
+    _iters: usize,
     seed: u64,
 ) -> (Vec<f32>, Vec<u16>)
 where
     F: Sync + Fn(usize) -> &'a [f32],
 {
-    let nlist = nlist.clamp(1, n_rows.max(1));
-    let d = if n_rows == 0 {
-        cluster_dims.max(1)
-    } else {
-        cluster_dims.min(rows(0).len()).max(1)
-    };
-    let sample_n = sample_n.min(n_rows).max(nlist);
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-
-    let mut sample_idx: Vec<usize> = (0..sample_n).map(|i| i * n_rows / sample_n).collect();
-    for i in 0..sample_n.min(1024) {
-        let j = rng.gen_range(0..sample_n);
-        sample_idx.swap(i % sample_n, j);
-    }
-
-    let mut centroids = vec![0.0f32; nlist * d];
-    for c in 0..nlist {
-        let row = rows(sample_idx[c % sample_n]);
-        let base = c * d;
-        let mut n2 = 0.0f32;
-        for i in 0..d {
-            centroids[base + i] = row[i];
-            n2 += row[i] * row[i];
-        }
-        let inv = 1.0 / n2.sqrt().max(1e-12);
-        for i in 0..d {
-            centroids[base + i] *= inv;
-        }
-    }
-
-    let mut assign_sample = vec![0u16; sample_n];
-    for _ in 0..iters {
-        for (si, &ri) in sample_idx.iter().enumerate() {
-            assign_sample[si] = nearest_centroid(rows(ri), &centroids, nlist, d) as u16;
-        }
-        let mut sums = vec![0.0f32; nlist * d];
-        let mut counts = vec![0u32; nlist];
-        for (si, &ri) in sample_idx.iter().enumerate() {
-            let c = assign_sample[si] as usize;
-            counts[c] += 1;
-            let row = rows(ri);
-            let base = c * d;
-            for i in 0..d {
-                sums[base + i] += row[i];
-            }
-        }
-        for c in 0..nlist {
-            if counts[c] == 0 {
-                let ri = sample_idx[rng.gen_range(0..sample_n)];
-                let row = rows(ri);
-                let base = c * d;
-                let mut n2 = 0.0f32;
-                for i in 0..d {
-                    centroids[base + i] = row[i];
-                    n2 += row[i] * row[i];
-                }
-                let inv = 1.0 / n2.sqrt().max(1e-12);
-                for i in 0..d {
-                    centroids[base + i] *= inv;
-                }
-                continue;
-            }
-            let base = c * d;
-            let inv_n = 1.0 / counts[c] as f32;
-            let mut n2 = 0.0f32;
-            for i in 0..d {
-                let v = sums[base + i] * inv_n;
-                centroids[base + i] = v;
-                n2 += v * v;
-            }
-            let inv = 1.0 / n2.sqrt().max(1e-12);
-            for i in 0..d {
-                centroids[base + i] *= inv;
-            }
-        }
-    }
-
-    let assignments: Vec<u16> = (0..n_rows)
-        .into_par_iter()
-        .map(|i| nearest_centroid(rows(i), &centroids, nlist, d) as u16)
-        .collect();
-
-    (centroids, assignments)
+    let r = fit_emeans_assign(rows, n_rows, nlist, cluster_dims, EMEANS_EPOCHS, seed);
+    (r.centroids, r.assignments)
 }
 
-fn nearest_centroid(row: &[f32], centroids: &[f32], nlist: usize, d: usize) -> usize {
-    let mut best = 0usize;
-    let mut best_ip = f32::NEG_INFINITY;
+/// Pure-Rust e-means (arXiv:2611.09501) + batched MRL assignment.
+pub fn fit_emeans_assign<'a, F>(
+    rows: F,
+    n_rows: usize,
+    nlist: usize,
+    cluster_dims: usize,
+    epochs: usize,
+    seed: u64,
+) -> FitAssignResult
+where
+    F: Sync + Fn(usize) -> &'a [f32],
+{
+    assert!(n_rows > 0, "e-means requires n_rows > 0");
+    let nlist = nlist.clamp(1, n_rows);
+    let d = cluster_dims.min(rows(0).len());
+    assert!(
+        d >= MRL_CENTROID_DIMS,
+        "IVF cluster_dims {d} < mandatory MRL {MRL_CENTROID_DIMS}"
+    );
+    let epochs = epochs.max(1);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+
+    // --- init centroids from strided sample ---
+    let mut centroids = vec![0.0f32; nlist * d];
+    for c in 0..nlist {
+        let ri = (c * n_rows / nlist).min(n_rows - 1);
+        let row = rows(ri);
+        let base = c * d;
+        centroids[base..base + d].copy_from_slice(&row[..d]);
+        l2_normalize_inplace(&mut centroids[base..base + d]);
+    }
+    let mut centroids_mrl = extract_mrl_prefixes(&centroids, nlist, d);
+
+    // EMA state: S_j, N_j
+    let mut n_ema = vec![1e-10f32; nlist];
+    let mut s_ema = vec![0.0f32; nlist * d];
     for c in 0..nlist {
         let base = c * d;
-        let mut ip = 0.0f32;
         for i in 0..d {
-            ip += row[i] * centroids[base + i];
-        }
-        if ip > best_ip {
-            best_ip = ip;
-            best = c;
+            s_ema[base + i] = n_ema[c] * centroids[base + i];
         }
     }
-    best
+
+    let (batch_b, alpha0) = emeans_hyperparams(n_rows, nlist, epochs);
+    let batches_per_epoch = (n_rows / batch_b).max(1);
+    let m_updates = epochs * batches_per_epoch;
+    eprintln!(
+        "e-means: n={n_rows} k={nlist} d={d} epochs={epochs} B={batch_b} α0={alpha0:.4} M={m_updates}"
+    );
+
+    let mut order: Vec<usize> = (0..n_rows).collect();
+    let mut last_epoch_assign = vec![0u16; n_rows];
+    let t_pass1 = Instant::now();
+    let mut update_t = 0usize;
+
+    for epoch in 0..epochs {
+        order.shuffle(&mut rng);
+        let usable = batches_per_epoch * batch_b;
+        for bi in 0..batches_per_epoch {
+            let start = bi * batch_b;
+            let end = start + batch_b;
+            let batch_idx = &order[start..end.min(usable)];
+
+            // Materialize batch rows for SGEMM (B × d, but Stage A uses 64).
+            let bsz = batch_idx.len();
+            let mut batch_full = vec![0.0f32; bsz * d];
+            for (i, &ri) in batch_idx.iter().enumerate() {
+                batch_full[i * d..i * d + d].copy_from_slice(&rows(ri)[..d]);
+            }
+            let assigns =
+                assign_centroids_mrl_batch(&batch_full, bsz, d, &centroids, &centroids_mrl, nlist);
+
+            // Batch contributions n_j, s_j
+            let mut n_batch = vec![0.0f32; nlist];
+            let mut s_batch = vec![0.0f32; nlist * d];
+            for (i, &c) in assigns.iter().enumerate() {
+                let c = c as usize;
+                n_batch[c] += 1.0;
+                let base = c * d;
+                let row = &batch_full[i * d..i * d + d];
+                for j in 0..d {
+                    s_batch[base + j] += row[j];
+                }
+                if epoch + 1 == epochs {
+                    last_epoch_assign[batch_idx[i]] = c as u16;
+                }
+            }
+
+            let alpha = cosine_alpha(alpha0, update_t, m_updates);
+            let gamma = 1.0 - alpha;
+            for c in 0..nlist {
+                n_ema[c] = gamma * n_ema[c] + alpha * n_batch[c];
+                let base = c * d;
+                for j in 0..d {
+                    s_ema[base + j] = gamma * s_ema[base + j] + alpha * s_batch[base + j];
+                }
+            }
+            // Refresh centroids = S/N (normalized for IP assign)
+            for c in 0..nlist {
+                let base = c * d;
+                let inv = 1.0 / n_ema[c].max(1e-12);
+                for j in 0..d {
+                    centroids[base + j] = s_ema[base + j] * inv;
+                }
+                l2_normalize_inplace(&mut centroids[base..base + d]);
+            }
+            refresh_mrl_prefixes(&centroids, nlist, d, &mut centroids_mrl);
+
+            update_t += 1;
+            // Paper default is every 5 batches; revive more often to limit
+            // SuperEMeans-style dense-cluster bloat on the IVF scan path.
+            if update_t.is_multiple_of(3) {
+                revive_dead_clusters(
+                    &mut n_ema,
+                    &mut s_ema,
+                    &mut centroids,
+                    &mut centroids_mrl,
+                    nlist,
+                    d,
+                    &mut rng,
+                );
+            }
+        }
+        // Points beyond floor(n/B)*B in the last partial slice: assign for final epoch bookkeeping.
+        if epoch + 1 == epochs && usable < n_rows {
+            for &ri in &order[usable..] {
+                let row = rows(ri);
+                let mut tmp = vec![0.0f32; d];
+                tmp.copy_from_slice(&row[..d]);
+                let a = assign_centroids_mrl_batch(&tmp, 1, d, &centroids, &centroids_mrl, nlist);
+                last_epoch_assign[ri] = a[0];
+            }
+        }
+        eprintln!(
+            "  e-means epoch {}/{} done ({:.1}s)",
+            epoch + 1,
+            epochs,
+            t_pass1.elapsed().as_secs_f64()
+        );
+    }
+
+    // Last-epoch-mean finalization: full assignment over training set, then exact means.
+    let t_fin = Instant::now();
+    last_epoch_assign = assign_all_mrl(&rows, n_rows, d, &centroids, &centroids_mrl, nlist);
+    let mut sums = vec![0.0f32; nlist * d];
+    let mut counts = vec![0u32; nlist];
+    for (ri, &c) in last_epoch_assign.iter().enumerate() {
+        let c = c as usize;
+        counts[c] += 1;
+        let row = rows(ri);
+        let base = c * d;
+        for j in 0..d {
+            sums[base + j] += row[j];
+        }
+    }
+    for c in 0..nlist {
+        let base = c * d;
+        if counts[c] == 0 {
+            continue;
+        }
+        let inv = 1.0 / counts[c] as f32;
+        for j in 0..d {
+            centroids[base + j] = sums[base + j] * inv;
+        }
+        l2_normalize_inplace(&mut centroids[base..base + d]);
+    }
+    refresh_mrl_prefixes(&centroids, nlist, d, &mut centroids_mrl);
+    let pass1_secs = t_pass1.elapsed().as_secs_f64();
+    eprintln!(
+        "e-means finalize ({:.1}s) pass1_total={pass1_secs:.1}s",
+        t_fin.elapsed().as_secs_f64()
+    );
+
+    // Pass-2: full corpus assignment with MRL cascade (may reuse finalize assigns).
+    let t_pass2 = Instant::now();
+    let assignments = last_epoch_assign; // already full assign from finalize
+    let pass2_secs = t_pass2.elapsed().as_secs_f64();
+
+    FitAssignResult {
+        centroids,
+        centroids_mrl,
+        assignments,
+        pass1_secs,
+        pass2_secs,
+    }
+}
+
+/// Batched two-stage MRL assignment for `bsz` packed rows (`row-major bsz × d`).
+///
+/// Stage A: SGEMM `[B × 64] × [64 × nlist]` against MRL prefixes.
+/// Stage B: refine top `M = 64.min(nlist)` at full `d`.
+pub fn assign_centroids_mrl_batch(
+    batch_full: &[f32],
+    bsz: usize,
+    d: usize,
+    centroids: &[f32],
+    centroids_mrl: &[f32],
+    nlist: usize,
+) -> Vec<u16> {
+    assert_eq!(batch_full.len(), bsz * d);
+    assert!(d >= MRL_CENTROID_DIMS);
+    assert_eq!(centroids_mrl.len(), nlist * MRL_CENTROID_DIMS);
+    assert_eq!(centroids.len(), nlist * d);
+
+    let m_refine = ASSIGN_REFINE_M.min(nlist);
+    // Stage A scores: bsz × nlist
+    let mut scores = vec![0.0f32; bsz * nlist];
+    // Pack 64-d prefixes of the batch.
+    let mut batch_mrl = vec![0.0f32; bsz * MRL_CENTROID_DIMS];
+    for i in 0..bsz {
+        batch_mrl[i * MRL_CENTROID_DIMS..(i + 1) * MRL_CENTROID_DIMS]
+            .copy_from_slice(&batch_full[i * d..i * d + MRL_CENTROID_DIMS]);
+    }
+    sgemm_mrl_scores(&batch_mrl, bsz, centroids_mrl, nlist, &mut scores);
+
+    let k = m_refine.min(nlist);
+    // Parallel Stage-B: top-M then full-dim refine per row.
+    let out: Vec<u16> = (0..bsz)
+        .into_par_iter()
+        .map(|i| {
+            let mut row_scores: Vec<(f32, usize)> =
+                (0..nlist).map(|c| (scores[i * nlist + c], c)).collect();
+            if k < nlist {
+                row_scores.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
+            }
+            let row = &batch_full[i * d..i * d + d];
+            let mut best = 0usize;
+            let mut best_ip = f32::NEG_INFINITY;
+            for &(_, c) in row_scores.iter().take(k) {
+                let ip = dot_full(row, &centroids[c * d..c * d + d], d);
+                if ip > best_ip {
+                    best_ip = ip;
+                    best = c;
+                }
+            }
+            best as u16
+        })
+        .collect();
+    out
+}
+
+fn assign_all_mrl<'a, F>(
+    rows: &F,
+    n_rows: usize,
+    d: usize,
+    centroids: &[f32],
+    centroids_mrl: &[f32],
+    nlist: usize,
+) -> Vec<u16>
+where
+    F: Sync + Fn(usize) -> &'a [f32],
+{
+    let batch = ASSIGN_BATCH;
+    let mut out = vec![0u16; n_rows];
+    // Parallel over batches of rows.
+    out.par_chunks_mut(batch)
+        .enumerate()
+        .for_each(|(chunk_i, chunk)| {
+            let start = chunk_i * batch;
+            let bsz = chunk.len();
+            let mut batch_full = vec![0.0f32; bsz * d];
+            for i in 0..bsz {
+                let row = rows(start + i);
+                batch_full[i * d..i * d + d].copy_from_slice(&row[..d]);
+            }
+            let assigns =
+                assign_centroids_mrl_batch(&batch_full, bsz, d, centroids, centroids_mrl, nlist);
+            chunk.copy_from_slice(&assigns);
+        });
+    out
 }
 
 /// Encode corpus rows packed by IVF assignment; stamp `coarse_cluster_id` + radius.
-///
-/// `cluster_dims` selects the k-means subspace (e.g. 64 = MRL prefix, 768 = full Gemma).
 pub fn encode_ivf_packed<'a, F>(
     encoder: &dyn Encoder,
     rows: F,
@@ -302,10 +579,17 @@ where
         .min(row0.len())
         .min(encoder.embed_dims())
         .max(1);
-    let sample_n = (n_rows / 8).clamp(nlist.max(4096), 65_536);
-    eprintln!("IVF fit: nlist={nlist} dims={d} sample={sample_n} n_rows={n_rows} …");
-    let (centroids, assign) = fit_assign_prefix(&rows, n_rows, nlist, d, sample_n, 12, seed);
-    let nlist = centroids.len() / d;
+    assert!(
+        d >= MRL_CENTROID_DIMS,
+        "IVF cluster_dims {d} < mandatory MRL {MRL_CENTROID_DIMS}"
+    );
+    eprintln!("IVF e-means fit: nlist={nlist} dims={d} n_rows={n_rows} …");
+    let fit = fit_emeans_assign(&rows, n_rows, nlist, d, EMEANS_EPOCHS, seed);
+    let nlist = fit.centroids.len() / d;
+    let centroids = fit.centroids;
+    let centroids_mrl = fit.centroids_mrl;
+    let assign = fit.assignments;
+    let pass1_secs = fit.pass1_secs;
 
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); nlist];
     for (i, &c) in assign.iter().enumerate() {
@@ -313,10 +597,11 @@ where
     }
 
     let mut blocks = Vec::new();
-    // Block-major perm: index = block_idx * 64 + slot (u32::MAX = tombstone).
     let mut row_perm: Vec<u32> = Vec::new();
     let mut cluster_ranges = Vec::with_capacity(nlist);
     let mut cluster_radius = vec![0.0f32; nlist];
+    let mut active_sum = 0u64;
+    let mut block_count = 0u64;
 
     for (c, bucket) in buckets.iter().enumerate() {
         let start_block = blocks.len() as u32;
@@ -345,6 +630,8 @@ where
             let radius = max_r2.sqrt();
             block.header.reserved_a[0..4].copy_from_slice(&radius.to_le_bytes());
             block.recompute_crc();
+            active_sum += block.active_count() as u64;
+            block_count += 1;
             blocks.push(block);
             row_perm.extend_from_slice(&slot_rows);
         }
@@ -352,10 +639,18 @@ where
         cluster_radius[c] = max_r2.sqrt();
     }
 
+    let active_per_block = if block_count > 0 {
+        active_sum as f64 / block_count as f64
+    } else {
+        0.0
+    };
+
     eprintln!(
-        "IVF packed: {} blocks, nlist={nlist}, avg_blocks/cluster={:.1}",
+        "IVF packed: {} blocks, nlist={nlist}, avg_blocks/cluster={:.1}, active/block={:.2}, pass1={:.1}s",
         blocks.len(),
-        blocks.len() as f64 / nlist.max(1) as f64
+        blocks.len() as f64 / nlist.max(1) as f64,
+        active_per_block,
+        pass1_secs
     );
 
     (
@@ -364,9 +659,12 @@ where
             nlist,
             cluster_dims: d,
             centroids,
+            centroids_mrl,
             cluster_ranges,
             row_perm,
             cluster_radius,
+            pass1_secs,
+            active_per_block,
         },
     )
 }
@@ -401,17 +699,215 @@ pub fn load_ivf_index(dir: impl AsRef<Path>) -> std::io::Result<(Vec<PaxBlock64>
         ));
     }
     let n = size / BLOCK_BYTES;
-    // `PaxBlock64` is `align(4096)`; allocate typed storage then read into it
-    // (a `Vec<u8>` slice is not page-aligned, so `from_bytes` would fail).
     let mut blocks = vec![PaxBlock64::zeroed(); n];
     {
         let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut blocks);
         File::open(dir.join("blocks.bin"))?.read_exact(dst)?;
     }
     let meta = fs::read_to_string(dir.join("ivf.json"))?;
-    let ivf: IvfIndex = serde_json::from_str(&meta)
+    let mut ivf: IvfIndex = serde_json::from_str(&meta)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    ivf.ensure_mrl_prefix();
+    if ivf.active_per_block == 0.0 && !blocks.is_empty() {
+        let active: u64 = blocks.iter().map(|b| b.active_count() as u64).sum();
+        ivf.active_per_block = active as f64 / blocks.len() as f64;
+    }
     Ok((blocks, ivf))
+}
+
+// ---------------------------------------------------------------------------
+// Internals
+// ---------------------------------------------------------------------------
+
+fn emeans_hyperparams(n: usize, k: usize, t: usize) -> (usize, f32) {
+    // Table 2 (arXiv:2611.09501): B = b_c * k^{b_k} * n^{b_n} * T^{b_t}
+    // b_c=0.035, b_k=0.13, b_n=0.88, b_t=0.81  (n ≤ 2M)
+    let n_f = n as f64;
+    let k_f = k as f64;
+    let t_f = t.max(1) as f64;
+    let mut b = 0.035 * k_f.powf(0.13) * n_f.powf(0.88) * t_f.powf(0.81);
+    if n > 2_000_000 {
+        b /= 8.0;
+    }
+    let mut batch = nearest_pow2(b.round().max(1.0) as usize);
+    // Cap batch for CPU refine cost: Stage-B is O(B·M·D). Keep SGEMM-friendly
+    // multiples of ASSIGN_BATCH without blowing the 4-core host.
+    let max_b = (n / 4).clamp(1, 8192);
+    let min_b = 32usize.min(max_b).max(1);
+    batch = batch.clamp(min_b, max_b);
+    if batch >= ASSIGN_BATCH {
+        batch = (batch / ASSIGN_BATCH) * ASSIGN_BATCH;
+        batch = batch.max(ASSIGN_BATCH).min(max_b);
+    }
+
+    // α0 = min(a_c * k^{a_k} * B^{a_B} * n^{a_n} * T^{a_T}, 1)
+    // a_c=0.824, a_k=-0.46, a_B=0.90, a_n=-0.45, a_T=-0.11
+    let alpha0 =
+        (0.824 * k_f.powf(-0.46) * (batch as f64).powf(0.90) * n_f.powf(-0.45) * t_f.powf(-0.11))
+            .clamp(1e-4, 1.0) as f32;
+    (batch, alpha0)
+}
+
+fn nearest_pow2(x: usize) -> usize {
+    if x <= 1 {
+        return 1;
+    }
+    let lo = 1usize << x.ilog2();
+    let hi = lo << 1;
+    if x - lo <= hi - x {
+        lo
+    } else {
+        hi
+    }
+}
+
+fn cosine_alpha(alpha0: f32, t: usize, m: usize) -> f32 {
+    // α(t) = α0 * (ε + (1-ε) * ½ (1 + cos(π t / M))), ε = 0.1
+    let m = m.max(1) as f64;
+    let t = (t as f64).min(m - 1.0);
+    let eps = 0.1;
+    let frac = eps + (1.0 - eps) * 0.5 * (1.0 + (std::f64::consts::PI * t / m).cos());
+    (alpha0 as f64 * frac).clamp(1e-6, 1.0) as f32
+}
+
+fn revive_dead_clusters(
+    n_ema: &mut [f32],
+    s_ema: &mut [f32],
+    centroids: &mut [f32],
+    centroids_mrl: &mut [f32],
+    nlist: usize,
+    d: usize,
+    rng: &mut ChaCha8Rng,
+) {
+    let mean_n = n_ema.iter().sum::<f32>() / nlist.max(1) as f32;
+    let thresh = 0.15 * mean_n;
+    let dead: Vec<usize> = (0..nlist).filter(|&c| n_ema[c] < thresh).collect();
+    if dead.is_empty() {
+        return;
+    }
+    // Donor sampled proportional to N_j among healthy clusters.
+    let mut donor_ids: Vec<usize> = (0..nlist).filter(|&c| n_ema[c] >= thresh).collect();
+    if donor_ids.is_empty() {
+        donor_ids = (0..nlist).collect();
+    }
+    let delta = 1e-3f32; // slightly above bf16 eps for f32 stability
+    for &dead_c in &dead {
+        let total: f32 = donor_ids.iter().map(|&c| n_ema[c].max(1e-12)).sum();
+        let mut r = rng.gen::<f32>() * total;
+        let mut donor = donor_ids[0];
+        for &c in &donor_ids {
+            r -= n_ema[c].max(1e-12);
+            if r <= 0.0 {
+                donor = c;
+                break;
+            }
+        }
+        let db = donor * d;
+        let zb = dead_c * d;
+        // Child centroids via alternating ±δ (Faiss-style).
+        for j in 0..d {
+            let v = centroids[db + j];
+            let s = if j % 2 == 0 { 1.0 + delta } else { 1.0 - delta };
+            let t = if j % 2 == 0 { 1.0 - delta } else { 1.0 + delta };
+            centroids[zb + j] = v * s;
+            centroids[db + j] = v * t;
+        }
+        l2_normalize_inplace(&mut centroids[zb..zb + d]);
+        l2_normalize_inplace(&mut centroids[db..db + d]);
+        let half = (n_ema[donor] * 0.5).max(1e-10);
+        n_ema[dead_c] = half;
+        n_ema[donor] = half;
+        for j in 0..d {
+            s_ema[zb + j] = n_ema[dead_c] * centroids[zb + j];
+            s_ema[db + j] = n_ema[donor] * centroids[db + j];
+        }
+    }
+    refresh_mrl_prefixes(centroids, nlist, d, centroids_mrl);
+}
+
+fn extract_mrl_prefixes(centroids: &[f32], nlist: usize, d: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; nlist * MRL_CENTROID_DIMS];
+    refresh_mrl_prefixes(centroids, nlist, d, &mut out);
+    out
+}
+
+fn refresh_mrl_prefixes(centroids: &[f32], nlist: usize, d: usize, out: &mut [f32]) {
+    debug_assert_eq!(out.len(), nlist * MRL_CENTROID_DIMS);
+    for c in 0..nlist {
+        let src = &centroids[c * d..c * d + MRL_CENTROID_DIMS];
+        let dst = &mut out[c * MRL_CENTROID_DIMS..(c + 1) * MRL_CENTROID_DIMS];
+        dst.copy_from_slice(src);
+        l2_normalize_inplace(dst);
+    }
+}
+
+fn l2_normalize_inplace(v: &mut [f32]) {
+    let mut n2 = 0.0f32;
+    for &x in v.iter() {
+        n2 += x * x;
+    }
+    let inv = 1.0 / n2.sqrt().max(1e-12);
+    for x in v.iter_mut() {
+        *x *= inv;
+    }
+}
+
+fn dot_full(a: &[f32], b: &[f32], d: usize) -> f32 {
+    let mut ip = 0.0f32;
+    let mut i = 0;
+    while i + 4 <= d {
+        ip += a[i] * b[i] + a[i + 1] * b[i + 1] + a[i + 2] * b[i + 2] + a[i + 3] * b[i + 3];
+        i += 4;
+    }
+    while i < d {
+        ip += a[i] * b[i];
+        i += 1;
+    }
+    ip
+}
+
+fn score_mrl_prefix_all(query: &[f32], centroids_mrl: &[f32], nlist: usize) -> Vec<(f32, usize)> {
+    let mut batch = [0.0f32; MRL_CENTROID_DIMS];
+    batch.copy_from_slice(&query[..MRL_CENTROID_DIMS]);
+    let mut scores = vec![0.0f32; nlist];
+    sgemm_mrl_scores(&batch, 1, centroids_mrl, nlist, &mut scores);
+    scores
+        .into_iter()
+        .enumerate()
+        .map(|(c, s)| (s, c))
+        .collect()
+}
+
+/// `scores[bsz, nlist] = batch_mrl[bsz, 64] * centroids_mrl^T[64, nlist]` via sgemm.
+fn sgemm_mrl_scores(
+    batch_mrl: &[f32],
+    bsz: usize,
+    centroids_mrl: &[f32],
+    nlist: usize,
+    scores: &mut [f32],
+) {
+    debug_assert_eq!(batch_mrl.len(), bsz * MRL_CENTROID_DIMS);
+    debug_assert_eq!(centroids_mrl.len(), nlist * MRL_CENTROID_DIMS);
+    debug_assert_eq!(scores.len(), bsz * nlist);
+    // C = A * B, A: bsz×64, B: 64×nlist (centroids row-major nlist×64 → transpose view)
+    unsafe {
+        matrixmultiply::sgemm(
+            bsz,
+            MRL_CENTROID_DIMS,
+            nlist,
+            1.0,
+            batch_mrl.as_ptr(),
+            MRL_CENTROID_DIMS as isize,
+            1,
+            centroids_mrl.as_ptr(),
+            1,
+            MRL_CENTROID_DIMS as isize,
+            0.0,
+            scores.as_mut_ptr(),
+            nlist as isize,
+            1,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -419,7 +915,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kmeans_separates_two_blobs() {
+    fn emeans_separates_two_blobs() {
         let mut data = Vec::new();
         for _ in 0..50 {
             let mut a = vec![0.0f32; 64];
@@ -429,27 +925,97 @@ mod tests {
             b[1] = 1.0;
             data.push(b);
         }
-        let (centroids, assign) =
-            fit_assign_prefix(|i| data[i].as_slice(), data.len(), 2, 64, 80, 8, 7);
-        assert_eq!(centroids.len(), 2 * 64);
-        let c0 = assign.iter().filter(|&&c| c == 0).count();
-        let c1 = assign.iter().filter(|&&c| c == 1).count();
+        let fit = fit_emeans_assign(|i| data[i].as_slice(), data.len(), 2, 64, 3, 7);
+        assert_eq!(fit.centroids.len(), 2 * 64);
+        assert_eq!(fit.centroids_mrl.len(), 2 * 64);
+        let c0 = fit.assignments.iter().filter(|&&c| c == 0).count();
+        let c1 = fit.assignments.iter().filter(|&&c| c == 1).count();
         assert!(c0 > 20 && c1 > 20, "c0={c0} c1={c1}");
+    }
+
+    #[test]
+    fn assign_batch_prefers_matching_prefix() {
+        let nlist = 4;
+        let d = 64;
+        let mut centroids = vec![0.0f32; nlist * d];
+        for c in 0..nlist {
+            centroids[c * d + c] = 1.0;
+            l2_normalize_inplace(&mut centroids[c * d..c * d + d]);
+        }
+        let mrl = extract_mrl_prefixes(&centroids, nlist, d);
+        let mut batch = vec![0.0f32; 2 * d];
+        batch[0] = 1.0; // → cluster 0
+        batch[d + 2] = 1.0; // → cluster 2
+        let a = assign_centroids_mrl_batch(&batch, 2, d, &centroids, &mrl, nlist);
+        assert_eq!(a[0], 0);
+        assert_eq!(a[1], 2);
+    }
+
+    #[test]
+    fn select_clusters_twostage_returns_nprobe() {
+        let nlist = 300;
+        let d = 64;
+        let mut centroids = vec![0.0f32; nlist * d];
+        for c in 0..nlist {
+            centroids[c * d] = (c as f32).sin();
+            centroids[c * d + 1] = (c as f32).cos();
+            l2_normalize_inplace(&mut centroids[c * d..c * d + d]);
+        }
+        let centroids_mrl = extract_mrl_prefixes(&centroids, nlist, d);
+        let ivf = IvfIndex {
+            nlist,
+            cluster_dims: d,
+            centroids,
+            centroids_mrl,
+            cluster_ranges: (0..nlist as u32).map(|i| (i, i + 1)).collect(),
+            row_perm: (0..nlist as u32).collect(),
+            cluster_radius: vec![0.0; nlist],
+            pass1_secs: 0.0,
+            active_per_block: 64.0,
+        };
+        let mut q = vec![0.0f32; d];
+        q[0] = 1.0;
+        let sel = ivf.select_clusters(&q, 8);
+        assert_eq!(sel.len(), 8);
     }
 
     #[test]
     fn select_clusters_returns_nprobe() {
         let ivf = IvfIndex {
             nlist: 4,
-            cluster_dims: 2,
-            centroids: vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0],
+            cluster_dims: 64,
+            centroids: {
+                let mut c = vec![0.0f32; 4 * 64];
+                c[0] = 1.0;
+                c[64 + 1] = 1.0;
+                c[128] = -1.0;
+                c[192 + 1] = -1.0;
+                for i in 0..4 {
+                    l2_normalize_inplace(&mut c[i * 64..(i + 1) * 64]);
+                }
+                c
+            },
+            centroids_mrl: Vec::new(),
             cluster_ranges: vec![(0, 1), (1, 2), (2, 3), (3, 4)],
             row_perm: (0..4).collect(),
             cluster_radius: vec![0.0; 4],
+            pass1_secs: 0.0,
+            active_per_block: 1.0,
         };
-        let q = [0.9f32, 0.1];
+        let mut ivf = ivf;
+        ivf.ensure_mrl_prefix();
+        let mut q = vec![0.0f32; 64];
+        q[0] = 0.9;
+        q[1] = 0.1;
         let sel = ivf.select_clusters(&q, 2);
         assert_eq!(sel.len(), 2);
         assert_eq!(sel[0], 0);
+    }
+
+    #[test]
+    fn hyperparams_reasonable_for_1m_1024() {
+        let (b, a) = emeans_hyperparams(1_000_000, 1024, 3);
+        assert!(b >= 256, "B={b}");
+        assert!(a > 0.0 && a <= 1.0, "alpha0={a}");
     }
 }

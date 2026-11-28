@@ -278,8 +278,8 @@ impl EngineConfig {
         match (self.ivf_nlist, self.ivf_nprobe) {
             (None, None) => {}
             (Some(nlist), Some(nprobe)) => {
-                if !(16..=8192).contains(&nlist) {
-                    return Err("ivf_nlist must be in [16, 8192]".into());
+                if !(16..=16_384).contains(&nlist) {
+                    return Err("ivf_nlist must be in [16, 16384]".into());
                 }
                 if nprobe == 0 || nprobe > nlist {
                     return Err("ivf_nprobe must be in [1, ivf_nlist]".into());

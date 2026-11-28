@@ -415,6 +415,15 @@ pub struct RetrievalBenchReport {
     pub stage2_bits: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage2_bytes_per_vec: Option<usize>,
+    /// Mean vectors in probed IVF clusters per query (cluster-balance proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_vecs_scanned: Option<f64>,
+    /// Mean active vectors per packed PaxBlock64 after IVF encode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_per_block: Option<f64>,
+    /// Pass-1 e-means wall time (seconds); 0 when loading a cached index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass1_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -874,7 +883,9 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
     let mut centroid_ms_sum = 0.0;
     let mut stage2_ms_sum = 0.0;
     let mut blocks_probed_sum = 0.0;
+    let mut vecs_scanned_sum = 0.0;
     let mut scan_stats = crate::scan::ScanStats::default();
+    let cluster_vec_counts = ivf.map(|i| i.cluster_vec_counts());
     let pipe = match eden_fit {
         Some(fit) if prefix_codec == PrefixCodec::EdenProd => QueryPipeline::with_eden(&cfg, fit),
         _ => QueryPipeline::new(&cfg),
@@ -904,6 +915,10 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
                 })
                 .sum();
             blocks_probed_sum += probed as f64;
+            if let Some(ref counts) = cluster_vec_counts {
+                let v: u64 = clusters.iter().map(|&c| counts[c] as u64).sum();
+                vecs_scanned_sum += v as f64;
+            }
             scan_ivf_blocks_with_clusters(blocks, &plan, &cfg, ivf_idx, &clusters)
         } else if params.collect_scan_stats {
             blocks_probed_sum += blocks.len() as f64;
@@ -1024,6 +1039,13 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
         },
         stage2_bits: stage2.map(|s| s.meta().bits.as_u8()),
         stage2_bytes_per_vec: stage2.map(|s| s.bytes_per_vec()),
+        mean_vecs_scanned: if ivf.is_some() {
+            Some(vecs_scanned_sum / n_queries as f64)
+        } else {
+            None
+        },
+        active_per_block: ivf.map(|i| i.active_per_block).filter(|&x| x > 0.0),
+        pass1_secs: ivf.map(|i| i.pass1_secs).filter(|&x| x > 0.0),
     }
 }
 
@@ -1073,6 +1095,15 @@ impl RetrievalBenchReport {
                 c,
                 self.blocks_probed_frac.unwrap_or(0.0)
             );
+        }
+        if let Some(v) = self.mean_vecs_scanned {
+            println!("ivf:  mean_vecs_scanned={v:.1}/q");
+        }
+        if let Some(a) = self.active_per_block {
+            println!("ivf:  active_per_block={a:.2}/64");
+        }
+        if let Some(p) = self.pass1_secs {
+            println!("ivf:  pass1_secs={p:.1}");
         }
         if let Some(s2) = self.mean_stage2_ms {
             println!(
