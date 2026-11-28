@@ -3,8 +3,8 @@
 //! Optional EDEN-prod prefix via [`encode_block_with_fit`] / [`quantize_vector_eden`].
 
 use crate::block::{
-    Bitplane64, PaxBlock64, RabitqPlane, VectorMeta, VECTORS_PER_BLOCK, MRL_PREFIX_DIMS,
-    RABITQ_DIMS, TAIL_FOLD_DIMS, TAIL_START,
+    Bitplane64, PaxBlock64, RabitqPlane, VectorMeta, MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_DIMS,
+    TAIL_START, VECTORS_PER_BLOCK,
 };
 use crate::eden::{encode_slice, EdenFit};
 use crate::rotate::{rotate_mid_band, rotate_tail_fold, AUGMENTED_FULL_DIMS};

@@ -9,9 +9,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::passage::{
-    PassageStore, DEFAULT_ZSTD_DICT_BYTES, DEFAULT_ZSTD_LEVEL,
-};
+use crate::passage::{PassageStore, DEFAULT_ZSTD_DICT_BYTES, DEFAULT_ZSTD_LEVEL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PassageBenchCell {
@@ -102,9 +100,7 @@ fn measure_fetch(
             ids.push(rng.gen_range(0..n as u64));
         }
         let t0 = Instant::now();
-        let _ = store
-            .fetch_many_parallel(&ids, workers)
-            .expect("fetch");
+        let _ = store.fetch_many_parallel(&ids, workers).expect("fetch");
         times.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(|a, b| a.total_cmp(b));
@@ -145,28 +141,43 @@ pub fn run_passage_zstd_bench(
     io_workers: usize,
     n_limit: Option<usize>,
 ) -> Result<PassageBenchReport, String> {
-    run_passage_zstd_bench_ex(
+    run_passage_zstd_bench_ex(PassageZstdBenchArgs {
         label,
         texts_jsonl,
         out_raw_dir,
         out_zstd_dir,
         dict_bytes,
-        DEFAULT_ZSTD_LEVEL,
+        zstd_level: DEFAULT_ZSTD_LEVEL,
         io_workers,
         n_limit,
-    )
+    })
+}
+
+/// Inputs for [`run_passage_zstd_bench_ex`].
+pub struct PassageZstdBenchArgs<'a> {
+    pub label: &'a str,
+    pub texts_jsonl: &'a Path,
+    pub out_raw_dir: &'a Path,
+    pub out_zstd_dir: &'a Path,
+    pub dict_bytes: usize,
+    pub zstd_level: i32,
+    pub io_workers: usize,
+    pub n_limit: Option<usize>,
 }
 
 pub fn run_passage_zstd_bench_ex(
-    label: &str,
-    texts_jsonl: &Path,
-    out_raw_dir: &Path,
-    out_zstd_dir: &Path,
-    dict_bytes: usize,
-    zstd_level: i32,
-    io_workers: usize,
-    n_limit: Option<usize>,
+    args: PassageZstdBenchArgs<'_>,
 ) -> Result<PassageBenchReport, String> {
+    let PassageZstdBenchArgs {
+        label,
+        texts_jsonl,
+        out_raw_dir,
+        out_zstd_dir,
+        dict_bytes,
+        zstd_level,
+        io_workers,
+        n_limit,
+    } = args;
     eprintln!("loading texts from {} …", texts_jsonl.display());
     let texts = load_texts_jsonl(texts_jsonl, n_limit)?;
     let n = texts.len();
@@ -180,19 +191,11 @@ pub fn run_passage_zstd_bench_ex(
         eprintln!("reusing uncompressed store at {}", out_raw_dir.display());
     }
 
-    if !out_zstd_dir.join("passages.bin").exists()
-        || !out_zstd_dir.join("zstd.dict").exists()
-    {
+    if !out_zstd_dir.join("passages.bin").exists() || !out_zstd_dir.join("zstd.dict").exists() {
         eprintln!("building zstd-dict store → {} …", out_zstd_dir.display());
         let sample_n = (n / 50).clamp(2_000, 20_000);
-        PassageStore::build_zstd_texts(
-            out_zstd_dir,
-            &texts,
-            dict_bytes,
-            sample_n,
-            zstd_level,
-        )
-        .map_err(|e| e.to_string())?;
+        PassageStore::build_zstd_texts(out_zstd_dir, &texts, dict_bytes, sample_n, zstd_level)
+            .map_err(|e| e.to_string())?;
     } else {
         eprintln!("reusing zstd store at {}", out_zstd_dir.display());
     }

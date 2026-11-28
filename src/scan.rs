@@ -25,14 +25,10 @@ pub struct QueryPlan {
     pub prefix: [f32; MRL_PREFIX_DIMS],
     /// Per-dim MSB weight for MinMax L0 ablation: `q_d * 8`.
     pub bit_weight_msb: [f32; MRL_PREFIX_DIMS],
-    pub rabitq_q: [f32; RABITQ_DIMS],
-    pub rabitq_scale: f32,
     /// `2.0 * rabitq_q[d] * rabitq_scale` for single-pass bit=1 accumulation.
     pub rabitq_weights2: [f32; RABITQ_DIMS],
     /// `- Σ_d rabitq_q[d] * rabitq_scale` baseline when all bits are 0.
     pub rabitq_base: f32,
-    /// FWHT(fold(q[192:])) — Step-3 stratum4 query side.
-    pub tail_fold_q: [f32; TAIL_FOLD_DIMS],
     pub tail_fold_weights2: [f32; TAIL_FOLD_DIMS],
     pub tail_fold_base: f32,
     pub has_tail_fold: bool,
@@ -56,14 +52,8 @@ pub struct QueryPlan {
     pub eden_inv_sqrt_d: f32,
     /// EDEN: per-level centroid values (length 16 for b=4).
     pub eden_codebook: [f32; 16],
-    /// EDEN mid: R(q_mid).
-    pub eden_mid_q_rot: [f32; RABITQ_DIMS],
     /// EDEN mid: ⟨q_mid, μ_mid⟩.
     pub eden_mid_mean_ip: f32,
-    /// EDEN mid: 1/√128.
-    pub eden_mid_inv_sqrt_d: f32,
-    /// EDEN mid: Lloyd–Max b=1 centroids (±√(2/π)).
-    pub eden_mid_codebook: [f32; 2],
     /// Precomputed EDEN-mid all-zero baseline `Σ c0 · q_rot · inv_sqrt`.
     pub eden_mid_base: f32,
     /// Precomputed EDEN-mid bit=1 deltas `(c1−c0)·q_rot·inv_sqrt`.
@@ -75,7 +65,14 @@ pub struct QueryPlan {
 
 impl QueryPlan {
     pub fn from_query(query: &[f32], dims: usize) -> Self {
-        Self::from_query_codec(query, dims, PrefixCodec::MinMax4, MidCodec::Rabitq, None, None)
+        Self::from_query_codec(
+            query,
+            dims,
+            PrefixCodec::MinMax4,
+            MidCodec::Rabitq,
+            None,
+            None,
+        )
     }
 
     pub fn from_query_eden(query: &[f32], dims: usize, fit: &EdenFit) -> Self {
@@ -89,6 +86,7 @@ impl QueryPlan {
         )
     }
 
+    #[cfg(feature = "ablation")]
     pub fn from_query_eden_dual(
         query: &[f32],
         dims: usize,
@@ -120,11 +118,14 @@ impl QueryPlan {
             assert_eq!(fit.dim, MRL_PREFIX_DIMS);
             assert_eq!(fit.bits, 4);
         }
+        #[cfg(feature = "ablation")]
         if mid_codec == MidCodec::EdenB1 {
             let mf = eden_mid.expect("EdenB1 mid requires EdenFit");
             assert_eq!(mf.dim, RABITQ_DIMS);
             assert_eq!(mf.bits, 1);
         }
+        #[cfg(not(feature = "ablation"))]
+        let _ = eden_mid;
 
         let mut prefix = [0.0f32; MRL_PREFIX_DIMS];
         prefix.copy_from_slice(&query[..MRL_PREFIX_DIMS]);
@@ -164,27 +165,21 @@ impl QueryPlan {
             }
         }
 
-        let mut eden_mid_q_rot = [0.0f32; RABITQ_DIMS];
         let mut eden_mid_mean_ip = 0.0f32;
-        let mut eden_mid_inv_sqrt_d = 1.0 / (RABITQ_DIMS as f32).sqrt();
-        let mut eden_mid_codebook = [0.0f32; 2];
         let mut eden_mid_base = 0.0f32;
         let mut eden_mid_deltas = [0.0f32; RABITQ_DIMS];
         if let Some(mf) = eden_mid {
             let mid_raw = &query[MRL_PREFIX_DIMS..MRL_PREFIX_DIMS + RABITQ_DIMS];
             let rot = rotate_query(mf, mid_raw);
-            eden_mid_q_rot.copy_from_slice(&rot);
             for d in 0..RABITQ_DIMS {
                 eden_mid_mean_ip += mid_raw[d] * mf.mean[d];
             }
-            eden_mid_inv_sqrt_d = 1.0 / (mf.dim as f32).sqrt();
+            let eden_mid_inv_sqrt_d = 1.0 / (mf.dim as f32).sqrt();
             let cb = lloyd_max_normal(1);
-            eden_mid_codebook[0] = cb[0];
-            eden_mid_codebook[1] = cb[1];
             let c0 = cb[0];
             let c1 = cb[1];
             for d in 0..RABITQ_DIMS {
-                let q = eden_mid_q_rot[d] * eden_mid_inv_sqrt_d;
+                let q = rot[d] * eden_mid_inv_sqrt_d;
                 eden_mid_base += c0 * q;
                 eden_mid_deltas[d] = (c1 - c0) * q;
             }
@@ -240,11 +235,8 @@ impl QueryPlan {
             mid_codec,
             prefix,
             bit_weight_msb,
-            rabitq_q,
-            rabitq_scale,
             rabitq_weights2,
             rabitq_base,
-            tail_fold_q,
             tail_fold_weights2,
             tail_fold_base,
             has_tail_fold,
@@ -258,10 +250,7 @@ impl QueryPlan {
             eden_mean_ip,
             eden_inv_sqrt_d,
             eden_codebook,
-            eden_mid_q_rot,
             eden_mid_mean_ip,
-            eden_mid_inv_sqrt_d,
-            eden_mid_codebook,
             eden_mid_base,
             eden_mid_deltas,
             eden_l0_weights,
@@ -414,8 +403,7 @@ impl Shortlist {
 
     pub fn into_sorted(mut self) -> Vec<ScoredHit> {
         // `total_cmp` is NaN-safe (unlike `partial_cmp(...).unwrap()`).
-        self.heap
-            .sort_by(|a, b| b.score.total_cmp(&a.score));
+        self.heap.sort_by(|a, b| b.score.total_cmp(&a.score));
         self.heap
     }
 
@@ -537,8 +525,7 @@ pub fn stage_prefix_ip_and_cs_split(ctx: &BlockScanCtx<'_>, state: &mut BlockSca
 
         let ub = prefix_ip
             + ctx.alpha
-                * (ctx.plan.q_mid_norm * state.mid_n[v]
-                    + ctx.plan.q_tail_norm * state.high_n[v]);
+                * (ctx.plan.q_mid_norm * state.mid_n[v] + ctx.plan.q_tail_norm * state.high_n[v]);
         if ub >= ctx.tau {
             survivors |= bit;
         }
@@ -548,6 +535,7 @@ pub fn stage_prefix_ip_and_cs_split(ctx: &BlockScanCtx<'_>, state: &mut BlockSca
 
 /// Stage: RaBitQ 1-bit mid-band IP (or EDEN b=1) for current survivors.
 pub fn stage_rabitq_ip(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
+    #[cfg(feature = "ablation")]
     if ctx.plan.mid_codec == MidCodec::EdenB1 {
         let mut cw_dot = [ctx.plan.eden_mid_base; VECTORS_PER_BLOCK];
         for d in 0..RABITQ_DIMS {
@@ -615,8 +603,8 @@ pub fn stage_s4_abs_budget(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
     let mut bits = state.survivors;
     while bits != 0 {
         let v = bits.trailing_zeros() as usize;
-        let ub = state.scores[v]
-            + ctx.alpha * state.high_n[v].max(1e-6) * w_s4 * ctx.plan.s4_abs_budget;
+        let ub =
+            state.scores[v] + ctx.alpha * state.high_n[v].max(1e-6) * w_s4 * ctx.plan.s4_abs_budget;
         if ub >= ctx.tau {
             survivors3 |= 1u64 << v;
         }
@@ -716,12 +704,9 @@ pub fn scan_block(
     plan: &QueryPlan,
     cfg: &EngineConfig,
     shortlist: &mut Shortlist,
-    time_lo: Option<u32>,
-    time_hi: Option<u32>,
+    time_range: (Option<u32>, Option<u32>),
 ) {
-    scan_block_stats(
-        block, block_idx, plan, cfg, shortlist, time_lo, time_hi, None,
-    );
+    scan_block_stats(block, block_idx, plan, cfg, shortlist, time_range, None);
 }
 
 /// Like [`scan_block`], optionally accumulating prune counters into `stats`.
@@ -731,10 +716,10 @@ pub fn scan_block_stats(
     plan: &QueryPlan,
     cfg: &EngineConfig,
     shortlist: &mut Shortlist,
-    time_lo: Option<u32>,
-    time_hi: Option<u32>,
+    time_range: (Option<u32>, Option<u32>),
     mut stats: Option<&mut ScanStats>,
 ) {
+    let (time_lo, time_hi) = time_range;
     if cfg.temporal_filter_enable {
         if let Some(lo) = time_lo {
             if block.header.max_timestamp < lo {
@@ -783,12 +768,7 @@ pub fn scan_block_stats(
             } else {
                 plan.bit_weight_msb[d]
             };
-            accum_plane(
-                block.stratum0_sign.dim_bits[d],
-                active,
-                w,
-                &mut code_dot,
-            );
+            accum_plane(block.stratum0_sign.dim_bits[d], active, w, &mut code_dot);
         }
         let mut survivors = 0u64;
         for v in 0..VECTORS_PER_BLOCK {
@@ -825,7 +805,7 @@ pub fn scan_block_stats(
 
     run_default_scan_kernel(&ctx, &mut state, &mut stats);
     if state.survivors != 0 {
-        if let Some(s) = stats.as_deref_mut() {
+        if let Some(s) = stats {
             s.pushed += state.survivors.count_ones() as u64;
         }
         finish_push(block_idx, state.survivors, &state.scores, shortlist);
@@ -898,8 +878,7 @@ fn scan_blocks_into_stats(
                 plan,
                 cfg,
                 shortlist,
-                time_lo,
-                time_hi,
+                (time_lo, time_hi),
                 stats.as_deref_mut(),
             );
         }
@@ -926,8 +905,7 @@ fn scan_blocks_into_stats(
                         plan,
                         cfg,
                         &mut local,
-                        time_lo,
-                        time_hi,
+                        (time_lo, time_hi),
                         st,
                     );
                 }
@@ -951,8 +929,7 @@ fn scan_blocks_into_stats(
             plan,
             cfg,
             shortlist,
-            time_lo,
-            time_hi,
+            (time_lo, time_hi),
             stats.as_deref_mut(),
         );
     }
@@ -976,7 +953,9 @@ mod tests {
         for i in 0..n {
             let mut v = vec![0.0f32; dims];
             for d in 0..dims {
-                let x = ((seed.wrapping_mul(1103515245).wrapping_add(12345)
+                let x = ((seed
+                    .wrapping_mul(1103515245)
+                    .wrapping_add(12345)
                     .wrapping_add((i as u32).wrapping_mul(9973))
                     .wrapping_add((d as u32).wrapping_mul(7919)))
                     % 10_007) as f32
@@ -1034,10 +1013,12 @@ mod tests {
         let dims = 768;
         let (block, rows) = synth_block(7, 32, dims);
         let plan = QueryPlan::from_query(&rows[3], dims);
-        let mut cfg = EngineConfig::default();
-        cfg.embed_dims = dims;
-        cfg.shortlist_cand = 16;
-        cfg.numa_sharding = false;
+        let cfg = EngineConfig {
+            embed_dims: dims,
+            shortlist_cand: 16,
+            numa_sharding: false,
+            ..EngineConfig::default()
+        };
 
         let a = scan_blocks(&[block], &plan, &cfg, None, None);
         let b = scan_blocks(&[block], &plan, &cfg, None, None);
@@ -1085,10 +1066,12 @@ mod tests {
         let dims = 768;
         let (block, rows) = synth_block(11, 64, dims);
         let plan = QueryPlan::from_query(&rows[1], dims);
-        let mut cfg = EngineConfig::default();
-        cfg.embed_dims = dims;
-        cfg.shortlist_cand = 16;
-        cfg.numa_sharding = false;
+        let cfg = EngineConfig {
+            embed_dims: dims,
+            shortlist_cand: 16,
+            numa_sharding: false,
+            ..EngineConfig::default()
+        };
 
         let direct = scan_blocks(&[block], &plan, &cfg, None, None);
         let mut shortlist = Shortlist::new(cfg.shortlist_cand);
@@ -1108,11 +1091,13 @@ mod tests {
         let (block, rows) = synth_block(99, 64, dims);
         let plan = QueryPlan::from_query(&rows[0], dims);
 
-        let mut cfg_full = EngineConfig::default();
-        cfg_full.embed_dims = dims;
-        cfg_full.strata_depth = StrataDepth::Full64b;
-        cfg_full.shortlist_cand = 64;
-        cfg_full.numa_sharding = false;
+        let cfg_full = EngineConfig {
+            embed_dims: dims,
+            strata_depth: StrataDepth::Full64b,
+            shortlist_cand: 64,
+            numa_sharding: false,
+            ..EngineConfig::default()
+        };
 
         let mut cfg_l1 = cfg_full.clone();
         cfg_l1.strata_depth = StrataDepth::L1Rabitq;

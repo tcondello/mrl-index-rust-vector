@@ -91,7 +91,7 @@ impl MmapF32Matrix {
             });
         }
         // bytemuck cast needs align(4); mmap offset is page-aligned so OK.
-        if mmap.as_ptr() as usize % std::mem::align_of::<f32>() != 0 {
+        if !(mmap.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
             return Err(CorpusError::CorruptSize {
                 expected,
                 got: mmap.len(),
@@ -165,10 +165,7 @@ impl RetrievalBenchData {
             .neighbors_file
             .as_deref()
             .ok_or_else(|| CorpusError::MissingManifest(dir.join("neighbors.jsonl")))?;
-        let qrels_name = manifest
-            .qrels_file
-            .as_deref()
-            .unwrap_or("qrels.jsonl");
+        let qrels_name = manifest.qrels_file.as_deref().unwrap_or("qrels.jsonl");
 
         eprintln!(
             "mmap corpus embeddings {} (n={} dims={}) …",
@@ -179,8 +176,7 @@ impl RetrievalBenchData {
             manifest.n,
             manifest.dims,
         )?;
-        let query_embeddings =
-            read_f32_matrix(&dir.join(q_emb_name), n_queries, manifest.dims)?;
+        let query_embeddings = read_f32_matrix(&dir.join(q_emb_name), n_queries, manifest.dims)?;
 
         let mut neighbors = vec![Vec::new(); n_queries];
         let nf = File::open(dir.join(neighbors_name))?;
@@ -255,7 +251,7 @@ fn read_f32_matrix(path: &Path, rows: usize, dims: usize) -> Result<Vec<f32>, Co
         });
     }
     let mut out = vec![0.0f32; rows * dims];
-    for (i, chunk) in buf.chunks_exact(4).enumerate() {
+    for (i, chunk) in buf.as_chunks::<4>().0.iter().enumerate() {
         out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     Ok(out)
@@ -294,8 +290,7 @@ fn encode_corpus_mmap_ivf(
                 );
                 (blocks, Some(fit), Some(ivf))
             } else {
-                let blocks =
-                    encode_f32_corpus_par(&enc, emb.as_slice(), emb.rows(), source::DOC);
+                let blocks = encode_f32_corpus_par(&enc, emb.as_slice(), emb.rows(), source::DOC);
                 (blocks, Some(fit), None)
             }
         }
@@ -461,6 +456,7 @@ impl Default for RetrievalBenchParams {
 
 fn strata_name(s: StrataDepth) -> String {
     match s {
+        #[cfg(feature = "ablation")]
         StrataDepth::L0Only => "l0_only".into(),
         StrataDepth::L1Rabitq => "l1_rabitq".into(),
         StrataDepth::Full64b => "full_64b".into(),
@@ -556,9 +552,7 @@ pub fn run_retrieval_bench_params_ex(
         (ivf_index_dir, params.ivf_nlist)
     {
         match load_ivf_index(dir) {
-            Ok((blocks, ivf))
-                if ivf.nlist == nlist && ivf.cluster_dims == cluster_dims =>
-            {
+            Ok((blocks, ivf)) if ivf.nlist == nlist && ivf.cluster_dims == cluster_dims => {
                 eprintln!(
                     "loaded IVF index from {} ({} blocks, nlist={}, dims={})",
                     dir.display(),
@@ -599,7 +593,10 @@ pub fn run_retrieval_bench_params_ex(
                 rebuild_and_save(dir, nlist)
             }
             Err(e) => {
-                eprintln!("IVF cache load failed ({}): {e}; rebuilding …", dir.display());
+                eprintln!(
+                    "IVF cache load failed ({}): {e}; rebuilding …",
+                    dir.display()
+                );
                 rebuild_and_save(dir, nlist)
             }
         }
@@ -644,11 +641,7 @@ pub fn run_retrieval_bench_params_ex(
                 ))
             })?;
         let store = match Stage2Store::open(&path_buf) {
-            Ok(s)
-                if s.meta().n == n
-                    && s.meta().dims == dims
-                    && s.meta().bits == bits =>
-            {
+            Ok(s) if s.meta().n == n && s.meta().dims == dims && s.meta().bits == bits => {
                 eprintln!(
                     "loaded Stage-2 from {} (n={}, bits={:?}, {} B/vec)",
                     path_buf.display(),
@@ -659,10 +652,7 @@ pub fn run_retrieval_bench_params_ex(
                 s
             }
             Ok(_) | Err(_) => {
-                eprintln!(
-                    "building Stage-2 ({bits:?}) → {} …",
-                    path_buf.display()
-                );
+                eprintln!("building Stage-2 ({bits:?}) → {} …", path_buf.display());
                 data.corpus_embeddings.advise_sequential();
                 let t0 = Instant::now();
                 let s = Stage2Store::build_from_f32(
@@ -687,18 +677,31 @@ pub fn run_retrieval_bench_params_ex(
         None
     };
 
-    Ok(eval_retrieval_on_blocks(
+    Ok(eval_retrieval_on_blocks(EvalRetrievalArgs {
         label,
-        &data,
-        &blocks,
+        data: &data,
+        blocks: &blocks,
         n_queries,
         params,
         encode_ms,
         prefix_codec,
-        eden_fit.as_ref(),
-        ivf.as_ref(),
-        stage2.as_ref(),
-    ))
+        eden_fit: eden_fit.as_ref(),
+        ivf: ivf.as_ref(),
+        stage2: stage2.as_ref(),
+    }))
+}
+
+/// Inputs for [`run_retrieval_sweep`] / [`run_retrieval_sweep_ex`].
+pub struct RetrievalSweepArgs<'a> {
+    pub data_dir: &'a Path,
+    pub n_queries: Option<usize>,
+    pub strata: StrataDepth,
+    pub shortlists: &'a [usize],
+    pub w_s4_values: &'a [f32],
+    pub cs_values: &'a [f32],
+    pub label_prefix: &'a str,
+    pub out_dir: Option<&'a Path>,
+    pub collect_scan_stats: bool,
 }
 
 /// Encode PaxBlocks once, then evaluate many `(w_s4, cs_tolerance, shortlist)` cells.
@@ -707,16 +710,19 @@ pub fn run_retrieval_bench_params_ex(
 /// When `out_dir` is set, each cell JSON is written immediately (crash-safe).
 /// When `collect_scan_stats` is true, prune keep-rates are recorded (parallel-safe).
 pub fn run_retrieval_sweep(
-    data_dir: &Path,
-    n_queries: Option<usize>,
-    strata: StrataDepth,
-    shortlists: &[usize],
-    w_s4_values: &[f32],
-    cs_values: &[f32],
-    label_prefix: &str,
-    out_dir: Option<&Path>,
+    args: RetrievalSweepArgs<'_>,
 ) -> Result<Vec<RetrievalBenchReport>, CorpusError> {
-    run_retrieval_sweep_ex(
+    run_retrieval_sweep_ex(RetrievalSweepArgs {
+        collect_scan_stats: true,
+        ..args
+    })
+}
+
+/// Extended sweep with explicit keep-rate collection control.
+pub fn run_retrieval_sweep_ex(
+    args: RetrievalSweepArgs<'_>,
+) -> Result<Vec<RetrievalBenchReport>, CorpusError> {
+    let RetrievalSweepArgs {
         data_dir,
         n_queries,
         strata,
@@ -725,22 +731,8 @@ pub fn run_retrieval_sweep(
         cs_values,
         label_prefix,
         out_dir,
-        true,
-    )
-}
-
-/// Extended sweep with explicit keep-rate collection control.
-pub fn run_retrieval_sweep_ex(
-    data_dir: &Path,
-    n_queries: Option<usize>,
-    strata: StrataDepth,
-    shortlists: &[usize],
-    w_s4_values: &[f32],
-    cs_values: &[f32],
-    label_prefix: &str,
-    out_dir: Option<&Path>,
-    collect_scan_stats: bool,
-) -> Result<Vec<RetrievalBenchReport>, CorpusError> {
+        collect_scan_stats,
+    } = args;
     let data = RetrievalBenchData::load(data_dir)?;
     let dims = data.dims();
     let n = data.n_corpus();
@@ -751,7 +743,9 @@ pub fn run_retrieval_sweep_ex(
     let t_enc = Instant::now();
     let prefix_codec = EngineConfig::default().prefix_codec;
     let eden_seed = EngineConfig::default().eden_seed;
-    eprintln!("encode PaxBlocks once n={n} dims={dims} prefix={prefix_codec:?} (sweep reuses blocks) …");
+    eprintln!(
+        "encode PaxBlocks once n={n} dims={dims} prefix={prefix_codec:?} (sweep reuses blocks) …"
+    );
     let (blocks, eden_fit) = encode_corpus_mmap(&data.corpus_embeddings, prefix_codec, eden_seed);
     let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
     eprintln!(
@@ -786,18 +780,18 @@ pub fn run_retrieval_sweep_ex(
                     stage2_top_k: 128,
                     stage2_bits: 4,
                 };
-                let report = eval_retrieval_on_blocks(
-                    &label,
-                    &data,
-                    &blocks,
+                let report = eval_retrieval_on_blocks(EvalRetrievalArgs {
+                    label: &label,
+                    data: &data,
+                    blocks: &blocks,
                     n_queries,
                     params,
                     encode_ms,
                     prefix_codec,
-                    eden_fit.as_ref(),
-                    None,
-                    None,
-                );
+                    eden_fit: eden_fit.as_ref(),
+                    ivf: None,
+                    stage2: None,
+                });
                 report.print_summary();
                 if let Some(dir) = out_dir {
                     let path = dir.join(format!("cell_{cell_i:03}_{label}.json"));
@@ -812,35 +806,60 @@ pub fn run_retrieval_sweep_ex(
     Ok(reports)
 }
 
-fn eval_retrieval_on_blocks(
-    label: &str,
-    data: &RetrievalBenchData,
-    blocks: &[PaxBlock64],
+struct EvalRetrievalArgs<'a> {
+    label: &'a str,
+    data: &'a RetrievalBenchData,
+    blocks: &'a [PaxBlock64],
     n_queries: usize,
     params: RetrievalBenchParams,
     encode_ms: f64,
     prefix_codec: PrefixCodec,
-    eden_fit: Option<&EdenFit>,
-    ivf: Option<&IvfIndex>,
-    stage2: Option<&Stage2Store>,
-) -> RetrievalBenchReport {
+    eden_fit: Option<&'a EdenFit>,
+    ivf: Option<&'a IvfIndex>,
+    stage2: Option<&'a Stage2Store>,
+}
+
+fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport {
+    let EvalRetrievalArgs {
+        label,
+        data,
+        blocks,
+        n_queries,
+        params,
+        encode_ms,
+        prefix_codec,
+        eden_fit,
+        ivf,
+        stage2,
+    } = args;
     let dims = data.dims();
     let n = data.n_corpus();
 
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = dims;
-    cfg.shortlist_cand = params.shortlist;
-    cfg.strata_depth = params.strata;
-    cfg.allow_l0_ablation = matches!(params.strata, StrataDepth::L0Only);
-    cfg.stratum4_weight = params.stratum4_weight;
-    cfg.cs_tolerance = params.cs_tolerance;
-    cfg.temporal_filter_enable = false;
-    cfg.prefix_codec = prefix_codec;
-    cfg.ivf_nlist = params.ivf_nlist;
-    cfg.ivf_nprobe = params.ivf_nprobe;
-    cfg.stage2_rerank = params.stage2_rerank && stage2.is_some();
-    cfg.stage2_top_k = params.stage2_top_k;
-    cfg.stage2_bits = params.stage2_bits;
+    let cfg = EngineConfig {
+        embed_dims: dims,
+        shortlist_cand: params.shortlist,
+        strata_depth: params.strata,
+        allow_l0_ablation: {
+            #[cfg(feature = "ablation")]
+            {
+                matches!(params.strata, StrataDepth::L0Only)
+            }
+            #[cfg(not(feature = "ablation"))]
+            {
+                false
+            }
+        },
+        stratum4_weight: params.stratum4_weight,
+        cs_tolerance: params.cs_tolerance,
+        temporal_filter_enable: false,
+        prefix_codec,
+        ivf_nlist: params.ivf_nlist,
+        ivf_nprobe: params.ivf_nprobe,
+        stage2_rerank: params.stage2_rerank && stage2.is_some(),
+        stage2_top_k: params.stage2_top_k,
+        stage2_bits: params.stage2_bits,
+        ..EngineConfig::default()
+    };
 
     let mut coverage10 = 0.0;
     let mut rerank10 = 0.0;
@@ -857,9 +876,7 @@ fn eval_retrieval_on_blocks(
     let mut blocks_probed_sum = 0.0;
     let mut scan_stats = crate::scan::ScanStats::default();
     let pipe = match eden_fit {
-        Some(fit) if prefix_codec == PrefixCodec::EdenProd => {
-            QueryPipeline::with_eden(&cfg, fit)
-        }
+        Some(fit) if prefix_codec == PrefixCodec::EdenProd => QueryPipeline::with_eden(&cfg, fit),
         _ => QueryPipeline::new(&cfg),
     };
 
@@ -890,14 +907,7 @@ fn eval_retrieval_on_blocks(
             scan_ivf_blocks_with_clusters(blocks, &plan, &cfg, ivf_idx, &clusters)
         } else if params.collect_scan_stats {
             blocks_probed_sum += blocks.len() as f64;
-            crate::scan::scan_blocks_stats(
-                blocks,
-                &plan,
-                &cfg,
-                None,
-                None,
-                Some(&mut scan_stats),
-            )
+            crate::scan::scan_blocks_stats(blocks, &plan, &cfg, None, None, Some(&mut scan_stats))
         } else {
             blocks_probed_sum += blocks.len() as f64;
             crate::scan::scan_blocks(blocks, &plan, &cfg, None, None)
@@ -993,7 +1003,9 @@ fn eval_retrieval_on_blocks(
         reranked_recall_at_256: Some(rerank256 / n_queries as f64),
         ivf_nlist: params.ivf_nlist,
         ivf_nprobe: params.ivf_nprobe,
-        blocks_probed_frac: Some((blocks_probed_sum / n_queries as f64) / blocks.len().max(1) as f64),
+        blocks_probed_frac: Some(
+            (blocks_probed_sum / n_queries as f64) / blocks.len().max(1) as f64,
+        ),
         mean_centroid_ms: if ivf.is_some() {
             Some(centroid_ms_sum / n_queries as f64)
         } else {
@@ -1136,13 +1148,24 @@ pub fn run_precision_rerank_bench(
     let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
     data.corpus_embeddings.advise_random();
 
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = dims;
-    cfg.shortlist_cand = shortlist;
-    cfg.strata_depth = strata;
-    cfg.allow_l0_ablation = matches!(strata, StrataDepth::L0Only);
-    cfg.temporal_filter_enable = false;
-    cfg.prefix_codec = prefix_codec;
+    let cfg = EngineConfig {
+        embed_dims: dims,
+        shortlist_cand: shortlist,
+        strata_depth: strata,
+        allow_l0_ablation: {
+            #[cfg(feature = "ablation")]
+            {
+                matches!(strata, StrataDepth::L0Only)
+            }
+            #[cfg(not(feature = "ablation"))]
+            {
+                false
+            }
+        },
+        temporal_filter_enable: false,
+        prefix_codec,
+        ..EngineConfig::default()
+    };
 
     let precisions = [
         RerankPrecision::Fp32,
@@ -1157,9 +1180,7 @@ pub fn run_precision_rerank_bench(
     let mut scan_ms_sum = 0.0;
 
     let pipe = match eden_fit.as_ref() {
-        Some(fit) if prefix_codec == PrefixCodec::EdenProd => {
-            QueryPipeline::with_eden(&cfg, fit)
-        }
+        Some(fit) if prefix_codec == PrefixCodec::EdenProd => QueryPipeline::with_eden(&cfg, fit),
         _ => QueryPipeline::new(&cfg),
     };
     let progress_every = (n_queries / 20).max(1);
@@ -1192,11 +1213,7 @@ pub fn run_precision_rerank_bench(
         }
 
         if (qi + 1) % progress_every == 0 || qi + 1 == n_queries {
-            eprintln!(
-                "  precision-bench queries {}/{}",
-                qi + 1,
-                n_queries
-            );
+            eprintln!("  precision-bench queries {}/{}", qi + 1, n_queries);
         }
     }
 
@@ -1217,11 +1234,7 @@ pub fn run_precision_rerank_bench(
             reranked_recall_at_10: rr,
             qrels_recall_at_10: qrels_r10[pi] / qrels_denom,
             qrels_ndcg_at_10: ndcg[pi] / qrels_denom,
-            recall_parity_vs_fp32: if fp32_r10 > 0.0 {
-                rr / fp32_r10
-            } else {
-                1.0
-            },
+            recall_parity_vs_fp32: if fp32_r10 > 0.0 { rr / fp32_r10 } else { 1.0 },
             mean_rerank_us: rerank_us[pi] / n_queries as f64,
             mean_scan_ms,
             encode_ms,

@@ -145,8 +145,8 @@ impl SegmentReader {
                 let mut owned = Vec::with_capacity(n);
                 for i in 0..n {
                     let start = i * BLOCK_BYTES;
-                    let block = *PaxBlock64::from_bytes(&buf[start..start + BLOCK_BYTES])
-                        .expect("block");
+                    let block =
+                        *PaxBlock64::from_bytes(&buf[start..start + BLOCK_BYTES]).expect("block");
                     owned.push(block);
                 }
                 Ok(Self {

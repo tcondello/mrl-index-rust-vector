@@ -37,31 +37,23 @@ fn eval_variant(
     let blocks = match (prefix_codec, fit) {
         (PrefixCodec::EdenProd, Some(f)) => {
             let enc = EdenPrefixEncoder::new(dims, f.clone());
-            encode_f32_corpus_par(
-                &enc,
-                data.corpus_embeddings.as_slice(),
-                n,
-                source::DOC,
-            )
+            encode_f32_corpus_par(&enc, data.corpus_embeddings.as_slice(), n, source::DOC)
         }
         _ => {
             let enc = QuantizeEncoder::new(dims);
-            encode_f32_corpus_par(
-                &enc,
-                data.corpus_embeddings.as_slice(),
-                n,
-                source::DOC,
-            )
+            encode_f32_corpus_par(&enc, data.corpus_embeddings.as_slice(), n, source::DOC)
         }
     };
     let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = dims;
-    cfg.shortlist_cand = shortlist;
-    cfg.strata_depth = StrataDepth::Full64b;
-    cfg.temporal_filter_enable = false;
-    cfg.prefix_codec = prefix_codec;
+    let cfg = EngineConfig {
+        embed_dims: dims,
+        shortlist_cand: shortlist,
+        strata_depth: StrataDepth::Full64b,
+        temporal_filter_enable: false,
+        prefix_codec,
+        ..Default::default()
+    };
 
     let pipe = match fit {
         Some(f) if prefix_codec == PrefixCodec::EdenProd => QueryPipeline::with_eden(&cfg, f),

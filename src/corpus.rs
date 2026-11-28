@@ -92,7 +92,7 @@ impl MrlCorpus {
             });
         }
         let mut embeddings = vec![0.0f32; manifest.n * manifest.dims];
-        for (i, chunk) in buf.chunks_exact(4).enumerate() {
+        for (i, chunk) in buf.as_chunks::<4>().0.iter().enumerate() {
             embeddings[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
 

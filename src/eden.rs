@@ -12,35 +12,35 @@ use crate::block::MRL_PREFIX_DIMS;
 use crate::rotate::fwht_inplace;
 
 /// Fixed Lloyd–Max N(0,1) centroids for b=1..=4 (enough for our probes).
-const B1: [f32; 2] = [-0.79788456, 0.79788456];
-const B2: [f32; 4] = [-1.51041761, -0.45278003, 0.45278003, 1.51041761];
+const B1: [f32; 2] = [-0.797_884_6, 0.797_884_6];
+const B2: [f32; 4] = [-1.510_417_6, -0.45278003, 0.45278003, 1.510_417_6];
 const B3: [f32; 8] = [
-    -2.15194570,
-    -1.34390928,
-    -0.75600528,
+    -2.151_945_6,
+    -1.343_909_3,
+    -0.756_005_3,
     -0.24509418,
     0.24509418,
-    0.75600528,
-    1.34390928,
-    2.15194570,
+    0.756_005_3,
+    1.343_909_3,
+    2.151_945_6,
 ];
 const B4: [f32; 16] = [
-    -2.73258958,
-    -2.06901724,
-    -1.61804640,
-    -1.25623121,
+    -2.732_589_5,
+    -2.069_017_2,
+    -1.618_046_4,
+    -1.256_231_2,
     -0.94234046,
     -0.65675912,
-    -0.38804830,
+    -0.388_048_3,
     -0.12839503,
     0.12839503,
-    0.38804830,
+    0.388_048_3,
     0.65675912,
     0.94234046,
-    1.25623121,
-    1.61804640,
-    2.06901724,
-    2.73258958,
+    1.256_231_2,
+    1.618_046_4,
+    2.069_017_2,
+    2.732_589_5,
 ];
 
 #[inline]
@@ -113,7 +113,11 @@ pub struct EdenFit {
 }
 
 impl EdenFit {
-    pub fn fit_prefix(corpus_rows: impl Iterator<Item = impl AsRef<[f32]>>, bits: u8, seed: u64) -> Self {
+    pub fn fit_prefix(
+        corpus_rows: impl Iterator<Item = impl AsRef<[f32]>>,
+        bits: u8,
+        seed: u64,
+    ) -> Self {
         Self::fit_slice(corpus_rows, MRL_PREFIX_DIMS, bits, seed)
     }
 
@@ -135,7 +139,10 @@ impl EdenFit {
         seed: u64,
     ) -> Self {
         assert!((1..=4).contains(&bits));
-        assert!(dim.is_power_of_two(), "EDEN slice dim must be 2^k, got {dim}");
+        assert!(
+            dim.is_power_of_two(),
+            "EDEN slice dim must be 2^k, got {dim}"
+        );
         let mut mean = vec![0.0f32; dim];
         let mut n = 0u64;
         for row in corpus_rows {
@@ -198,7 +205,8 @@ impl EdenFit {
 
     pub fn load_json(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
         let s = std::fs::read_to_string(path)?;
-        serde_json::from_str(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        serde_json::from_str(&s)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 }
 

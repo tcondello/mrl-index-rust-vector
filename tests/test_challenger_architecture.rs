@@ -7,6 +7,7 @@
 //! 3. Grounding in repository benchmarks: scan_bench throughput, MS MARCO 8.8M memory footprint,
 //!    and shortlist reranking tradeoffs.
 
+#![allow(clippy::needless_range_loop, clippy::manual_memcpy)]
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -31,29 +32,16 @@ fn simulate_metal_shader_threadgroup(
     let mut block = PaxBlock64::zeroed();
 
     // Copy metadata
-    for v in 0..64 {
-        block.meta[v] = meta[v];
-    }
+    block.meta.copy_from_slice(meta);
 
     // Cast 64-bit stratum arrays to u32 slices
-    let s1_u32: &mut [u32; 256] = unsafe {
-        std::mem::transmute(&mut block.stratum1_rabitq.dim_bits)
-    };
-    let s4_u32: &mut [u32; 128] = unsafe {
-        std::mem::transmute(&mut block.stratum4_mid.dim_bits)
-    };
-    let s0_u32: &mut [u32; 128] = unsafe {
-        std::mem::transmute(&mut block.stratum0_sign.dim_bits)
-    };
-    let s2_u32: &mut [u32; 128] = unsafe {
-        std::mem::transmute(&mut block.stratum2_msb1.dim_bits)
-    };
-    let s3_u32: &mut [u32; 128] = unsafe {
-        std::mem::transmute(&mut block.stratum3_msb2.dim_bits)
-    };
-    let s5_u32: &mut [u32; 128] = unsafe {
-        std::mem::transmute(&mut block.stratum5_lsb.dim_bits)
-    };
+    let s1_u32: &mut [u32; 256] =
+        unsafe { std::mem::transmute(&mut block.stratum1_rabitq.dim_bits) };
+    let s4_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum4_mid.dim_bits) };
+    let s0_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum0_sign.dim_bits) };
+    let s2_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum2_msb1.dim_bits) };
+    let s3_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum3_msb2.dim_bits) };
+    let s5_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum5_lsb.dim_bits) };
 
     // Simulate 2 SIMD-groups of 32 threads
     for simdgroup_id in 0..2 {
@@ -95,10 +83,18 @@ fn simulate_metal_shader_threadgroup(
                 let scale = meta[local_v].scale_f32();
                 let q_val = ((coord - offset) * scale).round().clamp(0.0, 15.0) as u8;
 
-                if (q_val & 0x8) != 0 { b3 |= 1 << lane; }
-                if (q_val & 0x4) != 0 { b2 |= 1 << lane; }
-                if (q_val & 0x2) != 0 { b1 |= 1 << lane; }
-                if (q_val & 0x1) != 0 { b0 |= 1 << lane; }
+                if (q_val & 0x8) != 0 {
+                    b3 |= 1 << lane;
+                }
+                if (q_val & 0x4) != 0 {
+                    b2 |= 1 << lane;
+                }
+                if (q_val & 0x2) != 0 {
+                    b1 |= 1 << lane;
+                }
+                if (q_val & 0x1) != 0 {
+                    b0 |= 1 << lane;
+                }
             }
 
             let out_idx = d * 2 + simdgroup_id;
@@ -121,7 +117,12 @@ fn test_metal_shader_disjoint_indexing_and_endianness() {
 
     // Create random test features and metadata
     let mut features = [[0.0f32; 256]; 64];
-    let mut meta = [VectorMeta { scale: 0, offset: 0, tail_norm: 0, flags: 0 }; 64];
+    let mut meta = [VectorMeta {
+        scale: 0,
+        offset: 0,
+        tail_norm: 0,
+        flags: 0,
+    }; 64];
 
     for v in 0..64 {
         for d in 0..256 {
@@ -212,7 +213,7 @@ fn test_concurrent_disjoint_word_write_race_freedom() {
             for d in 0..NUM_WORDS_64 {
                 let pattern: u32 = 0xAAAA_0000 | ((trial * 256 + d) as u32 & 0xFFFF);
                 unsafe {
-                    std::ptr::write(u32_ptr.add(d * 2 + 0), pattern);
+                    std::ptr::write(u32_ptr.add(d * 2), pattern);
                 }
             }
         });
@@ -238,13 +239,13 @@ fn test_concurrent_disjoint_word_write_race_freedom() {
         t1.join().unwrap();
 
         // Verify that the resulting buffer as u64 words contains exactly the combined patterns
-        let u64_slice: &[u64] = unsafe {
-            std::slice::from_raw_parts(buffer.as_ptr() as *const u64, NUM_WORDS_64)
-        };
+        let u64_slice: &[u64] =
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u64, NUM_WORDS_64) };
 
         for d in 0..NUM_WORDS_64 {
             let expected_lo = (0xAAAA_0000 | ((trial * 256 + d) as u32 & 0xFFFF)) as u64;
-            let expected_hi = ((0x5555_0000 | (((trial * 256 + d) ^ 0xFFFF) as u32 & 0xFFFF)) as u64) << 32;
+            let expected_hi =
+                ((0x5555_0000 | (((trial * 256 + d) ^ 0xFFFF) as u32 & 0xFFFF)) as u64) << 32;
             let expected_u64 = expected_hi | expected_lo;
 
             assert_eq!(
@@ -262,8 +263,16 @@ fn test_concurrent_disjoint_word_write_race_freedom() {
 #[test]
 fn test_paxblock64_layout_and_darwin_page_alignment() {
     // 1. PaxBlock64 size and alignment
-    assert_eq!(size_of::<PaxBlock64>(), 4096, "PaxBlock64 must be exactly 4,096 bytes");
-    assert_eq!(align_of::<PaxBlock64>(), 4096, "PaxBlock64 must be 4,096-byte aligned");
+    assert_eq!(
+        size_of::<PaxBlock64>(),
+        4096,
+        "PaxBlock64 must be exactly 4,096 bytes"
+    );
+    assert_eq!(
+        align_of::<PaxBlock64>(),
+        4096,
+        "PaxBlock64 must be 4,096-byte aligned"
+    );
     assert_eq!(BLOCK_BYTES, 4096);
 
     // 2. Exact 4 x PaxBlock64 == 16,384 bytes == 1 Darwin VM Page
@@ -335,21 +344,30 @@ fn test_quantitative_msmarco_footprint_and_bandwidth_claims() {
     let fp32_total_bytes = n_passages as u64 * fp32_bytes_per_vec as u64;
     let fp32_gb = fp32_total_bytes as f64 / 1e9;
     assert_eq!(fp32_bytes_per_vec, 3072);
-    assert!((fp32_gb - 27.162).abs() < 0.01, "FP32 total GB should be 27.16 GB");
+    assert!(
+        (fp32_gb - 27.162).abs() < 0.01,
+        "FP32 total GB should be 27.16 GB"
+    );
 
     // 2. FP16 Vectors
     let fp16_bytes_per_vec = d_model * 2; // 1536 B
     let fp16_total_bytes = n_passages as u64 * fp16_bytes_per_vec as u64;
     let fp16_gb = fp16_total_bytes as f64 / 1e9;
     assert_eq!(fp16_bytes_per_vec, 1536);
-    assert!((fp16_gb - 13.581).abs() < 0.01, "FP16 total GB should be 13.58 GB");
+    assert!(
+        (fp16_gb - 13.581).abs() < 0.01,
+        "FP16 total GB should be 13.58 GB"
+    );
 
     // 3. INT8 Scaled Codes (768 bytes + 2 bytes scale = 770 B)
     let int8_bytes_per_vec = 768 + 2;
     let int8_total_bytes = n_passages as u64 * int8_bytes_per_vec as u64;
     let int8_gb = int8_total_bytes as f64 / 1e9;
     assert_eq!(int8_bytes_per_vec, 770);
-    assert!((int8_gb - 6.808).abs() < 0.01, "INT8 total GB should be 6.81 GB");
+    assert!(
+        (int8_gb - 6.808).abs() < 0.01,
+        "INT8 total GB should be 6.81 GB"
+    );
 
     // 4. PaxBlock64 Macro-Blocks (4096 B / 64 vecs = 64 B/vec)
     let pax_bytes_per_vec = 64usize;
@@ -357,7 +375,10 @@ fn test_quantitative_msmarco_footprint_and_bandwidth_claims() {
     let pax_mb = pax_total_bytes as f64 / 1e6;
     let compression_ratio = fp32_bytes_per_vec as f64 / pax_bytes_per_vec as f64;
     assert_eq!(pax_bytes_per_vec, 64);
-    assert!((pax_mb - 565.88).abs() < 0.1, "PaxBlock64 total MB should be 565.88 MB");
+    assert!(
+        (pax_mb - 565.88).abs() < 0.1,
+        "PaxBlock64 total MB should be 565.88 MB"
+    );
     assert_eq!(compression_ratio, 48.0);
 
     // 5. Bandwidth consumption at 42.4 Mvecs/s
@@ -370,13 +391,19 @@ fn test_quantitative_msmarco_footprint_and_bandwidth_claims() {
     assert!((fp32_bw - 130.25).abs() < 0.1, "FP32 bandwidth: 130.3 GB/s");
     assert!((fp16_bw - 65.13).abs() < 0.1, "FP16 bandwidth: 65.1 GB/s");
     assert!((int8_bw - 32.65).abs() < 0.1, "INT8 bandwidth: 32.6 GB/s");
-    assert!((pax_bw - 2.71).abs() < 0.02, "PaxBlock64 bandwidth: 2.71 GB/s");
+    assert!(
+        (pax_bw - 2.71).abs() < 0.02,
+        "PaxBlock64 bandwidth: 2.71 GB/s"
+    );
 
     // 6. Passage token index (PassageIndexEntry is 24 bytes)
     let idx_bytes_per_entry = 24usize;
     let idx_total_bytes = n_passages as u64 * idx_bytes_per_entry as u64;
     let idx_mb = idx_total_bytes as f64 / 1e6;
-    assert!((idx_mb - 212.2).abs() < 0.1, "passages.idx footprint should be 212.2 MB");
+    assert!(
+        (idx_mb - 212.2).abs() < 0.1,
+        "passages.idx footprint should be 212.2 MB"
+    );
 
     // 7. Pinned Instruction Prefix KV-Cache:
     // 12 tokens * 24 layers * 2 KV heads * 256 d_head * 2 bytes = 589,824 bytes

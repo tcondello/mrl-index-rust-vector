@@ -24,7 +24,8 @@ pub enum MidCodec {
     #[default]
     Rabitq,
     /// EDEN-prod b=1 on the mid-band (levels in stratum1; α packed in `meta.offset` when
-    /// prefix is also EDEN).
+    /// prefix is also EDEN). Ablation-only (`feature = "ablation"`).
+    #[cfg(feature = "ablation")]
     EdenB1,
 }
 
@@ -36,8 +37,9 @@ pub enum MidCodec {
 #[serde(rename_all = "snake_case")]
 pub enum StrataDepth {
     /// Sign plane only (MSB of the 4-bit MRL prefix) + loose residual CS.
-    /// Ablation-only: rejected by [`EngineConfig::validate`] unless
-    /// [`EngineConfig::allow_l0_ablation`] is set.
+    /// Ablation-only (`feature = "ablation"`); also rejected by
+    /// [`EngineConfig::validate`] unless [`EngineConfig::allow_l0_ablation`] is set.
+    #[cfg(feature = "ablation")]
     L0Only,
     /// 4-bit MRL prefix + RaBitQ mid-band (+ post-S1 CS). Skips folded S4.
     L1Rabitq,
@@ -50,7 +52,14 @@ impl StrataDepth {
     /// Whether the 4-bit MRL prefix (strata 0/2/3/5) is scored.
     #[inline]
     pub fn includes_prefix_4bit(self) -> bool {
-        !matches!(self, Self::L0Only)
+        #[cfg(feature = "ablation")]
+        {
+            !matches!(self, Self::L0Only)
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            true
+        }
     }
 
     /// Whether RaBitQ mid-band IP + post-S1 CS run.
@@ -85,12 +94,6 @@ pub struct ScanConfig {
     pub strata_depth: StrataDepth,
     pub temporal_filter_enable: bool,
     pub numa_sharding: bool,
-    /// Reserved RaBitQ confidence / z-score knob (propagated from [`EngineConfig`]).
-    pub rabitq_confidence: f32,
-    #[serde(default)]
-    pub ivf_nlist: Option<usize>,
-    #[serde(default)]
-    pub ivf_nprobe: Option<usize>,
 }
 
 impl ScanConfig {
@@ -102,9 +105,6 @@ impl ScanConfig {
             strata_depth: cfg.strata_depth,
             temporal_filter_enable: cfg.temporal_filter_enable,
             numa_sharding: cfg.numa_sharding,
-            rabitq_confidence: cfg.rabitq_confidence,
-            ivf_nlist: cfg.ivf_nlist,
-            ivf_nprobe: cfg.ivf_nprobe,
         }
     }
 
@@ -117,9 +117,6 @@ impl ScanConfig {
         }
         if !(0.05..=1.50).contains(&self.stratum4_weight) {
             return Err("stratum4_weight must be in [0.05, 1.50]".into());
-        }
-        if !(0.0..=10.0).contains(&self.rabitq_confidence) {
-            return Err("rabitq_confidence must be in [0.0, 10.0]".into());
         }
         Ok(())
     }
@@ -155,16 +152,13 @@ pub struct EngineConfig {
     /// Encoded `PaxBlock64` bits are invariant to positive fold scaling, so this
     /// can be swept without re-encoding.
     pub stratum4_weight: f32,
-    pub rabitq_confidence: f32,
 
     // Axis 3 — Latency & Batch
     pub jit_batch_size: usize,
     pub io_read_workers: usize,
-    pub max_latency_budget_ms: u64,
 
     // Axis 4 — Ingestion & Lifecycle
     pub ring_buffer_size: usize,
-    pub tombstone_compact_ratio: f32,
     pub temporal_filter_enable: bool,
 
     // Embedding geometry (fixed for a given index)
@@ -233,12 +227,9 @@ impl Default for EngineConfig {
             shortlist_cand: 256,
             cs_tolerance: 1.0,
             stratum4_weight: crate::rotate::DEFAULT_STRATUM4_WEIGHT,
-            rabitq_confidence: 2.576,
             jit_batch_size: 64,
             io_read_workers: 4,
-            max_latency_budget_ms: 100,
             ring_buffer_size: 1024,
-            tombstone_compact_ratio: 0.25,
             temporal_filter_enable: true,
             embed_dims: 384,
             mrl_prefix: 64,
@@ -271,11 +262,13 @@ impl EngineConfig {
                 self.shortlist_cand, self.final_top_k
             ));
         }
+        #[cfg(feature = "ablation")]
         if self.mid_codec == MidCodec::EdenB1 && self.prefix_codec != PrefixCodec::EdenProd {
             return Err(
                 "mid_codec=EdenB1 requires prefix_codec=EdenProd (meta.offset packs mid α)".into(),
             );
         }
+        #[cfg(feature = "ablation")]
         if self.strata_depth == StrataDepth::L0Only && !self.allow_l0_ablation {
             return Err(
                 "strata_depth=L0Only is ablation-only; set allow_l0_ablation=true or use Full64b/L1Rabitq"
@@ -316,9 +309,7 @@ impl EngineConfig {
         if self.passages_zstd {
             let kib = self.passages_zstd_dict_bytes;
             if !(32 * 1024..=128 * 1024).contains(&kib) {
-                return Err(
-                    "passages_zstd_dict_bytes must be in [32 KiB, 128 KiB]".into(),
-                );
+                return Err("passages_zstd_dict_bytes must be in [32 KiB, 128 KiB]".into());
             }
         }
         if self.use_gemma2 && self.embed_dims != 768 {
@@ -344,17 +335,6 @@ impl EngineConfig {
     pub fn scan_config(&self) -> ScanConfig {
         ScanConfig::from_engine(self)
     }
-
-    /// Strata ids touched by the scan kernel for this depth.
-    ///
-    /// `0/2/3/5` = 4-bit prefix planes, `1` = RaBitQ, `4` = folded tail.
-    pub fn active_strata(&self) -> &'static [u8] {
-        match self.strata_depth {
-            StrataDepth::L0Only => &[0],
-            StrataDepth::L1Rabitq => &[0, 1, 2, 3, 5],
-            StrataDepth::Full64b => &[0, 1, 2, 3, 4, 5],
-        }
-    }
 }
 
 #[cfg(test)]
@@ -369,26 +349,34 @@ mod tests {
 
     #[test]
     fn rejects_shortlist_below_final_top_k() {
-        let mut cfg = EngineConfig::default();
-        cfg.shortlist_cand = 8;
-        cfg.final_top_k = 10;
+        let cfg = EngineConfig {
+            shortlist_cand: 8,
+            final_top_k: 10,
+            ..EngineConfig::default()
+        };
         let err = cfg.validate().unwrap_err();
         assert!(err.contains("shortlist_cand"));
     }
 
+    #[cfg(feature = "ablation")]
     #[test]
     fn rejects_eden_b1_without_eden_prefix() {
-        let mut cfg = EngineConfig::default();
-        cfg.prefix_codec = PrefixCodec::MinMax4;
-        cfg.mid_codec = MidCodec::EdenB1;
+        let cfg = EngineConfig {
+            prefix_codec: PrefixCodec::MinMax4,
+            mid_codec: MidCodec::EdenB1,
+            ..EngineConfig::default()
+        };
         let err = cfg.validate().unwrap_err();
         assert!(err.contains("EdenB1"));
     }
 
+    #[cfg(feature = "ablation")]
     #[test]
     fn rejects_l0_only_unless_ablation_flag() {
-        let mut cfg = EngineConfig::default();
-        cfg.strata_depth = StrataDepth::L0Only;
+        let mut cfg = EngineConfig {
+            strata_depth: StrataDepth::L0Only,
+            ..EngineConfig::default()
+        };
         assert!(cfg.validate().unwrap_err().contains("L0Only"));
         cfg.allow_l0_ablation = true;
         assert!(cfg.validate().is_ok());
@@ -396,7 +384,7 @@ mod tests {
 
     #[test]
     fn serde_missing_prefix_codec_is_eden_prod() {
-        let j = r#"{"strata_depth":"full64b","slab_residency":"mmap_willneed","numa_sharding":true,"shortlist_cand":256,"cs_tolerance":1.0,"stratum4_weight":0.2,"rabitq_confidence":2.576,"jit_batch_size":64,"io_read_workers":4,"max_latency_budget_ms":100,"ring_buffer_size":1024,"tombstone_compact_ratio":0.25,"temporal_filter_enable":true,"embed_dims":768,"mrl_prefix":64,"final_top_k":10}"#;
+        let j = r#"{"strata_depth":"full64b","slab_residency":"mmap_willneed","numa_sharding":true,"shortlist_cand":256,"cs_tolerance":1.0,"stratum4_weight":0.2,"jit_batch_size":64,"io_read_workers":4,"ring_buffer_size":1024,"temporal_filter_enable":true,"embed_dims":768,"mrl_prefix":64,"final_top_k":10}"#;
         let cfg: EngineConfig = serde_json::from_str(j).unwrap();
         assert_eq!(cfg.prefix_codec, PrefixCodec::EdenProd);
     }

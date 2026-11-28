@@ -82,7 +82,7 @@ See `EngineConfig` (`src/config.rs`):
 - **Codec:** `prefix_codec` (`eden_prod` default, or `minmax4`), `mid_codec` (`rabitq` default)
 - **Memory:** `strata_depth`, `slab_residency`, `numa_sharding`
 - **Pruning:** `shortlist_cand`, `cs_tolerance`
-- **Latency:** `jit_batch_size`, `io_read_workers`, `max_latency_budget_ms`
+- **Latency:** `jit_batch_size`, `io_read_workers`
 
 ## Embeddings
 

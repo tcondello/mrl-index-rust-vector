@@ -35,9 +35,11 @@ fn bench_scan(c: &mut Criterion) {
     let dims = 384;
     let (data, q) = make_blocks(256, dims); // 16,384 vectors
     let plan = QueryPlan::from_query(&q, dims);
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = dims;
-    cfg.strata_depth = StrataDepth::Full64b;
+    let cfg = EngineConfig {
+        embed_dims: dims,
+        strata_depth: StrataDepth::Full64b,
+        ..Default::default()
+    };
 
     c.bench_function("scan_16k_full64b", |b| {
         b.iter(|| scan_blocks(&data, &plan, &cfg, None, None))

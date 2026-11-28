@@ -14,7 +14,9 @@ use crate::encoder::FusedPackedEncoder;
 use crate::gemma_embed::Gemma2Embedder;
 use crate::passage::{PassageRecord, PassageStore};
 use crate::pipeline::QueryPipeline;
-use crate::rerank::{rerank_with_query_vec, Embedder, PackedTokenBatch, RerankHit, UnifiedEmbedder};
+use crate::rerank::{
+    rerank_with_query_vec, Embedder, PackedTokenBatch, RerankHit, UnifiedEmbedder,
+};
 use crate::ring::{PendingVector, RingBuffer};
 use crate::scan::Shortlist;
 use crate::segment::{SegmentReader, SegmentWriter};
@@ -85,9 +87,7 @@ pub struct IndexEngine {
 
 impl IndexEngine {
     pub fn create(dir: impl AsRef<Path>, config: EngineConfig) -> Result<Self, EngineError> {
-        config
-            .validate()
-            .map_err(EngineError::Config)?;
+        config.validate().map_err(EngineError::Config)?;
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
 
@@ -143,9 +143,7 @@ impl IndexEngine {
         let manifest: IndexManifest =
             serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json"))?)?;
         let config = manifest.config;
-        config
-            .validate()
-            .map_err(EngineError::Config)?;
+        config.validate().map_err(EngineError::Config)?;
 
         let passages = PassageStore::open(&dir)?;
         let seg_path = dir.join("segments").join("000001.pax");
@@ -155,8 +153,7 @@ impl IndexEngine {
         let embedder = Box::new(HashingEmbedder::new(config.embed_dims));
 
         // Rebuild id_map from live slots: passages are assigned in flush order.
-        let mut id_map =
-            Vec::with_capacity(segment_reader.block_count() * VECTORS_PER_BLOCK);
+        let mut id_map = Vec::with_capacity(segment_reader.block_count() * VECTORS_PER_BLOCK);
         let mut next_pid = 0u64;
         for i in 0..segment_reader.block_count() {
             let block = segment_reader.block(i).expect("block in range");
@@ -305,10 +302,7 @@ impl IndexEngine {
         Ok(id)
     }
 
-    pub fn ingest_batch(
-        &mut self,
-        items: &[(String, u32, u32)],
-    ) -> Result<Vec<u64>, EngineError> {
+    pub fn ingest_batch(&mut self, items: &[(String, u32, u32)]) -> Result<Vec<u64>, EngineError> {
         if self.unified_embedder.is_some() {
             return self.ingest_batch_unified(items);
         }
@@ -319,12 +313,8 @@ impl IndexEngine {
         for chunk in items.chunks(batch_sz) {
             let texts: Vec<String> = chunk.iter().map(|(t, _, _)| t.clone()).collect();
             let embeds = self.embedder.embed(&texts);
-            for ((text, ts, src_raw), embedding) in chunk.iter().zip(embeds.into_iter()) {
-                let src = if *src_raw == 0 {
-                    source::DOC
-                } else {
-                    *src_raw
-                };
+            for ((text, ts, src_raw), embedding) in chunk.iter().zip(embeds) {
+                let src = if *src_raw == 0 { source::DOC } else { *src_raw };
                 let tokens = crate::embed::tokenize_u16(text);
                 let id = self.passages.append_with_tokens(
                     PassageRecord {
@@ -392,7 +382,7 @@ impl IndexEngine {
         }
 
         let full_blocks = (items.len() / VECTORS_PER_BLOCK) * VECTORS_PER_BLOCK;
-        for block_chunk in items[..full_blocks].chunks_exact(VECTORS_PER_BLOCK) {
+        for block_chunk in items[..full_blocks].as_chunks::<VECTORS_PER_BLOCK>().0 {
             let mut tokens_flat = Vec::with_capacity(VECTORS_PER_BLOCK * 32);
             let mut cu_seqlens = Vec::with_capacity(VECTORS_PER_BLOCK + 1);
             let mut ts64 = [0u32; VECTORS_PER_BLOCK];
@@ -400,11 +390,7 @@ impl IndexEngine {
             cu_seqlens.push(0u32);
 
             for (slot, (text, ts, src_raw)) in block_chunk.iter().enumerate() {
-                let src = if *src_raw == 0 {
-                    source::DOC
-                } else {
-                    *src_raw
-                };
+                let src = if *src_raw == 0 { source::DOC } else { *src_raw };
                 ts64[slot] = *ts;
                 src64[slot] = src;
 
@@ -452,12 +438,8 @@ impl IndexEngine {
         if !tail.is_empty() {
             let texts: Vec<String> = tail.iter().map(|(t, _, _)| t.clone()).collect();
             let embeds = self.embedder.embed(&texts);
-            for ((text, ts, src_raw), embedding) in tail.iter().zip(embeds.into_iter()) {
-                let src = if *src_raw == 0 {
-                    source::DOC
-                } else {
-                    *src_raw
-                };
+            for ((text, ts, src_raw), embedding) in tail.iter().zip(embeds) {
+                let src = if *src_raw == 0 { source::DOC } else { *src_raw };
                 let toks = self
                     .unified_embedder
                     .as_ref()
@@ -515,7 +497,7 @@ impl IndexEngine {
                 map.push(pid);
             }
             // Tombstoned slots still occupy layout positions — pad map to 64-aligned.
-            while map.len() % VECTORS_PER_BLOCK != 0 {
+            while !map.len().is_multiple_of(VECTORS_PER_BLOCK) {
                 map.push(u64::MAX);
             }
         }
@@ -799,9 +781,7 @@ impl IndexEngine {
             }
         }
 
-        scored_all.sort_by(|a, b| {
-            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-        });
+        scored_all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         scored_all.truncate(self.config.final_top_k);
 
         // Fetch raw UTF-8 strings ONLY for the final top_k winners that came from disk!

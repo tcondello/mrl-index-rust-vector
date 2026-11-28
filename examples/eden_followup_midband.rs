@@ -8,9 +8,7 @@ use std::env;
 use std::path::Path;
 
 use mrl_index::block::{MRL_PREFIX_DIMS, RABITQ_DIMS};
-use mrl_index::eden::{
-    encode_slice, rotate_query, score_ip, EdenFit,
-};
+use mrl_index::eden::{encode_slice, rotate_query, score_ip, EdenFit};
 use mrl_index::retrieval_bench::RetrievalBenchData;
 use mrl_index::rotate::{rabitq_bit_scale, rotate_mid_band};
 

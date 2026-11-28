@@ -49,11 +49,8 @@ impl<'a> QueryPipeline<'a> {
         }
     }
 
-    pub fn with_eden_dual(
-        cfg: &'a EngineConfig,
-        prefix: &'a EdenFit,
-        mid: &'a EdenFit,
-    ) -> Self {
+    #[cfg(feature = "ablation")]
+    pub fn with_eden_dual(cfg: &'a EngineConfig, prefix: &'a EdenFit, mid: &'a EdenFit) -> Self {
         Self {
             cfg,
             eden: Some(prefix),
@@ -63,7 +60,13 @@ impl<'a> QueryPipeline<'a> {
 
     pub fn build_plan(&self, query: &[f32]) -> QueryPlan {
         debug_assert_eq!(query.len(), self.cfg.embed_dims);
-        match (self.cfg.prefix_codec, self.cfg.mid_codec, self.eden, self.eden_mid) {
+        match (
+            self.cfg.prefix_codec,
+            self.cfg.mid_codec,
+            self.eden,
+            self.eden_mid,
+        ) {
+            #[cfg(feature = "ablation")]
             (PrefixCodec::EdenProd, MidCodec::EdenB1, Some(p), Some(m)) => {
                 QueryPlan::from_query_eden_dual(query, self.cfg.embed_dims, p, m)
             }
@@ -81,11 +84,11 @@ impl<'a> QueryPipeline<'a> {
         blocks: &[PaxBlock64],
         time_lo: Option<u32>,
         time_hi: Option<u32>,
-        mut stats: Option<&mut ScanStats>,
+        stats: Option<&mut ScanStats>,
     ) -> ScanPhase {
         let plan = self.build_plan(query);
         let t = Instant::now();
-        let hits = if let Some(s) = stats.as_deref_mut() {
+        let hits = if let Some(s) = stats {
             scan_blocks_stats(blocks, &plan, self.cfg, time_lo, time_hi, Some(s))
         } else {
             scan_blocks(blocks, &plan, self.cfg, time_lo, time_hi)
@@ -123,8 +126,7 @@ impl<'a> QueryPipeline<'a> {
                         plan,
                         self.cfg,
                         shortlist,
-                        time_lo,
-                        time_hi,
+                        (time_lo, time_hi),
                     );
                 }
             }
@@ -143,8 +145,7 @@ impl<'a> QueryPipeline<'a> {
         let plan = self.build_plan(query);
         let mut shortlist = Shortlist::new(self.cfg.shortlist_cand);
         let t = Instant::now();
-        let n_blocks =
-            self.scan_segments_into(&plan, reader, &mut shortlist, time_lo, time_hi);
+        let n_blocks = self.scan_segments_into(&plan, reader, &mut shortlist, time_lo, time_hi);
         (
             plan,
             shortlist,
@@ -217,12 +218,14 @@ mod tests {
         let src = vec![1u32; 64];
         let block = encode_block(&refs, &ts, &src, dims);
 
-        let mut cfg = EngineConfig::default();
-        cfg.embed_dims = dims;
-        cfg.strata_depth = StrataDepth::Full64b;
-        cfg.shortlist_cand = 16;
-        cfg.numa_sharding = false;
-        cfg.temporal_filter_enable = false;
+        let cfg = EngineConfig {
+            embed_dims: dims,
+            strata_depth: StrataDepth::Full64b,
+            shortlist_cand: 16,
+            numa_sharding: false,
+            temporal_filter_enable: false,
+            ..EngineConfig::default()
+        };
 
         let pipe = QueryPipeline::new(&cfg);
         let phase = pipe.scan_slab(&rows[0], &[block], None, None, None);

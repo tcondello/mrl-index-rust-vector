@@ -156,15 +156,7 @@ pub fn scan_ivf_blocks_with_clusters(
         .map(|chunk_idxs| {
             let mut local = Shortlist::with_floor(cfg.shortlist_cand, floor_tau);
             for &bi in chunk_idxs {
-                scan_block(
-                    &blocks[bi],
-                    bi as u32,
-                    plan,
-                    cfg,
-                    &mut local,
-                    None,
-                    None,
-                );
+                scan_block(&blocks[bi], bi as u32, plan, cfg, &mut local, (None, None));
             }
             local
         })
@@ -197,9 +189,7 @@ where
     let sample_n = sample_n.min(n_rows).max(nlist);
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
-    let mut sample_idx: Vec<usize> = (0..sample_n)
-        .map(|i| i * n_rows / sample_n)
-        .collect();
+    let mut sample_idx: Vec<usize> = (0..sample_n).map(|i| i * n_rows / sample_n).collect();
     for i in 0..sample_n.min(1024) {
         let j = rng.gen_range(0..sample_n);
         sample_idx.swap(i % sample_n, j);
@@ -393,21 +383,18 @@ pub fn save_ivf_index(
     for b in blocks {
         f.write_all(b.as_bytes())?;
     }
-    let meta = serde_json::to_vec_pretty(ivf).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-    })?;
+    let meta = serde_json::to_vec_pretty(ivf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     fs::write(dir.join("ivf.json"), meta)?;
     Ok(())
 }
 
 /// Load IVF slab + routing table previously written by [`save_ivf_index`].
-pub fn load_ivf_index(
-    dir: impl AsRef<Path>,
-) -> std::io::Result<(Vec<PaxBlock64>, IvfIndex)> {
+pub fn load_ivf_index(dir: impl AsRef<Path>) -> std::io::Result<(Vec<PaxBlock64>, IvfIndex)> {
     let dir = dir.as_ref();
     let meta = fs::metadata(dir.join("blocks.bin"))?;
     let size = meta.len() as usize;
-    if size % BLOCK_BYTES != 0 {
+    if !size.is_multiple_of(BLOCK_BYTES) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("blocks.bin size {size} not multiple of {BLOCK_BYTES}"),
@@ -422,9 +409,8 @@ pub fn load_ivf_index(
         File::open(dir.join("blocks.bin"))?.read_exact(dst)?;
     }
     let meta = fs::read_to_string(dir.join("ivf.json"))?;
-    let ivf: IvfIndex = serde_json::from_str(&meta).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-    })?;
+    let ivf: IvfIndex = serde_json::from_str(&meta)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok((blocks, ivf))
 }
 

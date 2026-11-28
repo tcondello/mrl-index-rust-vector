@@ -25,7 +25,13 @@ pub struct PendingVector {
 }
 
 impl PendingVector {
-    pub fn new(passage_id: u64, embedding: Vec<f32>, timestamp: u32, source: u32, text: String) -> Self {
+    pub fn new(
+        passage_id: u64,
+        embedding: Vec<f32>,
+        timestamp: u32,
+        source: u32,
+        text: String,
+    ) -> Self {
         let (embedding_f16, embedding_i8) = if embedding.len() == EMBED_DIMS_768 {
             let f16v = Fp16Vec768::from_f32(&embedding);
             let i8v = Int8Vec768::from_f32(&embedding);

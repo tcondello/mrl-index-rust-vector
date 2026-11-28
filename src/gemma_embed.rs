@@ -36,8 +36,6 @@ use crate::rotate::{augment_projection_weights, AUGMENTED_FULL_DIMS};
 
 /// Embedded Metal Shading Language (MSL) kernel source for `encode_paxblock64_fused`
 /// (`simd_ballot` with disjoint 32-bit word indexing) and `fused_rerank_dot_768`.
-pub const PAXBLOCK_FUSED_METAL_SRC: &str = include_str!("shaders/paxblock_fused.metal");
-
 /// Default Gemma-2 query task instruction prefix.
 pub const DEFAULT_QUERY_TASK_PREFIX: &str = "task: search result | query: ";
 /// Default Gemma-2 document instruction prefix.
@@ -369,22 +367,22 @@ pub struct Gemma2LayerWeights {
     pub num_kv_heads: usize,
     pub rope_theta: f32,
     pub sliding_window: Option<usize>,
-    pub input_layernorm: Vec<f32>,          // [hidden_size]
-    pub q_proj: Vec<f32>,                   // [num_heads * head_dim, hidden_size]
-    pub k_proj: Vec<f32>,                   // [num_kv_heads * head_dim, hidden_size]
-    pub v_proj: Vec<f32>,                   // [num_kv_heads * head_dim, hidden_size]
-    pub o_proj: Vec<f32>,                   // [hidden_size, num_heads * head_dim]
-    pub q_norm: Option<Vec<f32>>,           // [head_dim] (EmbeddingGemma2Attention)
-    pub k_norm: Option<Vec<f32>>,           // [head_dim] (EmbeddingGemma2Attention)
-    pub post_attention_layernorm: Vec<f32>, // [hidden_size]
+    pub input_layernorm: Vec<f32>,                    // [hidden_size]
+    pub q_proj: Vec<f32>,                             // [num_heads * head_dim, hidden_size]
+    pub k_proj: Vec<f32>,                             // [num_kv_heads * head_dim, hidden_size]
+    pub v_proj: Vec<f32>,                             // [num_kv_heads * head_dim, hidden_size]
+    pub o_proj: Vec<f32>,                             // [hidden_size, num_heads * head_dim]
+    pub q_norm: Option<Vec<f32>>,                     // [head_dim] (EmbeddingGemma2Attention)
+    pub k_norm: Option<Vec<f32>>,                     // [head_dim] (EmbeddingGemma2Attention)
+    pub post_attention_layernorm: Vec<f32>,           // [hidden_size]
     pub pre_feedforward_layernorm: Option<Vec<f32>>,  // [hidden_size]
-    pub gate_proj: Vec<f32>,                // [intermediate_size, hidden_size]
-    pub up_proj: Vec<f32>,                  // [intermediate_size, hidden_size]
-    pub down_proj: Vec<f32>,                // [hidden_size, intermediate_size]
+    pub gate_proj: Vec<f32>,                          // [intermediate_size, hidden_size]
+    pub up_proj: Vec<f32>,                            // [intermediate_size, hidden_size]
+    pub down_proj: Vec<f32>,                          // [hidden_size, intermediate_size]
     pub post_feedforward_layernorm: Option<Vec<f32>>, // [hidden_size]
-    pub ple_input_gate: Option<Vec<f32>>,   // [hidden_size, hidden_size]
-    pub ple_projection: Option<Vec<f32>>,   // [hidden_size, hidden_size]
-    pub ple_post_norm: Option<Vec<f32>>,    // [hidden_size]
+    pub ple_input_gate: Option<Vec<f32>>,             // [hidden_size, hidden_size]
+    pub ple_projection: Option<Vec<f32>>,             // [hidden_size, hidden_size]
+    pub ple_post_norm: Option<Vec<f32>>,              // [hidden_size]
     pub layer_scalar: f32,
 }
 
@@ -497,7 +495,9 @@ impl<'a> SafeTensorsView<'a> {
                     return Err(format!("size mismatch for F32 tensor `{name}`"));
                 }
                 Ok(raw
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect())
             }
@@ -506,7 +506,9 @@ impl<'a> SafeTensorsView<'a> {
                     return Err(format!("size mismatch for BF16 tensor `{name}`"));
                 }
                 Ok(raw
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
                     .collect())
             }
@@ -515,7 +517,9 @@ impl<'a> SafeTensorsView<'a> {
                     return Err(format!("size mismatch for F16 tensor `{name}`"));
                 }
                 Ok(raw
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
                     .collect())
             }
@@ -548,7 +552,7 @@ pub fn serialize_safetensors_bf16(tensors: &[(&str, &[usize], &[f32])]) -> Vec<u
         offset += nbytes;
     }
     let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map)).unwrap();
-    while header_bytes.len() % 8 != 0 {
+    while !header_bytes.len().is_multiple_of(8) {
         header_bytes.push(b' ');
     }
     let header_len = header_bytes.len() as u64;
@@ -696,7 +700,9 @@ impl Gemma2Embedder {
         let d = cfg.hidden_size;
 
         // Support both official HF `language_model.*` (`EmbeddingGemma2Model`) and generic `model.*`
-        let is_official_hf = st.tensor_shape("language_model.embed_tokens.weight").is_some();
+        let is_official_hf = st
+            .tensor_shape("language_model.embed_tokens.weight")
+            .is_some();
         let pfx_root = if is_official_hf {
             "language_model"
         } else {
@@ -834,7 +840,9 @@ impl Gemma2Embedder {
     /// 2. `GEMMA2_SNAPSHOT` environment variable if set.
     /// 3. `$HF_HOME/hub/models--google--embeddinggemma-2/snapshots/<rev>` or
     ///    `$HOME/.cache/huggingface/hub/models--google--embeddinggemma-2/snapshots/<rev>`.
-    pub fn find_default_hf_snapshot(override_dir: Option<&Path>) -> Result< std::path::PathBuf, String> {
+    pub fn find_default_hf_snapshot(
+        override_dir: Option<&Path>,
+    ) -> Result<std::path::PathBuf, String> {
         if let Some(p) = override_dir {
             if p.join("model.safetensors").exists() {
                 return Ok(p.to_path_buf());
@@ -858,7 +866,8 @@ impl Gemma2Embedder {
             std::path::PathBuf::from(hf_home).join("hub")
         } else {
             let home = std::env::var("HOME").map_err(|_| {
-                "HOME is unset; set HOME or HF_HOME / GEMMA2_SNAPSHOT to locate the model".to_string()
+                "HOME is unset; set HOME or HF_HOME / GEMMA2_SNAPSHOT to locate the model"
+                    .to_string()
             })?;
             std::path::PathBuf::from(home).join(".cache/huggingface/hub")
         };
@@ -899,7 +908,8 @@ impl Gemma2Embedder {
 
     /// Parse `tokenizer.json` (`model.vocab` + `model.merges`) for exact SentencePiece BPE tokenization.
     pub fn load_tokenizer_json(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
-        let bytes = std::fs::read(path.as_ref()).map_err(|e| format!("read tokenizer.json: {e}"))?;
+        let bytes =
+            std::fs::read(path.as_ref()).map_err(|e| format!("read tokenizer.json: {e}"))?;
         let root: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| format!("parse tokenizer.json: {e}"))?;
         let model = root
@@ -984,7 +994,11 @@ impl Gemma2Embedder {
         }
 
         let mut entries: Vec<(&str, &[usize], &[f32])> = Vec::new();
-        entries.push(("model.embed_tokens.weight", &emb_shape, &self.token_emb_table));
+        entries.push((
+            "model.embed_tokens.weight",
+            &emb_shape,
+            &self.token_emb_table,
+        ));
         for (l, lw) in self.layers.iter().enumerate() {
             let n = &names[l];
             entries.push((&n.0, &norm_shape, &lw.input_layernorm));
@@ -1444,11 +1458,7 @@ impl Gemma2Embedder {
     /// Ragged `varlen` FlashAttention forward pass over a packed token batch (`cu_seqlens`)
     /// with zero `<pad>` tokens! All linear GEMMs execute over the flattened `[total_tokens, d_model]`
     /// matrix while attention and RoPE respect sequence boundaries `cu_seqlens[b]..cu_seqlens[b+1]`.
-    fn forward_ragged_layers(
-        &self,
-        batch: PackedTokenBatch<'_>,
-        up_to_layer: usize,
-    ) -> Vec<f32> {
+    fn forward_ragged_layers(&self, batch: PackedTokenBatch<'_>, up_to_layer: usize) -> Vec<f32> {
         self.forward_ragged_layers_with_early(batch, None, up_to_layer)
             .1
     }
@@ -1674,7 +1684,10 @@ impl Gemma2Embedder {
                     for local_t in 0..seq_len {
                         let row = &mut scores[local_t * seq_len..(local_t + 1) * seq_len];
                         let (s_lo, s_hi) = if let Some(win) = sliding_win {
-                            (local_t.saturating_sub(win), (local_t + win + 1).min(seq_len))
+                            (
+                                local_t.saturating_sub(win),
+                                (local_t + win + 1).min(seq_len),
+                            )
                         } else {
                             (0, seq_len)
                         };
@@ -1797,14 +1810,28 @@ impl Gemma2Embedder {
             };
             t_norm += t0.elapsed().as_secs_f64();
             let t0 = std::time::Instant::now();
-            gemm_nt_f32(&norm_buf, &layer.gate_proj, &mut gate, total_tokens, inter, d);
+            gemm_nt_f32(
+                &norm_buf,
+                &layer.gate_proj,
+                &mut gate,
+                total_tokens,
+                inter,
+                d,
+            );
             gemm_nt_f32(&norm_buf, &layer.up_proj, &mut up, total_tokens, inter, d);
             t_gemm += t0.elapsed().as_secs_f64();
             let t0 = std::time::Instant::now();
             gelu_tanh_mul_in_place(&mut gate, &up);
             t_act += t0.elapsed().as_secs_f64();
             let t0 = std::time::Instant::now();
-            gemm_nt_f32(&gate, &layer.down_proj, &mut mlp_out, total_tokens, d, inter);
+            gemm_nt_f32(
+                &gate,
+                &layer.down_proj,
+                &mut mlp_out,
+                total_tokens,
+                d,
+                inter,
+            );
             t_gemm += t0.elapsed().as_secs_f64();
 
             let t0 = std::time::Instant::now();
@@ -1818,12 +1845,7 @@ impl Gemma2Embedder {
             t_norm += t0.elapsed().as_secs_f64();
 
             // Per-Layer Embedding (`EmbeddingGemma2TextPLEBlock`) residual sub-block
-            if let (
-                Some(ref ple_all),
-                Some(ref gate_w),
-                Some(ref proj_w),
-                Some(ref norm_w),
-            ) = (
+            if let (Some(ref ple_all), Some(ref gate_w), Some(ref proj_w), Some(ref norm_w)) = (
                 &ple_normed,
                 &layer.ple_input_gate,
                 &layer.ple_projection,
@@ -1937,7 +1959,8 @@ impl Gemma2Embedder {
         let mut out = Vec::with_capacity(b);
         for i in 0..b {
             let mut query_early_64 = [0.0f32; MRL_PREFIX_DIMS];
-            query_early_64.copy_from_slice(&early_flat[i * MRL_PREFIX_DIMS..(i + 1) * MRL_PREFIX_DIMS]);
+            query_early_64
+                .copy_from_slice(&early_flat[i * MRL_PREFIX_DIMS..(i + 1) * MRL_PREFIX_DIMS]);
             l2_normalize_slice(&mut query_early_64);
 
             let mut query_f32 = [0.0f32; EMBED_DIMS_768];
@@ -1994,7 +2017,7 @@ impl Gemma2Embedder {
         }
         assert_eq!(timestamps.len(), b);
         assert_eq!(sources.len(), b);
-        let expected_blocks = (b + VECTORS_PER_BLOCK - 1) / VECTORS_PER_BLOCK;
+        let expected_blocks = b.div_ceil(VECTORS_PER_BLOCK);
         assert!(out_blocks.len() >= expected_blocks);
 
         let d = self.cfg.hidden_size;
@@ -2277,7 +2300,7 @@ impl UnifiedEmbedder for Gemma2Embedder {
         }
         assert_eq!(timestamps.len(), b);
         assert_eq!(sources.len(), b);
-        let expected_blocks = (b + VECTORS_PER_BLOCK - 1) / VECTORS_PER_BLOCK;
+        let expected_blocks = b.div_ceil(VECTORS_PER_BLOCK);
         assert!(out_blocks.len() >= expected_blocks);
 
         let d = self.cfg.hidden_size;
@@ -2356,7 +2379,9 @@ impl UnifiedEmbedder for Gemma2Embedder {
         let d = self.cfg.hidden_size;
 
         // Stage A: Early-Layer + 64-Token Prefix Pruning when shortlist is large
-        let survivors: Vec<usize> = if k_cand > top_k * 2 && self.cfg.early_exit_layer < self.cfg.num_hidden_layers {
+        let survivors: Vec<usize> = if k_cand > top_k * 2
+            && self.cfg.early_exit_layer < self.cfg.num_hidden_layers
+        {
             let mut stage1_tokens = Vec::new();
             let mut stage1_cu = Vec::with_capacity(k_cand + 1);
             stage1_cu.push(0);
@@ -2399,7 +2424,11 @@ impl UnifiedEmbedder for Gemma2Embedder {
             let keep = ((k_cand as f32 * self.cfg.stage1_keep_ratio).ceil() as usize)
                 .max(top_k * 2)
                 .min(k_cand);
-            stage1_scored.into_iter().take(keep).map(|(i, _)| i).collect()
+            stage1_scored
+                .into_iter()
+                .take(keep)
+                .map(|(i, _)| i)
+                .collect()
         } else {
             (0..k_cand).collect()
         };
@@ -2571,7 +2600,7 @@ mod tests {
             -0.034399293,
             0.052333385,
             0.009479246,
-            0.023146160,
+            0.023_146_16,
         ];
         for (i, (&got, &exp)) in v[..8].iter().zip(expected_first8.iter()).enumerate() {
             let diff = (got - exp).abs();

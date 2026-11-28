@@ -1,19 +1,21 @@
 //! Diagnose scan vs exact IP recall on an MRL corpus.
 
+use mrl_index::block::source;
 use mrl_index::block::VECTORS_PER_BLOCK;
 use mrl_index::config::{EngineConfig, StrataDepth};
 use mrl_index::corpus::MrlCorpus;
 use mrl_index::embed::dot;
 use mrl_index::quantize::encode_block;
 use mrl_index::scan::{scan_blocks, QueryPlan};
-use mrl_index::block::source;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashSet;
 use std::env;
 
 fn main() {
-    let dir = env::args().nth(1).unwrap_or_else(|| "data/sec10k_mrl".into());
+    let dir = env::args()
+        .nth(1)
+        .unwrap_or_else(|| "data/sec10k_mrl".into());
     let corpus = MrlCorpus::load(&dir).expect("load");
     let vectors = corpus.all_vectors();
     let dims = corpus.dims();
@@ -47,12 +49,14 @@ fn main() {
         ("FULL cs=1.0 sl=256", StrataDepth::Full64b, 256, 1.0),
         ("L0 cs=1.2 sl=256", StrataDepth::L0Only, 256, 1.2),
     ] {
-        let mut cfg = EngineConfig::default();
-        cfg.embed_dims = dims;
-        cfg.strata_depth = strata;
-        cfg.shortlist_cand = shortlist;
-        cfg.cs_tolerance = cs;
-        cfg.temporal_filter_enable = false;
+        let cfg = EngineConfig {
+            embed_dims: dims,
+            strata_depth: strata,
+            shortlist_cand: shortlist,
+            cs_tolerance: cs,
+            temporal_filter_enable: false,
+            ..Default::default()
+        };
 
         let mut r10 = 0.0;
         let mut r_sl = 0.0;
@@ -96,7 +100,9 @@ fn main() {
                 let mut ys = Vec::new();
                 for h in &hits {
                     let i = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
-                    if i == qi { continue; }
+                    if i == qi {
+                        continue;
+                    }
                     xs.push(h.score);
                     ys.push(dot(q, &vectors[i]));
                 }
@@ -116,7 +122,9 @@ fn main() {
 
 fn pearson(xs: &[f32], ys: &[f32]) -> f64 {
     let n = xs.len() as f64;
-    if n < 2.0 { return 0.0; }
+    if n < 2.0 {
+        return 0.0;
+    }
     let mx = xs.iter().map(|x| *x as f64).sum::<f64>() / n;
     let my = ys.iter().map(|x| *x as f64).sum::<f64>() / n;
     let mut num = 0.0;
@@ -129,6 +137,8 @@ fn pearson(xs: &[f32], ys: &[f32]) -> f64 {
         dx += a * a;
         dy += b * b;
     }
-    if dx == 0.0 || dy == 0.0 { return 0.0; }
+    if dx == 0.0 || dy == 0.0 {
+        return 0.0;
+    }
     num / (dx.sqrt() * dy.sqrt())
 }

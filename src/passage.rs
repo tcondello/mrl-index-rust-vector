@@ -17,6 +17,7 @@
 //! - `file_offset` → compressed blob
 //! - `text_len` → uncompressed UTF-8 length
 //! - `token_len` → compressed length (tokens omitted / stored separately)
+//!
 //! Uncompressed stores remain the default and stay fully readable.
 //!
 //! Segment / token slabs may be padded to Apple Silicon's 16 KiB VM page size
@@ -48,7 +49,7 @@ pub fn align_page(n: usize) -> usize {
 #[inline]
 pub fn align(n: usize, alignment: usize) -> usize {
     debug_assert!(alignment > 0);
-    (n + alignment - 1) / alignment * alignment
+    n.div_ceil(alignment) * alignment
 }
 
 const RECORD_HEADER_BYTES: u64 = 28;
@@ -200,8 +201,8 @@ impl ZstdCodec {
     fn from_dict_bytes(dict: Vec<u8>, level: i32) -> Result<Self, PassageError> {
         let encoder = Compressor::with_dictionary(level, &dict)
             .map_err(|e| PassageError::Zstd(e.to_string()))?;
-        let decoder = Decompressor::with_dictionary(&dict)
-            .map_err(|e| PassageError::Zstd(e.to_string()))?;
+        let decoder =
+            Decompressor::with_dictionary(&dict).map_err(|e| PassageError::Zstd(e.to_string()))?;
         Ok(Self {
             dict_bytes: dict,
             encoder: Mutex::new(encoder),
@@ -215,7 +216,11 @@ impl ZstdCodec {
             .map_err(|e| PassageError::Zstd(e.to_string()))
     }
 
-    fn decompress(&self, compressed: &[u8], uncompressed_len: usize) -> Result<Vec<u8>, PassageError> {
+    fn decompress(
+        &self,
+        compressed: &[u8],
+        uncompressed_len: usize,
+    ) -> Result<Vec<u8>, PassageError> {
         let mut dec = self.decoder.lock().unwrap();
         let out = dec
             .decompress(compressed, uncompressed_len.max(1))
@@ -382,11 +387,8 @@ impl PassageStore {
         let text_bytes = record.text.as_bytes();
         let text_len = text_bytes.len() as u32;
 
-        let meta_empty = record.meta.is_null()
-            || record
-                .meta
-                .as_object()
-                .map_or(false, |obj| obj.is_empty());
+        let meta_empty =
+            record.meta.is_null() || record.meta.as_object().is_some_and(|obj| obj.is_empty());
         let meta_bytes = if meta_empty {
             Vec::new()
         } else {
@@ -394,11 +396,7 @@ impl PassageStore {
         };
         let meta_len = meta_bytes.len() as u32;
         let token_len = tokens.len() as u16;
-        let flags = if token_len > 0 {
-            FLAG_HAS_TOKENS
-        } else {
-            0
-        };
+        let flags = if token_len > 0 { FLAG_HAS_TOKENS } else { 0 };
 
         self.unflushed_data.extend_from_slice(&id.to_le_bytes());
         self.unflushed_data
@@ -411,8 +409,7 @@ impl PassageStore {
             .extend_from_slice(&meta_len.to_le_bytes());
         self.unflushed_data
             .extend_from_slice(&token_len.to_le_bytes());
-        self.unflushed_data
-            .extend_from_slice(&flags.to_le_bytes());
+        self.unflushed_data.extend_from_slice(&flags.to_le_bytes());
         self.unflushed_data.extend_from_slice(text_bytes);
         if !meta_bytes.is_empty() {
             self.unflushed_data.extend_from_slice(&meta_bytes);
@@ -458,11 +455,8 @@ impl PassageStore {
         let text_bytes = record.text.as_bytes();
         let text_len = text_bytes.len() as u32;
 
-        let meta_empty = record.meta.is_null()
-            || record
-                .meta
-                .as_object()
-                .map_or(false, |obj| obj.is_empty());
+        let meta_empty =
+            record.meta.is_null() || record.meta.as_object().is_some_and(|obj| obj.is_empty());
         let meta_bytes = if meta_empty {
             Vec::new()
         } else {
@@ -487,8 +481,7 @@ impl PassageStore {
             .extend_from_slice(&meta_len.to_le_bytes());
         self.unflushed_data
             .extend_from_slice(&token_len_u16.to_le_bytes());
-        self.unflushed_data
-            .extend_from_slice(&flags.to_le_bytes());
+        self.unflushed_data.extend_from_slice(&flags.to_le_bytes());
         self.unflushed_data.extend_from_slice(text_bytes);
         if !meta_bytes.is_empty() {
             self.unflushed_data.extend_from_slice(&meta_bytes);
@@ -620,7 +613,7 @@ impl PassageStore {
                 return Err(PassageError::CorruptTokens(id));
             }
             let mut out = Vec::with_capacity(count);
-            for chunk in buf.chunks_exact(4) {
+            for chunk in buf.as_chunks::<4>().0 {
                 let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 out.push((v & 0xffff) as u16);
             }
@@ -632,7 +625,7 @@ impl PassageStore {
             return Err(PassageError::CorruptTokens(id));
         }
         let mut out = Vec::with_capacity(count);
-        for chunk in buf.chunks_exact(2) {
+        for chunk in buf.as_chunks::<2>().0 {
             out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         Ok(out)
@@ -661,7 +654,7 @@ impl PassageStore {
                 return Err(PassageError::CorruptTokens(id));
             }
             let mut out = Vec::with_capacity(count);
-            for chunk in buf.chunks_exact(4) {
+            for chunk in buf.as_chunks::<4>().0 {
                 out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
             }
             Ok(out)
@@ -672,7 +665,7 @@ impl PassageStore {
                 return Err(PassageError::CorruptTokens(id));
             }
             let mut out = Vec::with_capacity(count);
-            for chunk in buf.chunks_exact(2) {
+            for chunk in buf.as_chunks::<2>().0 {
                 out.push(u16::from_le_bytes([chunk[0], chunk[1]]) as u32);
             }
             Ok(out)
@@ -696,7 +689,7 @@ impl PassageStore {
                 let nbytes = count * 4;
                 let buf = self.read_range(entry.token_offset, nbytes)?;
                 let mut out = Vec::with_capacity(count);
-                for chunk in buf.chunks_exact(4) {
+                for chunk in buf.as_chunks::<4>().0 {
                     let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     out.push((v & 0xffff) as u16);
                 }
@@ -705,7 +698,7 @@ impl PassageStore {
                 let nbytes = count * 2;
                 let buf = self.read_range(entry.token_offset, nbytes)?;
                 let mut out = Vec::with_capacity(count);
-                for chunk in buf.chunks_exact(2) {
+                for chunk in buf.as_chunks::<2>().0 {
                     out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
                 }
                 out
@@ -803,7 +796,10 @@ impl PassageStore {
             results.push((orig_idx, id, text));
         }
         results.sort_unstable_by_key(|r| r.0);
-        Ok(results.into_iter().map(|(_, id, text)| (id, text)).collect())
+        Ok(results
+            .into_iter()
+            .map(|(_, id, text)| (id, text))
+            .collect())
     }
 
     /// Parallel batch fetch using `workers` threads (maps to `EngineConfig::io_read_workers`).
@@ -834,12 +830,14 @@ impl PassageStore {
     }
 
     /// Train a Zstd dictionary from UTF-8 samples (max `dict_bytes`).
-    pub fn train_zstd_dict(samples: &[Vec<u8>], dict_bytes: usize) -> Result<Vec<u8>, PassageError> {
+    pub fn train_zstd_dict(
+        samples: &[Vec<u8>],
+        dict_bytes: usize,
+    ) -> Result<Vec<u8>, PassageError> {
         if samples.is_empty() {
             return Err(PassageError::Zstd("no samples for dict training".into()));
         }
-        zstd::dict::from_samples(samples, dict_bytes)
-            .map_err(|e| PassageError::Zstd(e.to_string()))
+        zstd::dict::from_samples(samples, dict_bytes).map_err(|e| PassageError::Zstd(e.to_string()))
     }
 
     /// Build an uncompressed text-only passage store from UTF-8 strings (Exp05 baseline).
@@ -865,7 +863,7 @@ impl PassageStore {
             };
             store.append(rec)?;
             n += 1;
-            if n % 100_000 == 0 {
+            if n.is_multiple_of(100_000) {
                 eprintln!("  uncompressed passages {n} …");
             }
         }

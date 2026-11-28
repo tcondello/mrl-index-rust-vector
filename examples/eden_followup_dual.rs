@@ -156,11 +156,13 @@ fn eval_n(
     };
     let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = dims;
-    cfg.shortlist_cand = shortlist;
-    cfg.strata_depth = StrataDepth::Full64b;
-    cfg.temporal_filter_enable = false;
+    let mut cfg = EngineConfig {
+        embed_dims: dims,
+        shortlist_cand: shortlist,
+        strata_depth: StrataDepth::Full64b,
+        temporal_filter_enable: false,
+        ..Default::default()
+    };
     match variant {
         Variant::MinMax => {
             cfg.prefix_codec = PrefixCodec::MinMax4;

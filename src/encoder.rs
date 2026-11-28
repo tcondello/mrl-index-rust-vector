@@ -18,12 +18,7 @@ use crate::rotate::AUGMENTED_FULL_DIMS;
 pub trait Encoder: Send + Sync {
     fn embed_dims(&self) -> usize;
 
-    fn encode_block(
-        &self,
-        vectors: &[&[f32]],
-        timestamps: &[u32],
-        sources: &[u32],
-    ) -> PaxBlock64;
+    fn encode_block(&self, vectors: &[&[f32]], timestamps: &[u32], sources: &[u32]) -> PaxBlock64;
 }
 
 /// Default encoder: runtime mid-band FWHT + tail fold via [`encode_block`].
@@ -43,12 +38,7 @@ impl Encoder for QuantizeEncoder {
         self.dims
     }
 
-    fn encode_block(
-        &self,
-        vectors: &[&[f32]],
-        timestamps: &[u32],
-        sources: &[u32],
-    ) -> PaxBlock64 {
+    fn encode_block(&self, vectors: &[&[f32]], timestamps: &[u32], sources: &[u32]) -> PaxBlock64 {
         encode_block(vectors, timestamps, sources, self.dims)
     }
 }
@@ -74,17 +64,13 @@ impl Encoder for EdenPrefixEncoder {
         self.dims
     }
 
-    fn encode_block(
-        &self,
-        vectors: &[&[f32]],
-        timestamps: &[u32],
-        sources: &[u32],
-    ) -> PaxBlock64 {
+    fn encode_block(&self, vectors: &[&[f32]], timestamps: &[u32], sources: &[u32]) -> PaxBlock64 {
         encode_block_with_fit(vectors, timestamps, sources, self.dims, Some(&self.fit))
     }
 }
 
-/// EDEN-prod prefix (b=4) + EDEN-prod mid-band (b=1).
+/// EDEN-prod prefix (b=4) + EDEN-prod mid-band (b=1). Ablation-only.
+#[cfg(feature = "ablation")]
 #[derive(Debug, Clone)]
 pub struct EdenDualEncoder {
     pub dims: usize,
@@ -92,6 +78,7 @@ pub struct EdenDualEncoder {
     pub mid: Arc<EdenFit>,
 }
 
+#[cfg(feature = "ablation")]
 impl EdenDualEncoder {
     pub fn new(dims: usize, prefix: EdenFit, mid: EdenFit) -> Self {
         assert_eq!(prefix.dim, crate::block::MRL_PREFIX_DIMS);
@@ -106,17 +93,13 @@ impl EdenDualEncoder {
     }
 }
 
+#[cfg(feature = "ablation")]
 impl Encoder for EdenDualEncoder {
     fn embed_dims(&self) -> usize {
         self.dims
     }
 
-    fn encode_block(
-        &self,
-        vectors: &[&[f32]],
-        timestamps: &[u32],
-        sources: &[u32],
-    ) -> PaxBlock64 {
+    fn encode_block(&self, vectors: &[&[f32]], timestamps: &[u32], sources: &[u32]) -> PaxBlock64 {
         encode_block_with_fits(
             vectors,
             timestamps,
@@ -219,7 +202,11 @@ pub fn encode_f32_corpus_par(
 }
 
 /// Encode owned row vectors (synthetic / in-memory benches).
-pub fn encode_f32_rows(encoder: &dyn Encoder, rows: &[Vec<f32>], default_source: u32) -> Vec<PaxBlock64> {
+pub fn encode_f32_rows(
+    encoder: &dyn Encoder,
+    rows: &[Vec<f32>],
+    default_source: u32,
+) -> Vec<PaxBlock64> {
     let dims = encoder.embed_dims();
     let n = rows.len();
     let n_blocks = n.div_ceil(VECTORS_PER_BLOCK);
@@ -227,10 +214,13 @@ pub fn encode_f32_rows(encoder: &dyn Encoder, rows: &[Vec<f32>], default_source:
     for bi in 0..n_blocks {
         let start = bi * VECTORS_PER_BLOCK;
         let end = (start + VECTORS_PER_BLOCK).min(n);
-        let refs: Vec<&[f32]> = rows[start..end].iter().map(|r| {
-            assert_eq!(r.len(), dims);
-            r.as_slice()
-        }).collect();
+        let refs: Vec<&[f32]> = rows[start..end]
+            .iter()
+            .map(|r| {
+                assert_eq!(r.len(), dims);
+                r.as_slice()
+            })
+            .collect();
         let ts: Vec<u32> = (start..end).map(|j| j as u32).collect();
         let src = vec![default_source; end - start];
         out.push(encoder.encode_block(&refs, &ts, &src));

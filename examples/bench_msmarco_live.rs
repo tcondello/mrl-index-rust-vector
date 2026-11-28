@@ -146,9 +146,10 @@ fn load_f32_bin(path: &Path, rows: usize, dims: usize) -> Option<Vec<[f32; 768]>
     for r in 0..rows {
         let mut v = [0.0f32; 768];
         let base = r * dims * 4;
-        for c in 0..768 {
+        for (c, slot) in v.iter_mut().enumerate() {
             let off = base + c * 4;
-            v[c] = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            *slot =
+                f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
         }
         out.push(v);
     }
@@ -258,7 +259,9 @@ fn main() {
     );
 
     // Step 3: Tokenize all passages in parallel into u32 SentencePiece IDs and store in PassageStore v2
-    println!("== [3/5] Tokenizing MS MARCO passages & persisting u32 token spans in passages.bin ==");
+    println!(
+        "== [3/5] Tokenizing MS MARCO passages & persisting u32 token spans in passages.bin =="
+    );
     let tmp_dir = tempdir().expect("tempdir");
     let mut store = PassageStore::open(tmp_dir.path()).expect("open PassageStore");
     let t_tok = Instant::now();
@@ -333,9 +336,8 @@ fn main() {
 
         // Single-pass fused offline-folded PaxBlock64 ingestion (zero runtime FWHT!) + 768-d vectors
         let mut single_block = [PaxBlock64::zeroed(); 1];
-        let vecs64 =
-            embedder.embed_and_ingest_packed(batch, &ts64, &src64, &mut single_block);
-        let blk_fused = single_block[0].clone();
+        let vecs64 = embedder.embed_and_ingest_packed(batch, &ts64, &src64, &mut single_block);
+        let blk_fused = single_block[0];
         if blk_fused.verify_crc() {
             crc_ok_blocks += 1;
         }
@@ -443,27 +445,26 @@ fn main() {
     }
 
     // Audit cosine similarity against PyTorch A100 reference embeddings if present
-    let (mean_doc_cos, min_doc_cos) = if let Some(ref_docs) =
-        load_f32_bin(&data_dir.join("embeddings.bin"), n_passages, 768)
-    {
-        let mut sum = 0.0f64;
-        let mut min_c = 1.0f64;
-        for (a, b) in corpus_vecs.iter().zip(ref_docs.iter()) {
-            let mut b_norm = *b;
-            let n = b_norm.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
-            for x in &mut b_norm {
-                *x /= n;
+    let (mean_doc_cos, min_doc_cos) =
+        if let Some(ref_docs) = load_f32_bin(&data_dir.join("embeddings.bin"), n_passages, 768) {
+            let mut sum = 0.0f64;
+            let mut min_c = 1.0f64;
+            for (a, b) in corpus_vecs.iter().zip(ref_docs.iter()) {
+                let mut b_norm = *b;
+                let n = b_norm.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+                for x in &mut b_norm {
+                    *x /= n;
+                }
+                let c = dot_768(a, &b_norm) as f64;
+                sum += c;
+                if c < min_c {
+                    min_c = c;
+                }
             }
-            let c = dot_768(a, &b_norm) as f64;
-            sum += c;
-            if c < min_c {
-                min_c = c;
-            }
-        }
-        (sum / (n_passages as f64), min_c)
-    } else {
-        (1.0, 1.0)
-    };
+            (sum / (n_passages as f64), min_c)
+        } else {
+            (1.0, 1.0)
+        };
 
     let (mean_q_cos, min_q_cos) = if let Some(ref_qs) =
         load_f32_bin(&data_dir.join("query_embeddings.bin"), queries.len(), 768)
@@ -527,11 +528,13 @@ fn main() {
         if sl > n_passages {
             continue;
         }
-        let mut cfg = EngineConfig::default();
-        cfg.embed_dims = 768;
-        cfg.strata_depth = StrataDepth::Full64b;
-        cfg.shortlist_cand = sl;
-        cfg.final_top_k = 10;
+        let cfg = EngineConfig {
+            embed_dims: 768,
+            strata_depth: StrataDepth::Full64b,
+            shortlist_cand: sl,
+            final_top_k: 10,
+            ..EngineConfig::default()
+        };
 
         let mut scan_ms_sum = 0.0f64;
         let mut tok_fetch_us_sum = 0.0f64;

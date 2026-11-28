@@ -187,11 +187,13 @@ pub fn augment_projection_weights(w_proj: &[f32], d_model: usize) -> Vec<f32> {
 
     let w_fused = fold_projection_weights(w_proj, d_model);
     // Copy rotated mid (rows 64..192 of w_fused) into rows 768..896 of w_full
-    w_full[768 * d_model..(768 + RABITQ_DIMS) * d_model]
-        .copy_from_slice(&w_fused[MRL_PREFIX_DIMS * d_model..(MRL_PREFIX_DIMS + RABITQ_DIMS) * d_model]);
+    w_full[768 * d_model..(768 + RABITQ_DIMS) * d_model].copy_from_slice(
+        &w_fused[MRL_PREFIX_DIMS * d_model..(MRL_PREFIX_DIMS + RABITQ_DIMS) * d_model],
+    );
     // Copy folded+rotated tail (rows 192..256 of w_fused) into rows 896..960 of w_full
-    w_full[(768 + RABITQ_DIMS) * d_model..AUGMENTED_FULL_DIMS * d_model]
-        .copy_from_slice(&w_fused[(MRL_PREFIX_DIMS + RABITQ_DIMS) * d_model..FUSED_SKETCH_DIMS * d_model]);
+    w_full[(768 + RABITQ_DIMS) * d_model..AUGMENTED_FULL_DIMS * d_model].copy_from_slice(
+        &w_fused[(MRL_PREFIX_DIMS + RABITQ_DIMS) * d_model..FUSED_SKETCH_DIMS * d_model],
+    );
 
     w_full
 }
@@ -202,7 +204,9 @@ mod tests {
 
     #[test]
     fn fwht_preserves_l2() {
-        let mut v: Vec<f32> = (0..128).map(|i| ((i * 17) % 97) as f32 * 0.01 - 0.5).collect();
+        let mut v: Vec<f32> = (0..128)
+            .map(|i| ((i * 17) % 97) as f32 * 0.01 - 0.5)
+            .collect();
         let n0: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         fwht_inplace(&mut v);
         let n1: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -222,7 +226,11 @@ mod tests {
     fn fold_tail_768_is_nontrivial() {
         let mut v = vec![0.0f32; 768];
         for (i, x) in v.iter_mut().enumerate() {
-            *x = if i >= 192 { ((i * 3) % 17) as f32 * 0.01 - 0.08 } else { 0.0 };
+            *x = if i >= 192 {
+                ((i * 3) % 17) as f32 * 0.01 - 0.08
+            } else {
+                0.0
+            };
         }
         let folded = fold_tail(&v);
         let energy: f32 = folded.iter().map(|x| x * x).sum();

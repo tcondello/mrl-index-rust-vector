@@ -12,12 +12,14 @@ fn block_layout_is_4kib() {
 #[test]
 fn ingest_flush_query_roundtrip() {
     let dir = tempdir().unwrap();
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = 256;
-    cfg.strata_depth = StrataDepth::Full64b;
-    cfg.shortlist_cand = 32;
-    cfg.final_top_k = 3;
-    cfg.ring_buffer_size = 256;
+    let cfg = EngineConfig {
+        embed_dims: 256,
+        strata_depth: StrataDepth::Full64b,
+        shortlist_cand: 32,
+        final_top_k: 3,
+        ring_buffer_size: 256,
+        ..Default::default()
+    };
 
     let mut engine = IndexEngine::create(dir.path(), cfg).unwrap();
 
@@ -38,14 +40,14 @@ fn ingest_flush_query_roundtrip() {
     assert_eq!(engine.passage_count(), docs.len() as u64);
     assert!(engine.block_count() >= 1);
 
-    let result = engine.query("bitplane popcnt matryoshka retrieval").unwrap();
+    let result = engine
+        .query("bitplane popcnt matryoshka retrieval")
+        .unwrap();
     assert!(!result.hits.is_empty());
     // Top hit should be retrieval-related, not pasta/weather.
     let top = &result.hits[0].text;
     assert!(
-        top.contains("bitplane")
-            || top.contains("matryoshka")
-            || top.contains("cauchy"),
+        top.contains("bitplane") || top.contains("matryoshka") || top.contains("cauchy"),
         "unexpected top hit: {top}"
     );
 }
@@ -53,8 +55,10 @@ fn ingest_flush_query_roundtrip() {
 #[test]
 fn ring_is_queryable_before_flush() {
     let dir = tempdir().unwrap();
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = 256;
+    let cfg = EngineConfig {
+        embed_dims: 256,
+        ..Default::default()
+    };
     let mut engine = IndexEngine::create(dir.path(), cfg).unwrap();
     engine
         .ingest("unique zucchini spectrometer calibration", 1, source::DOC)
@@ -68,9 +72,11 @@ fn ring_is_queryable_before_flush() {
 #[test]
 fn reopen_preserves_search() {
     let dir = tempdir().unwrap();
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = 256;
-    cfg.strata_depth = StrataDepth::L1Rabitq;
+    let cfg = EngineConfig {
+        embed_dims: 256,
+        strata_depth: StrataDepth::L1Rabitq,
+        ..Default::default()
+    };
 
     {
         let mut engine = IndexEngine::create(dir.path(), cfg).unwrap();
@@ -156,11 +162,13 @@ fn unified_gemma2_ingest_and_query_roundtrip() {
     use mrl_index::{Gemma2Config, Gemma2Embedder};
 
     let dir = tempdir().unwrap();
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = 768;
-    cfg.strata_depth = StrataDepth::Full64b;
-    cfg.shortlist_cand = 64;
-    cfg.final_top_k = 5;
+    let cfg = EngineConfig {
+        embed_dims: 768,
+        strata_depth: StrataDepth::Full64b,
+        shortlist_cand: 64,
+        final_top_k: 5,
+        ..Default::default()
+    };
 
     let embedder = Gemma2Embedder::new_deterministic(Gemma2Config::micro_test(), 2026);
     let mut engine = IndexEngine::create(dir.path(), cfg)

@@ -20,3 +20,6 @@ bench_indexes/
 
 # Local / generated bench result dumps (tracked milestones stay in index)
 bench_results/
+
+# Local Hub shard downloads
+bench_data/

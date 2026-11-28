@@ -11,7 +11,11 @@ use mrl_index::gemma_embed::Gemma2Embedder;
 use mrl_index::IndexEngine;
 
 #[derive(Parser, Debug)]
-#[command(name = "mrl-index", version, about = "Bitplane-transposed local vector retrieval engine")]
+#[command(
+    name = "mrl-index",
+    version,
+    about = "Bitplane-transposed local vector retrieval engine"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -223,12 +227,15 @@ enum Cmd {
 }
 
 fn parse_strata(s: &str) -> Result<StrataDepth> {
-    Ok(match s {
-        "l0_only" | "L0_ONLY" => StrataDepth::L0Only,
-        "l1_rabitq" | "L1_RABITQ" => StrataDepth::L1Rabitq,
-        "full_64b" | "FULL_64B" => StrataDepth::Full64b,
+    match s {
+        #[cfg(feature = "ablation")]
+        "l0_only" | "L0_ONLY" => Ok(StrataDepth::L0Only),
+        #[cfg(not(feature = "ablation"))]
+        "l0_only" | "L0_ONLY" => bail!("l0_only requires the `ablation` feature"),
+        "l1_rabitq" | "L1_RABITQ" => Ok(StrataDepth::L1Rabitq),
+        "full_64b" | "FULL_64B" => Ok(StrataDepth::Full64b),
         other => bail!("unknown strata depth: {other}"),
-    })
+    }
 }
 
 fn parse_prefix_codec(s: &str) -> Result<PrefixCodec> {
@@ -259,12 +266,17 @@ fn main() -> Result<()> {
             prefix_codec,
             gemma2,
         } => {
-            let mut cfg = EngineConfig::default();
-            cfg.embed_dims = dims.unwrap_or(if gemma2 { 768 } else { 384 });
-            cfg.strata_depth = parse_strata(&strata)?;
-            cfg.shortlist_cand = shortlist;
-            cfg.prefix_codec = parse_prefix_codec(&prefix_codec)?;
-            cfg.use_gemma2 = gemma2;
+            let strata_depth = parse_strata(&strata)?;
+            let cfg = EngineConfig {
+                embed_dims: dims.unwrap_or(if gemma2 { 768 } else { 384 }),
+                strata_depth,
+                #[cfg(feature = "ablation")]
+                allow_l0_ablation: matches!(strata_depth, StrataDepth::L0Only),
+                shortlist_cand: shortlist,
+                prefix_codec: parse_prefix_codec(&prefix_codec)?,
+                use_gemma2: gemma2,
+                ..EngineConfig::default()
+            };
             let dims_v = cfg.embed_dims;
             let prefix_v = cfg.prefix_codec;
             IndexEngine::create(&dir, cfg)?;
@@ -532,7 +544,11 @@ fn main() -> Result<()> {
             };
             let parse_usizes = |s: &str| -> Result<Vec<usize>> {
                 s.split(',')
-                    .map(|p| p.trim().parse::<usize>().map_err(|e| anyhow::anyhow!("{e}")))
+                    .map(|p| {
+                        p.trim()
+                            .parse::<usize>()
+                            .map_err(|e| anyhow::anyhow!("{e}"))
+                    })
                     .collect()
             };
             let shortlists = parse_usizes(&shortlists)?;
@@ -540,14 +556,17 @@ fn main() -> Result<()> {
             let cs = parse_f32s(&cs)?;
             std::fs::create_dir_all(&out_dir)?;
             let reports = mrl_index::retrieval_bench::run_retrieval_sweep(
-                &data,
-                queries,
-                strata,
-                &shortlists,
-                &w_s4,
-                &cs,
-                &label,
-                Some(out_dir.as_path()),
+                mrl_index::retrieval_bench::RetrievalSweepArgs {
+                    data_dir: &data,
+                    n_queries: queries,
+                    strata,
+                    shortlists: &shortlists,
+                    w_s4_values: &w_s4,
+                    cs_values: &cs,
+                    label_prefix: &label,
+                    out_dir: Some(out_dir.as_path()),
+                    collect_scan_stats: true,
+                },
             )
             .with_context(|| format!("sweep from {}", data.display()))?;
             let mut summary = Vec::new();
@@ -572,10 +591,7 @@ fn main() -> Result<()> {
                 }));
             }
             let summary_path = out_dir.join("sweep_summary.json");
-            std::fs::write(
-                &summary_path,
-                serde_json::to_string_pretty(&summary)?,
-            )?;
+            std::fs::write(&summary_path, serde_json::to_string_pretty(&summary)?)?;
             println!("wrote {} cells + {}", reports.len(), summary_path.display());
         }
         Cmd::BenchPassages {
@@ -590,14 +606,16 @@ fn main() -> Result<()> {
             limit,
         } => {
             let report = mrl_index::passage_bench::run_passage_zstd_bench_ex(
-                &label,
-                &texts,
-                &raw_dir,
-                &zstd_dir,
-                dict_bytes,
-                zstd_level,
-                io_workers,
-                limit,
+                mrl_index::passage_bench::PassageZstdBenchArgs {
+                    label: &label,
+                    texts_jsonl: &texts,
+                    out_raw_dir: &raw_dir,
+                    out_zstd_dir: &zstd_dir,
+                    dict_bytes,
+                    zstd_level,
+                    io_workers,
+                    n_limit: limit,
+                },
             )
             .map_err(|e| anyhow::anyhow!(e))?;
             println!("=== passage zstd bench [{}] ===", report.label);
@@ -667,13 +685,15 @@ fn run_demo(
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;
     }
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = dims;
-    cfg.strata_depth = StrataDepth::Full64b;
-    cfg.slab_residency = SlabResidency::RamLocked;
-    cfg.shortlist_cand = 64;
-    cfg.final_top_k = 5;
-    cfg.use_gemma2 = gemma2;
+    let cfg = EngineConfig {
+        embed_dims: dims,
+        strata_depth: StrataDepth::Full64b,
+        slab_residency: SlabResidency::RamLocked,
+        shortlist_cand: 64,
+        final_top_k: 5,
+        use_gemma2: gemma2,
+        ..EngineConfig::default()
+    };
 
     println!(
         "mrl-index demo — {docs} docs, dims={dims}, embedder={}",
@@ -726,12 +746,7 @@ fn run_demo(
         );
         for (i, hit) in result.hits.iter().enumerate() {
             let preview: String = hit.text.chars().take(72).collect();
-            println!(
-                "   {:>2}. [{:.3}] {}",
-                i + 1,
-                hit.exact_score,
-                preview
-            );
+            println!("   {:>2}. [{:.3}] {}", i + 1, hit.exact_score, preview);
         }
     }
 
@@ -780,10 +795,12 @@ fn run_bench(blocks: usize, dims: usize) -> Result<()> {
     }
 
     let plan = QueryPlan::from_query(&q, dims);
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = dims;
-    cfg.strata_depth = StrataDepth::Full64b;
-    cfg.shortlist_cand = 64;
+    let cfg = EngineConfig {
+        embed_dims: dims,
+        strata_depth: StrataDepth::Full64b,
+        shortlist_cand: 64,
+        ..EngineConfig::default()
+    };
 
     // Warmup
     let _ = scan_blocks(&data, &plan, &cfg, None, None);

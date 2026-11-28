@@ -240,12 +240,7 @@ impl Stage2Store {
     }
 
     /// Score `ids` and keep the top-`k` by approx IP (desc).
-    pub fn rerank_top_k(
-        &self,
-        query: &[f32],
-        ids: &[usize],
-        k: usize,
-    ) -> Vec<(usize, f32)> {
+    pub fn rerank_top_k(&self, query: &[f32], ids: &[usize], k: usize) -> Vec<(usize, f32)> {
         let k = k.min(ids.len()).max(1);
         let mut scored: Vec<(usize, f32)> = ids
             .par_iter()
@@ -271,11 +266,7 @@ fn encode_row(v: &[f32], bits: Stage2Bits, dims: usize, out: &mut [u8]) {
     for &x in &v[..dims] {
         max_abs = max_abs.max(x.abs());
     }
-    let scale = if max_abs < 1e-12 {
-        0.0
-    } else {
-        max_abs / half
-    };
+    let scale = if max_abs < 1e-12 { 0.0 } else { max_abs / half };
     let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
     out[0..2].copy_from_slice(&f16::from_f32(scale).to_le_bytes());
     let codes = &mut out[2..];
@@ -364,9 +355,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s2.bin");
         let rows: Vec<Vec<f32>> = (0..8).map(unit_vec).collect();
-        let store =
-            Stage2Store::build_from_f32(&path, |i| rows[i].as_slice(), 8, EMBED_DIMS_768, Stage2Bits::Bit4)
-                .unwrap();
+        let store = Stage2Store::build_from_f32(
+            &path,
+            |i| rows[i].as_slice(),
+            8,
+            EMBED_DIMS_768,
+            Stage2Bits::Bit4,
+        )
+        .unwrap();
         let q = unit_vec(3);
         let top = store.rerank_top_k(&q, &(0..8).collect::<Vec<_>>(), 1);
         assert_eq!(top[0].0, 3);
@@ -384,8 +380,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s2.bin");
         let rows: Vec<Vec<f32>> = (0..4).map(unit_vec).collect();
-        Stage2Store::build_from_f32(&path, |i| rows[i].as_slice(), 4, EMBED_DIMS_768, Stage2Bits::Bit4)
-            .unwrap();
+        Stage2Store::build_from_f32(
+            &path,
+            |i| rows[i].as_slice(),
+            4,
+            EMBED_DIMS_768,
+            Stage2Bits::Bit4,
+        )
+        .unwrap();
         let store = Stage2Store::open(&path).unwrap();
         assert_eq!(store.meta().n, 4);
         assert_eq!(store.meta().bits, Stage2Bits::Bit4);

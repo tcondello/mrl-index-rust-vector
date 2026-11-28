@@ -61,6 +61,7 @@ pub struct BenchSuiteReport {
 
 fn strata_name(s: StrataDepth) -> String {
     match s {
+        #[cfg(feature = "ablation")]
         StrataDepth::L0Only => "l0_only".into(),
         StrataDepth::L1Rabitq => "l1_rabitq".into(),
         StrataDepth::Full64b => "full_64b".into(),
@@ -94,8 +95,7 @@ fn hit_ids(hits: &[ScoredHit]) -> Vec<usize> {
 }
 
 fn recall_overlap(truth: &[(usize, f32)], pred_ids: &[usize], k: usize) -> f64 {
-    let want: std::collections::HashSet<usize> =
-        truth.iter().take(k).map(|(i, _)| *i).collect();
+    let want: std::collections::HashSet<usize> = truth.iter().take(k).map(|(i, _)| *i).collect();
     if want.is_empty() {
         return 1.0;
     }
@@ -104,27 +104,50 @@ fn recall_overlap(truth: &[(usize, f32)], pred_ids: &[usize], k: usize) -> f64 {
     got as f64 / denom as f64
 }
 
-fn run_scan_on_vectors(
-    label: &str,
-    corpus_name: &str,
+struct ScanOnVectors<'a> {
+    label: &'a str,
+    corpus_name: &'a str,
     mrl: bool,
     model: Option<String>,
-    vectors: &[Vec<f32>],
-    query_indices: &[usize],
+    vectors: &'a [Vec<f32>],
+    query_indices: &'a [usize],
     shortlist: usize,
     strata: StrataDepth,
-) -> ScanRecallReport {
+}
+
+fn run_scan_on_vectors(args: ScanOnVectors<'_>) -> ScanRecallReport {
+    let ScanOnVectors {
+        label,
+        corpus_name,
+        mrl,
+        model,
+        vectors,
+        query_indices,
+        shortlist,
+        strata,
+    } = args;
     let dims = vectors[0].len();
     let n_vectors = vectors.len();
     let n_queries = query_indices.len();
     let blocks = encode_corpus(vectors, dims);
 
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = dims;
-    cfg.shortlist_cand = shortlist;
-    cfg.strata_depth = strata;
-    cfg.allow_l0_ablation = matches!(strata, StrataDepth::L0Only);
-    cfg.temporal_filter_enable = false;
+    let cfg = EngineConfig {
+        embed_dims: dims,
+        shortlist_cand: shortlist,
+        strata_depth: strata,
+        allow_l0_ablation: {
+            #[cfg(feature = "ablation")]
+            {
+                matches!(strata, StrataDepth::L0Only)
+            }
+            #[cfg(not(feature = "ablation"))]
+            {
+                false
+            }
+        },
+        temporal_filter_enable: false,
+        ..EngineConfig::default()
+    };
 
     let mut coverage10 = 0.0;
     let mut reranked10 = 0.0;
@@ -142,7 +165,10 @@ fn run_scan_on_vectors(
         let phase = pipe.scan_slab(q, &blocks, None, None, None);
         scan_ms_sum += phase.scan_ms;
 
-        let ids: Vec<usize> = hit_ids(&phase.hits).into_iter().filter(|i| *i != qi).collect();
+        let ids: Vec<usize> = hit_ids(&phase.hits)
+            .into_iter()
+            .filter(|i| *i != qi)
+            .collect();
 
         // Coverage: any order in shortlist.
         let covered = truth10.iter().filter(|i| ids.contains(i)).count() as f64 / 10.0;
@@ -199,16 +225,16 @@ pub fn run_scan_recall_mrl(
             query_indices.push(i);
         }
     }
-    Ok(run_scan_on_vectors(
+    Ok(run_scan_on_vectors(ScanOnVectors {
         label,
-        &format!("{} / {}", corpus.manifest.dataset, embeddings_dir.display()),
-        true,
-        Some(corpus.manifest.model.clone()),
-        &vectors,
-        &query_indices,
+        corpus_name: &format!("{} / {}", corpus.manifest.dataset, embeddings_dir.display()),
+        mrl: true,
+        model: Some(corpus.manifest.model.clone()),
+        vectors: &vectors,
+        query_indices: &query_indices,
         shortlist,
         strata,
-    ))
+    }))
 }
 
 /// Plumbing-only: isotropic random unit vectors (NOT an MRL evaluation).
@@ -230,29 +256,28 @@ pub fn run_scan_recall_synthetic(
         })
         .collect();
     let query_indices: Vec<usize> = (0..n_queries.min(n_vectors)).collect();
-    run_scan_on_vectors(
+    run_scan_on_vectors(ScanOnVectors {
         label,
-        "synthetic_isotropic_unit",
-        false,
-        None,
-        &vectors,
-        &query_indices,
+        corpus_name: "synthetic_isotropic_unit",
+        mrl: false,
+        model: None,
+        vectors: &vectors,
+        query_indices: &query_indices,
         shortlist,
         strata,
-    )
+    })
 }
 
 pub fn run_ingest_bench(label: &str, n_docs: usize, dims: usize) -> IngestReport {
-    let dir = std::env::temp_dir().join(format!(
-        "mrl-bench-ingest-{}-{}",
-        std::process::id(),
-        label
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("mrl-bench-ingest-{}-{}", std::process::id(), label));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut cfg = EngineConfig::default();
-    cfg.embed_dims = dims;
-    cfg.slab_residency = SlabResidency::RamLocked;
-    cfg.strata_depth = StrataDepth::Full64b;
+    let cfg = EngineConfig {
+        embed_dims: dims,
+        slab_residency: SlabResidency::RamLocked,
+        strata_depth: StrataDepth::Full64b,
+        ..EngineConfig::default()
+    };
 
     let mut engine = IndexEngine::create(&dir, cfg).expect("create");
     let items: Vec<(String, u32, u32)> = (0..n_docs)

@@ -5,7 +5,10 @@
 //! 2. Spectral properties, Gram matrix, singular values, condition number kappa(T), and isometry checks.
 //! 3. FLOP reduction calculations for output projection head.
 
-use mrl_index::block::{MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_BLOCKS, TAIL_FOLD_DIMS, TAIL_START};
+#![allow(clippy::needless_range_loop)]
+use mrl_index::block::{
+    MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_BLOCKS, TAIL_FOLD_DIMS, TAIL_START,
+};
 use mrl_index::rotate::{fwht_inplace, rotate_mid_band, rotate_tail_fold, tail_rademacher};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -47,7 +50,6 @@ fn build_operator_matrix_t_f64() -> Vec<Vec<f64>> {
 
     t
 }
-
 
 #[test]
 fn test_matrix_t_reproduces_pipeline_functions() {
@@ -311,9 +313,15 @@ fn test_spectral_properties_gram_matrix_and_condition_number() {
     println!("  Cross-block terms: identically 0.0");
     println!("Singular values of T:");
     println!("  sigma_1 .. sigma_64   = {:.4} (Tail subspace)", sigma_max);
-    println!("  sigma_65 .. sigma_256 = {:.4} (Prefix & Mid-band)", sigma_min);
+    println!(
+        "  sigma_65 .. sigma_256 = {:.4} (Prefix & Mid-band)",
+        sigma_min
+    );
     println!("Operator Norm ||T||_2 = {:.4}", sigma_max);
-    println!("Condition Number kappa(T) = sigma_max / sigma_min = {:.4}", kappa);
+    println!(
+        "Condition Number kappa(T) = sigma_max / sigma_min = {:.4}",
+        kappa
+    );
     println!("CRITICAL FINDING: kappa(T) = 3.0, NOT 1.0!");
     println!("============================================================");
 
@@ -354,7 +362,10 @@ fn test_spectral_properties_gram_matrix_and_condition_number() {
     println!("Singular values of T_norm:");
     println!("  sigma_1 .. sigma_256 = 1.0000 (Exact partial isometry)");
     println!("Operator Norm ||T_norm||_2 = 1.0000");
-    println!("Condition Number kappa(T_norm) = sigma_max / sigma_min = {:.4}", kappa_norm);
+    println!(
+        "Condition Number kappa(T_norm) = sigma_max / sigma_min = {:.4}",
+        kappa_norm
+    );
     println!("EMPIRICAL CONFIRMATION: kappa(T_norm) = 1.0 (exact partial isometry)!");
     println!("============================================================");
 
@@ -389,8 +400,8 @@ fn test_isometry_stress_test() {
     for d in 0..TAIL_FOLD_DIMS {
         let s0 = tail_rademacher(0, d);
         let s1 = tail_rademacher(1, d);
-        null_vector[TAIL_START + 0 * TAIL_FOLD_DIMS + d] = s0;
-        null_vector[TAIL_START + 1 * TAIL_FOLD_DIMS + d] = -s1;
+        null_vector[TAIL_START + d] = s0;
+        null_vector[TAIL_START + TAIL_FOLD_DIMS + d] = -s1;
     }
 
     let tail_norm_before: f32 = null_vector[TAIL_START..]
@@ -401,7 +412,9 @@ fn test_isometry_stress_test() {
     let rot_tail = rotate_tail_fold(&null_vector);
     let tail_norm_after: f32 = rot_tail.iter().map(|&x| x * x).sum::<f32>().sqrt();
 
-    println!("Kernel test: tail_norm_before = {tail_norm_before}, tail_norm_after = {tail_norm_after}");
+    println!(
+        "Kernel test: tail_norm_before = {tail_norm_before}, tail_norm_after = {tail_norm_after}"
+    );
     assert!(
         tail_norm_before > 1.0,
         "Null vector has substantial tail energy"
@@ -447,7 +460,8 @@ fn test_flop_reduction_calculation() {
     let standard_proj_flops = 2 * d_full * d_model;
     let fused_proj_flops = 2 * d_fused * d_model;
 
-    let proj_reduction = (standard_proj_flops - fused_proj_flops) as f64 / (standard_proj_flops as f64);
+    let proj_reduction =
+        (standard_proj_flops - fused_proj_flops) as f64 / (standard_proj_flops as f64);
     println!("Standard projection FLOPs: {standard_proj_flops}");
     println!("Fused projection FLOPs:    {fused_proj_flops}");
     println!("Projection FLOP reduction: {:.4}%", proj_reduction * 100.0);
@@ -471,7 +485,10 @@ fn test_flop_reduction_calculation() {
     println!("Runtime transforms eliminated: {total_transform_flops} FLOPs");
     println!("Total standard FLOPs:          {total_standard}");
     println!("Total fused FLOPs:             {total_fused}");
-    println!("Overall FLOP reduction:        {:.4}%", overall_reduction * 100.0);
+    println!(
+        "Overall FLOP reduction:        {:.4}%",
+        overall_reduction * 100.0
+    );
 
     assert!(overall_reduction > 0.666);
 }

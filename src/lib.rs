@@ -24,27 +24,28 @@ pub mod passage;
 pub mod passage_bench;
 pub mod pipeline;
 pub mod quantize;
-pub mod retrieval_bench;
 pub mod rerank;
+pub mod retrieval_bench;
 pub mod ring;
 pub mod rotate;
 pub mod scan;
 pub mod segment;
 pub mod stage2;
 
-pub use block::{PaxBlock64, VectorId, VECTORS_PER_BLOCK, BLOCK_BYTES};
+pub use block::{PaxBlock64, VectorId, BLOCK_BYTES, VECTORS_PER_BLOCK};
 pub use config::{EngineConfig, MidCodec, PrefixCodec, ScanConfig, SlabResidency, StrataDepth};
-pub use encoder::{
-    AugmentedEncoder, EdenDualEncoder, EdenPrefixEncoder, Encoder, FusedPackedEncoder,
-    QuantizeEncoder,
-};
-pub use geometry::SketchGeometry;
-pub use ivf::IvfIndex;
-pub use pipeline::{QueryPipeline, ScanPhase};
 pub use embed::HashingEmbedder;
+#[cfg(feature = "ablation")]
+pub use encoder::EdenDualEncoder;
+pub use encoder::{
+    AugmentedEncoder, EdenPrefixEncoder, Encoder, FusedPackedEncoder, QuantizeEncoder,
+};
 pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};
 pub use gemma_embed::{Gemma2Config, Gemma2Embedder, PrefixKVCache};
+pub use geometry::SketchGeometry;
+pub use ivf::IvfIndex;
 pub use passage::{
     OwnedPackedTokenBatch, PassageIndexEntry, PassageManifest, PassageRecord, PassageStore,
 };
+pub use pipeline::{QueryPipeline, ScanPhase};
 pub use rerank::{Embedder, PackedTokenBatch, QuerySession, RerankHit, UnifiedEmbedder};
