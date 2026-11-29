@@ -5,16 +5,89 @@
 //! Progressive strata are used for *pruning bounds*; ranking always uses the
 //! best available reconstruction for the configured depth. Using MSB-only for
 //! ranking collapses shortlist recall (≈7% coverage of exact@10 on nomic MRL).
+//!
+//! On x86_64 with AVX2, EDEN prefix scoring uses a quantized 1 KiB LUT +
+//! `vpshufb` FastScan kernel (same on-disk `PaxBlock64` layout). Portable
+//! scalar SWAR remains the fallback (non-AVX2 / MinMax4 / forced scalar).
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
 use crate::block::{
-    PaxBlock64, VectorId, MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_DIMS, TAIL_START,
+    PaxBlock64, VectorId, BLOCK_BYTES, MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_DIMS, TAIL_START,
     VECTORS_PER_BLOCK,
 };
 use crate::config::{EngineConfig, MidCodec, PrefixCodec, ScanConfig};
 use crate::eden::{lloyd_max_normal, rotate_query, EdenFit};
 use crate::rotate::{rabitq_bit_scale, rotate_mid_band, rotate_tail_fold, tail_fold_bit_scale};
+
+/// When set, EDEN prefix scoring always uses the portable f32 SWAR path.
+static FORCE_SCALAR_PREFIX: AtomicBool = AtomicBool::new(false);
+
+/// Force portable scalar prefix scan (for same-process scalar vs AVX2 gates).
+///
+/// Also honors `MRL_FORCE_SCALAR_PREFIX=1` when first queried.
+pub fn set_force_scalar_prefix_scan(force: bool) {
+    FORCE_SCALAR_PREFIX.store(force, Ordering::Relaxed);
+}
+
+/// Whether this process will use the AVX2 FastScan EDEN prefix kernel by default.
+pub fn avx2_prefix_fastscan_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // BMI2 `_pdep_u64` packs 4-bit codes; FMA dequantizes u16 sums.
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn force_scalar_prefix() -> bool {
+    use std::sync::Once;
+    static ENV_INIT: Once = Once::new();
+    ENV_INIT.call_once(|| {
+        if matches!(
+            std::env::var("MRL_FORCE_SCALAR_PREFIX").ok().as_deref(),
+            Some("1") | Some("true") | Some("TRUE")
+        ) {
+            FORCE_SCALAR_PREFIX.store(true, Ordering::Relaxed);
+        }
+    });
+    FORCE_SCALAR_PREFIX.load(Ordering::Relaxed)
+}
+
+/// Software-prefetch the next `PaxBlock64` (monotonic IVF / flat scan).
+#[inline]
+pub fn prefetch_block(block: &PaxBlock64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: pointer is derived from a live reference; prefetch is a hint.
+        unsafe {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let p = (block as *const PaxBlock64) as *const i8;
+            // Touch header + the four 4-bit strata (each Bitplane64 is 512 B).
+            _mm_prefetch::<_MM_HINT_T0>(p);
+            _mm_prefetch::<_MM_HINT_T0>(p.add(64));
+            // stratum0_sign ≈ offset after header(32)+meta(64*12=768) ≈ 800
+            _mm_prefetch::<_MM_HINT_T0>(p.add(768));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(1280));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(2304));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(2816));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(3328));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(BLOCK_BYTES.saturating_sub(64)));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = block;
+    }
+}
 
 /// Precomputed query side for bitplane scoring.
 #[derive(Debug, Clone)]
@@ -61,6 +134,17 @@ pub struct QueryPlan {
     /// EDEN L0 ablation: weight for sign-bit → ± extreme codebook levels.
     pub eden_l0_weights: [f32; MRL_PREFIX_DIMS],
     pub eden_l0_base: f32,
+    /// Quantized 16-entry LUT per prefix dim (`codebook[level] * weight` → u8).
+    /// 1 KiB total; L1-resident for AVX2 `vpshufb` FastScan.
+    pub eden_lut_u8: [[u8; 16]; MRL_PREFIX_DIMS],
+    /// Affine dequant: `code_dot ≈ lut_scale * Σ u8 + lut_bias * 64`.
+    pub lut_scale: f32,
+    pub lut_bias: f32,
+    /// True when [`Self::eden_lut_u8`] is populated (EdenProd plans).
+    pub has_quant_lut: bool,
+    /// How many dims the AVX2 kernel may accumulate in u8 before widening
+    /// (`1..=16`, from `255 / max_lut_entry`).
+    pub lut_flush_every: u8,
 }
 
 impl QueryPlan {
@@ -144,6 +228,11 @@ impl QueryPlan {
         let mut eden_codebook = [0.0f32; 16];
         let mut eden_l0_weights = [0.0f32; MRL_PREFIX_DIMS];
         let mut eden_l0_base = 0.0f32;
+        let mut eden_lut_u8 = [[0u8; 16]; MRL_PREFIX_DIMS];
+        let mut lut_scale = 0.0f32;
+        let mut lut_bias = 0.0f32;
+        let mut has_quant_lut = false;
+        let mut lut_flush_every = 1u8;
         if let Some(fit) = eden {
             let rot = rotate_query(fit, query);
             eden_q_rot.copy_from_slice(&rot);
@@ -162,6 +251,24 @@ impl QueryPlan {
                 let q = eden_q_rot[d] * eden_inv_sqrt_d;
                 eden_l0_base += c0 * q;
                 eden_l0_weights[d] = (c15 - c0) * q;
+            }
+            if prefix_codec == PrefixCodec::EdenProd {
+                let (lut, scale, bias) =
+                    build_eden_quant_lut(&eden_q_rot, eden_inv_sqrt_d, &eden_codebook);
+                eden_lut_u8 = lut;
+                lut_scale = scale;
+                lut_bias = bias;
+                has_quant_lut = true;
+                let mut lut_max = 0u8;
+                for row in &eden_lut_u8 {
+                    for &e in row {
+                        lut_max = lut_max.max(e);
+                    }
+                }
+                lut_flush_every = match lut_max {
+                    0 => 16,
+                    m => (255u8 / m).clamp(1, 16),
+                };
             }
         }
 
@@ -255,8 +362,48 @@ impl QueryPlan {
             eden_mid_deltas,
             eden_l0_weights,
             eden_l0_base,
+            eden_lut_u8,
+            lut_scale,
+            lut_bias,
+            has_quant_lut,
+            lut_flush_every,
         }
     }
+}
+
+/// Build a 1 KiB quantized LUT: `round((codebook[level]*weight − bias) / scale)`.
+///
+/// Full `0..=255` range minimizes affine error. The AVX2 kernel widens u8→u16
+/// every dimension (and also flushes a ≤16-dim u8 partial when entries are small
+/// enough that `16 * max_entry ≤ 255`).
+fn build_eden_quant_lut(
+    eden_q_rot: &[f32; MRL_PREFIX_DIMS],
+    inv_sqrt_d: f32,
+    codebook: &[f32; 16],
+) -> ([[u8; 16]; MRL_PREFIX_DIMS], f32, f32) {
+    let mut vals = [[0.0f32; 16]; MRL_PREFIX_DIMS];
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for d in 0..MRL_PREFIX_DIMS {
+        let w = eden_q_rot[d] * inv_sqrt_d;
+        for level in 0..16 {
+            let v = codebook[level] * w;
+            vals[d][level] = v;
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    let range = (max_v - min_v).max(1e-12);
+    let scale = range / 255.0;
+    let bias = min_v;
+    let mut lut = [[0u8; 16]; MRL_PREFIX_DIMS];
+    for d in 0..MRL_PREFIX_DIMS {
+        for level in 0..16 {
+            let q = ((vals[d][level] - bias) / scale).round().clamp(0.0, 255.0);
+            lut[d][level] = q as u8;
+        }
+    }
+    (lut, scale, bias)
 }
 
 /// Optional aggregate counters for diagnosing prune effectiveness.
@@ -465,10 +612,30 @@ pub struct BlockScanCtx<'a> {
     pub alpha: f32,
 }
 
-/// Stage: SWAR 4-bit prefix IP + split residual CS prune.
+/// Stage: SWAR / AVX2 FastScan 4-bit prefix IP + split residual CS prune.
 ///
 /// `ub = prefix_ip + α (‖q_mid‖ ‖x_mid‖ + ‖q_tail‖ ‖x_tail‖)`.
 pub fn stage_prefix_ip_and_cs_split(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
+    let use_eden = ctx.plan.prefix_codec == PrefixCodec::EdenProd;
+    if use_eden
+        && ctx.plan.has_quant_lut
+        && !force_scalar_prefix()
+        && avx2_prefix_fastscan_available()
+    {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: gated by `is_x86_feature_detected!("avx2")`.
+            unsafe {
+                stage_prefix_ip_fastscan_avx2(ctx, state);
+            }
+            return;
+        }
+    }
+    stage_prefix_ip_and_cs_split_scalar(ctx, state);
+}
+
+/// Portable f32 SWAR Eden / MinMax4 prefix path (reference + non-AVX2 fallback).
+pub fn stage_prefix_ip_and_cs_split_scalar(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
     let use_eden = ctx.plan.prefix_codec == PrefixCodec::EdenProd;
     let mut acc = [[0.0f32; 8]; 8];
     for d in 0..MRL_PREFIX_DIMS {
@@ -504,6 +671,45 @@ pub fn stage_prefix_ip_and_cs_split(ctx: &BlockScanCtx<'_>, state: &mut BlockSca
         }
     }
 
+    finish_prefix_cs_from_code_dots(ctx, state, use_eden, |v| acc[v & 7][v >> 3]);
+}
+
+/// Quantized-LUT scalar reference (same affine math as AVX2 FastScan).
+pub fn eden_prefix_code_dots_from_quant_lut(
+    block: &PaxBlock64,
+    plan: &QueryPlan,
+) -> [f32; VECTORS_PER_BLOCK] {
+    debug_assert!(plan.has_quant_lut);
+    let mut sums = [0u16; VECTORS_PER_BLOCK];
+    for d in 0..MRL_PREFIX_DIMS {
+        let lut = &plan.eden_lut_u8[d];
+        let b0 = block.stratum5_lsb.dim_bits[d];
+        let b1 = block.stratum3_msb2.dim_bits[d];
+        let b2 = block.stratum2_msb1.dim_bits[d];
+        let b3 = block.stratum0_sign.dim_bits[d];
+        for v in 0..VECTORS_PER_BLOCK {
+            let level = (((b0 >> v) & 1)
+                | (((b1 >> v) & 1) << 1)
+                | (((b2 >> v) & 1) << 2)
+                | (((b3 >> v) & 1) << 3)) as usize;
+            sums[v] = sums[v].wrapping_add(u16::from(lut[level]));
+        }
+    }
+    let bias_term = plan.lut_bias * (MRL_PREFIX_DIMS as f32);
+    let mut out = [0.0f32; VECTORS_PER_BLOCK];
+    for v in 0..VECTORS_PER_BLOCK {
+        out[v] = plan.lut_scale * (sums[v] as f32) + bias_term;
+    }
+    out
+}
+
+#[inline]
+fn finish_prefix_cs_from_code_dots(
+    ctx: &BlockScanCtx<'_>,
+    state: &mut BlockScanState,
+    use_eden: bool,
+    mut code_dot_at: impl FnMut(usize) -> f32,
+) {
     let mut survivors = 0u64;
     for v in 0..VECTORS_PER_BLOCK {
         let bit = 1u64 << v;
@@ -513,7 +719,7 @@ pub fn stage_prefix_ip_and_cs_split(ctx: &BlockScanCtx<'_>, state: &mut BlockSca
         state.mid_n[v] = ctx.block.meta[v].mid_norm_f32().max(1e-6);
         state.high_n[v] = ctx.block.meta[v].high_tail_norm_f32().max(0.0);
         let scale = ctx.block.meta[v].scale_f32();
-        let code_dot_v = acc[v & 7][v >> 3];
+        let code_dot_v = code_dot_at(v);
         let prefix_ip = if use_eden {
             // meta.scale holds α = ‖x−μ‖·S; offset unused.
             ctx.plan.eden_mean_ip + scale * code_dot_v
@@ -531,6 +737,131 @@ pub fn stage_prefix_ip_and_cs_split(ctx: &BlockScanCtx<'_>, state: &mut BlockSca
         }
     }
     state.survivors = survivors;
+}
+
+/// Pack 8 consecutive vectors' 4-bit codes into 8 bytes via BMI2 `pdep`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn pack_codes8_pdep(b0: u64, b1: u64, b2: u64, b3: u64) -> u64 {
+    use std::arch::x86_64::_pdep_u64;
+    _pdep_u64(b0, 0x0101_0101_0101_0101)
+        | _pdep_u64(b1, 0x0202_0202_0202_0202)
+        | _pdep_u64(b2, 0x0404_0404_0404_0404)
+        | _pdep_u64(b3, 0x0808_0808_0808_0808)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "bmi2", enable = "fma")]
+unsafe fn stage_prefix_ip_fastscan_avx2(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
+    use std::arch::x86_64::*;
+
+    let plan = ctx.plan;
+    let block = ctx.block;
+    // Four groups of 16 vectors → 16×u16 accumulators.
+    let mut acc = [
+        _mm256_setzero_si256(),
+        _mm256_setzero_si256(),
+        _mm256_setzero_si256(),
+        _mm256_setzero_si256(),
+    ];
+    // u8 partials: flush to u16 every `lut_flush_every` dims (≤16).
+    let flush_every = plan.lut_flush_every.max(1) as usize;
+    let mut partial = [_mm256_setzero_si256(); 2];
+    let mut dims_in_partial = 0usize;
+
+    for d in 0..MRL_PREFIX_DIMS {
+        let lut128 = _mm_loadu_si128(plan.eden_lut_u8[d].as_ptr() as *const __m128i);
+        let lut256 = _mm256_broadcastsi128_si256(lut128);
+
+        let b0 = block.stratum5_lsb.dim_bits[d];
+        let b1 = block.stratum3_msb2.dim_bits[d];
+        let b2 = block.stratum2_msb1.dim_bits[d];
+        let b3 = block.stratum0_sign.dim_bits[d];
+
+        // Pack 32+32 codes with BMI2 into registers (no stack bounce), then `vpshufb`.
+        let pack32 = |base: u32| {
+            let c0 = pack_codes8_pdep(
+                (b0 >> base) & 0xff,
+                (b1 >> base) & 0xff,
+                (b2 >> base) & 0xff,
+                (b3 >> base) & 0xff,
+            );
+            let c1 = pack_codes8_pdep(
+                (b0 >> (base + 8)) & 0xff,
+                (b1 >> (base + 8)) & 0xff,
+                (b2 >> (base + 8)) & 0xff,
+                (b3 >> (base + 8)) & 0xff,
+            );
+            let c2 = pack_codes8_pdep(
+                (b0 >> (base + 16)) & 0xff,
+                (b1 >> (base + 16)) & 0xff,
+                (b2 >> (base + 16)) & 0xff,
+                (b3 >> (base + 16)) & 0xff,
+            );
+            let c3 = pack_codes8_pdep(
+                (b0 >> (base + 24)) & 0xff,
+                (b1 >> (base + 24)) & 0xff,
+                (b2 >> (base + 24)) & 0xff,
+                (b3 >> (base + 24)) & 0xff,
+            );
+            _mm256_set_epi64x(c3 as i64, c2 as i64, c1 as i64, c0 as i64)
+        };
+        let looked0 = _mm256_shuffle_epi8(lut256, pack32(0));
+        let looked1 = _mm256_shuffle_epi8(lut256, pack32(32));
+        partial[0] = _mm256_add_epi8(partial[0], looked0);
+        partial[1] = _mm256_add_epi8(partial[1], looked1);
+        dims_in_partial += 1;
+        if dims_in_partial >= flush_every {
+            for half in 0..2 {
+                let looked = partial[half];
+                let lo128 = _mm256_castsi256_si128(looked);
+                let hi128 = _mm256_extracti128_si256::<1>(looked);
+                let g0 = half * 2;
+                acc[g0] = _mm256_add_epi16(acc[g0], _mm256_cvtepu8_epi16(lo128));
+                acc[g0 + 1] = _mm256_add_epi16(acc[g0 + 1], _mm256_cvtepu8_epi16(hi128));
+                partial[half] = _mm256_setzero_si256();
+            }
+            dims_in_partial = 0;
+        }
+    }
+    if dims_in_partial > 0 {
+        for half in 0..2 {
+            let looked = partial[half];
+            let lo128 = _mm256_castsi256_si128(looked);
+            let hi128 = _mm256_extracti128_si256::<1>(looked);
+            let g0 = half * 2;
+            acc[g0] = _mm256_add_epi16(acc[g0], _mm256_cvtepu8_epi16(lo128));
+            acc[g0 + 1] = _mm256_add_epi16(acc[g0 + 1], _mm256_cvtepu8_epi16(hi128));
+        }
+    }
+
+    let mut sums = [0u16; VECTORS_PER_BLOCK];
+    for g in 0..4 {
+        _mm256_storeu_si256(sums.as_mut_ptr().add(g * 16) as *mut __m256i, acc[g]);
+    }
+
+    // Dequantize 64 sums once per block, then CS prune.
+    let bias_term = _mm256_set1_ps(plan.lut_bias * (MRL_PREFIX_DIMS as f32));
+    let scale_ps = _mm256_set1_ps(plan.lut_scale);
+    let mut code_dots = [0.0f32; VECTORS_PER_BLOCK];
+    for g in 0..8 {
+        let base = g * 8;
+        let u16s = [
+            i32::from(sums[base]),
+            i32::from(sums[base + 1]),
+            i32::from(sums[base + 2]),
+            i32::from(sums[base + 3]),
+            i32::from(sums[base + 4]),
+            i32::from(sums[base + 5]),
+            i32::from(sums[base + 6]),
+            i32::from(sums[base + 7]),
+        ];
+        let vi = _mm256_loadu_si256(u16s.as_ptr() as *const __m256i);
+        let vf = _mm256_cvtepi32_ps(vi);
+        let deq = _mm256_fmadd_ps(scale_ps, vf, bias_term);
+        _mm256_storeu_ps(code_dots.as_mut_ptr().add(base), deq);
+    }
+    finish_prefix_cs_from_code_dots(ctx, state, true, |v| code_dots[v]);
 }
 
 /// Stage: RaBitQ 1-bit mid-band IP (or EDEN b=1) for current survivors.
@@ -557,6 +888,19 @@ pub fn stage_rabitq_ip(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
         return;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if avx2_prefix_fastscan_available() && !force_scalar_prefix() {
+        // SAFETY: gated by AVX2+FMA detection.
+        unsafe {
+            stage_rabitq_ip_avx2(ctx, state);
+        }
+        return;
+    }
+
+    stage_rabitq_ip_scalar(ctx, state);
+}
+
+fn stage_rabitq_ip_scalar(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
     let mut s1_dot = [ctx.plan.rabitq_base; VECTORS_PER_BLOCK];
     for d in 0..RABITQ_DIMS {
         let mut bits = ctx.block.stratum1_rabitq.dim_bits[d] & state.survivors;
@@ -568,6 +912,69 @@ pub fn stage_rabitq_ip(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
         }
     }
     let mut s_bits = state.survivors;
+    while s_bits != 0 {
+        let v = s_bits.trailing_zeros() as usize;
+        state.scores[v] += s1_dot[v] * state.mid_n[v];
+        s_bits &= s_bits - 1;
+    }
+}
+
+/// Precomputed 8-bit → 8×i32 masks (0 / -1) for dense 1-bit plane scoring.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::large_stack_arrays)]
+fn bit8_mask_table() -> &'static [[i32; 8]; 256] {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<[[i32; 8]; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [[0i32; 8]; 256];
+        for (b, row) in t.iter_mut().enumerate() {
+            for bit in 0..8 {
+                row[bit] = -(((b >> bit) & 1) as i32);
+            }
+        }
+        t
+    })
+}
+
+/// Dense AVX2 RaBitQ: for each dim, broadcast weight and mask-add into 8×8-lane accs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn stage_rabitq_ip_avx2(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
+    use std::arch::x86_64::*;
+
+    let survivors = state.survivors;
+    // Sparse survivor sets: scalar bit-scan is cheaper than dense 64-wide adds.
+    if survivors.count_ones() < 16 {
+        stage_rabitq_ip_scalar(ctx, state);
+        return;
+    }
+
+    let masks_tbl = bit8_mask_table();
+    let mut acc = [_mm256_set1_ps(ctx.plan.rabitq_base); 8];
+
+    for d in 0..RABITQ_DIMS {
+        let bits = ctx.block.stratum1_rabitq.dim_bits[d] & survivors;
+        if bits == 0 {
+            continue;
+        }
+        let w = _mm256_set1_ps(ctx.plan.rabitq_weights2[d]);
+        let bit_bytes = bits.to_le_bytes();
+        for g in 0..8 {
+            let byte = bit_bytes[g];
+            if byte == 0 {
+                continue;
+            }
+            let masks = _mm256_loadu_si256(masks_tbl[byte as usize].as_ptr() as *const __m256i);
+            let add = _mm256_and_ps(w, _mm256_castsi256_ps(masks));
+            acc[g] = _mm256_add_ps(acc[g], add);
+        }
+    }
+
+    let mut s1_dot = [0.0f32; VECTORS_PER_BLOCK];
+    for g in 0..8 {
+        _mm256_storeu_ps(s1_dot.as_mut_ptr().add(g * 8), acc[g]);
+    }
+    let mut s_bits = survivors;
     while s_bits != 0 {
         let v = s_bits.trailing_zeros() as usize;
         state.scores[v] += s1_dot[v] * state.mid_n[v];
@@ -621,6 +1028,20 @@ pub fn stage_tail_fold_ip(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
     if !ctx.plan.has_tail_fold {
         return;
     }
+
+    #[cfg(target_arch = "x86_64")]
+    if avx2_prefix_fastscan_available() && !force_scalar_prefix() {
+        // SAFETY: gated by AVX2+FMA detection.
+        unsafe {
+            stage_tail_fold_ip_avx2(ctx, state);
+        }
+        return;
+    }
+
+    stage_tail_fold_ip_scalar(ctx, state);
+}
+
+fn stage_tail_fold_ip_scalar(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
     let w_s4 = ctx.scan.stratum4_weight;
     let mut s4_dot = [ctx.plan.tail_fold_base; VECTORS_PER_BLOCK];
     for d in 0..TAIL_FOLD_DIMS {
@@ -633,6 +1054,50 @@ pub fn stage_tail_fold_ip(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
         }
     }
     let mut s_bits = state.survivors;
+    while s_bits != 0 {
+        let v = s_bits.trailing_zeros() as usize;
+        state.scores[v] += s4_dot[v] * state.high_n[v].max(1e-6) * w_s4;
+        s_bits &= s_bits - 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn stage_tail_fold_ip_avx2(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
+    use std::arch::x86_64::*;
+
+    let survivors = state.survivors;
+    if survivors.count_ones() < 16 {
+        stage_tail_fold_ip_scalar(ctx, state);
+        return;
+    }
+
+    let masks_tbl = bit8_mask_table();
+    let w_s4 = ctx.scan.stratum4_weight;
+    let mut acc = [_mm256_set1_ps(ctx.plan.tail_fold_base); 8];
+    for d in 0..TAIL_FOLD_DIMS {
+        let bits = ctx.block.stratum4_mid.dim_bits[d] & survivors;
+        if bits == 0 {
+            continue;
+        }
+        let w = _mm256_set1_ps(ctx.plan.tail_fold_weights2[d]);
+        let bit_bytes = bits.to_le_bytes();
+        for g in 0..8 {
+            let byte = bit_bytes[g];
+            if byte == 0 {
+                continue;
+            }
+            let masks = _mm256_loadu_si256(masks_tbl[byte as usize].as_ptr() as *const __m256i);
+            let add = _mm256_and_ps(w, _mm256_castsi256_ps(masks));
+            acc[g] = _mm256_add_ps(acc[g], add);
+        }
+    }
+
+    let mut s4_dot = [0.0f32; VECTORS_PER_BLOCK];
+    for g in 0..8 {
+        _mm256_storeu_ps(s4_dot.as_mut_ptr().add(g * 8), acc[g]);
+    }
+    let mut s_bits = survivors;
     while s_bits != 0 {
         let v = s_bits.trailing_zeros() as usize;
         state.scores[v] += s4_dot[v] * state.high_n[v].max(1e-6) * w_s4;
@@ -894,6 +1359,9 @@ fn scan_blocks_into_stats(
                 let mut local_stats = ScanStats::default();
                 let base_idx = (warmup + ci * chunk_size) as u32;
                 for (j, block) in chunk.iter().enumerate() {
+                    if let Some(next) = chunk.get(j + 1) {
+                        prefetch_block(next);
+                    }
                     let st = if want_stats {
                         Some(&mut local_stats)
                     } else {
@@ -923,6 +1391,9 @@ fn scan_blocks_into_stats(
     }
 
     for (i, block) in blocks.iter().enumerate() {
+        if let Some(next) = blocks.get(i + 1) {
+            prefetch_block(next);
+        }
         scan_block_stats(
             block,
             i as u32,
@@ -938,8 +1409,9 @@ fn scan_blocks_into_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quantize::encode_block;
+    use crate::quantize::{encode_block, encode_block_with_fit};
     use crate::StrataDepth;
+    use std::collections::HashSet;
 
     fn l2_normalize(v: &mut [f32]) {
         let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
@@ -948,7 +1420,7 @@ mod tests {
         }
     }
 
-    fn synth_block(seed: u32, n: usize, dims: usize) -> (PaxBlock64, Vec<Vec<f32>>) {
+    fn synth_rows(seed: u32, n: usize, dims: usize) -> Vec<Vec<f32>> {
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             let mut v = vec![0.0f32; dims];
@@ -966,6 +1438,11 @@ mod tests {
             l2_normalize(&mut v);
             rows.push(v);
         }
+        rows
+    }
+
+    fn synth_block(seed: u32, n: usize, dims: usize) -> (PaxBlock64, Vec<Vec<f32>>) {
+        let rows = synth_rows(seed, n, dims);
         let refs: Vec<&[f32]> = rows.iter().map(|r| r.as_slice()).collect();
         let ts: Vec<u32> = (0..n as u32).collect();
         let src: Vec<u32> = vec![1; n];
@@ -1113,6 +1590,96 @@ mod tests {
         assert_ne!(
             full_scores, l1_scores,
             "Full64b must apply S4; L1Rabitq must skip it"
+        );
+    }
+
+    #[test]
+    fn avx2_fastscan_matches_scalar_within_lut_tol() {
+        let dims = 768;
+        let mut all_rows = Vec::new();
+        let mut blocks = Vec::new();
+        for seed in [1u32, 42, 99, 1234, 7777] {
+            let rows = synth_rows(seed, 64, dims);
+            all_rows.extend(rows.iter().cloned());
+            let refs: Vec<&[f32]> = rows.iter().map(|r| r.as_slice()).collect();
+            let ts: Vec<u32> = (0..64u32).collect();
+            let src = vec![1u32; 64];
+            // Fit on this block alone so encode/query share the mean.
+            let fit = EdenFit::fit_prefix(rows.iter().map(|r| r.as_slice()), 4, seed as u64);
+            let block = encode_block_with_fit(&refs, &ts, &src, dims, Some(&fit));
+            blocks.push((block, fit, rows));
+        }
+        let _ = all_rows;
+
+        let mut max_err = 0.0f32;
+        let mut max_lut_scale = 0.0f32;
+        for (block, fit, rows) in &blocks {
+            let plan = QueryPlan::from_query_eden(&rows[0], dims, fit);
+            assert!(plan.has_quant_lut);
+            max_lut_scale = max_lut_scale.max(plan.lut_scale);
+
+            let lut_ref = eden_prefix_code_dots_from_quant_lut(block, &plan);
+
+            set_force_scalar_prefix_scan(true);
+            let mut state_s = BlockScanState::new(!block.header.tombstone_mask);
+            let ctx = BlockScanCtx {
+                block,
+                plan: &plan,
+                scan: EngineConfig::default().scan_config(),
+                tau: f32::NEG_INFINITY,
+                alpha: 1.0,
+            };
+            stage_prefix_ip_and_cs_split_scalar(&ctx, &mut state_s);
+            set_force_scalar_prefix_scan(false);
+
+            let mut state_a = BlockScanState::new(!block.header.tombstone_mask);
+            stage_prefix_ip_and_cs_split(&ctx, &mut state_a);
+
+            for v in 0..VECTORS_PER_BLOCK {
+                if block.is_tombstoned(v) {
+                    continue;
+                }
+                let scale = block.meta[v].scale_f32();
+                let code_s = (state_s.scores[v] - plan.eden_mean_ip) / scale.max(1e-12);
+                let err_lut = (lut_ref[v] - code_s).abs();
+                max_err = max_err.max(err_lut);
+
+                if avx2_prefix_fastscan_available() {
+                    // AVX2 must match the integer LUT reference bit-exactly on u16 sums
+                    // (dequant may differ by 1 ULP in f32).
+                    assert!(
+                        (state_a.scores[v] - (plan.eden_mean_ip + scale * lut_ref[v])).abs()
+                            < 1e-5 * (1.0 + state_a.scores[v].abs()),
+                        "v={v} avx={} lut_ref_ip={}",
+                        state_a.scores[v],
+                        plan.eden_mean_ip + scale * lut_ref[v]
+                    );
+                }
+            }
+
+            // Top-K ranking by prefix score: AVX2/LUT vs scalar f32.
+            let mut order_s: Vec<usize> = (0..VECTORS_PER_BLOCK)
+                .filter(|&v| !block.is_tombstoned(v))
+                .collect();
+            let mut order_a = order_s.clone();
+            order_s.sort_by(|&a, &b| state_s.scores[b].total_cmp(&state_s.scores[a]));
+            order_a.sort_by(|&a, &b| state_a.scores[b].total_cmp(&state_a.scores[a]));
+            let k = 16;
+            let set_s: HashSet<usize> = order_s.iter().take(k).copied().collect();
+            let set_a: HashSet<usize> = order_a.iter().take(k).copied().collect();
+            let inter = set_s.intersection(&set_a).count();
+            assert!(
+                inter >= k - 1,
+                "top-{k} ranking drift too high: overlap={inter} (scalar vs fastscan/lut)"
+            );
+        }
+
+        // Worst-case per-dim quant error ≤ 0.5·scale → 64 dims ≤ 32·scale
+        // (LUT quantized to 0..=15 so u8 can hold 16-dim partials).
+        let tol = max_lut_scale * 32.0 + 1e-4;
+        assert!(
+            max_err <= tol,
+            "max |lut−f32| code_dot err {max_err} exceeds tol {tol} (scale={max_lut_scale})"
         );
     }
 }

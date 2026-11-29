@@ -374,7 +374,10 @@ pub fn scan_ivf_blocks_with_clusters(
         .par_chunks(chunk)
         .map(|chunk_idxs| {
             let mut local = Shortlist::with_floor(cfg.shortlist_cand, floor_tau);
-            for &bi in chunk_idxs {
+            for (i, &bi) in chunk_idxs.iter().enumerate() {
+                if let Some(&next) = chunk_idxs.get(i + 1) {
+                    crate::scan::prefetch_block(&blocks[next]);
+                }
                 scan_block(&blocks[bi], bi as u32, plan, cfg, &mut local, (None, None));
             }
             local
