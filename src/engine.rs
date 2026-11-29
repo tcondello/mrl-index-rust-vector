@@ -102,7 +102,7 @@ impl IndexEngine {
         let ring = RingBuffer::new(config.ring_buffer_size);
         let embedder = Box::new(HashingEmbedder::new(config.embed_dims));
 
-        let eden_fit = if config.prefix_codec == PrefixCodec::EdenProd {
+        let eden_fit = if matches!(config.prefix_codec, PrefixCodec::EdenProd) {
             Some(EdenFit::default_prefix(config.eden_seed))
         } else {
             None
@@ -182,7 +182,7 @@ impl IndexEngine {
         }
 
         let eden_path = dir.join(EDEN_PREFIX_FILE);
-        let eden_fit = if config.prefix_codec == PrefixCodec::EdenProd {
+        let eden_fit = if matches!(config.prefix_codec, PrefixCodec::EdenProd) {
             Some(if eden_path.exists() {
                 EdenFit::load_json(&eden_path)?
             } else {
@@ -590,6 +590,8 @@ impl IndexEngine {
                 shortlist.push(crate::scan::ScoredHit {
                     id: VectorId::new(u32::MAX, local_i as u16),
                     score,
+                    // Exact ring IP — residual Stage-2 not applied to these hits.
+                    prefix_ip: score,
                 });
                 let _ = pending; // used via ring index
             }
@@ -710,6 +712,7 @@ impl IndexEngine {
                 shortlist.push(crate::scan::ScoredHit {
                     id: VectorId::new(u32::MAX, local_i as u16),
                     score,
+                    prefix_ip: score,
                 });
             }
         }

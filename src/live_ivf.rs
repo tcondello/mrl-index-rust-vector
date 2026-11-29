@@ -253,6 +253,7 @@ impl LiveIvfIndex {
                 shortlist.push(ScoredHit {
                     id: crate::block::VectorId::new(delta_base + h.id.block, h.id.slot),
                     score: h.score,
+                    prefix_ip: h.prefix_ip,
                 });
             }
             let scanned = shortlist.into_sorted();
