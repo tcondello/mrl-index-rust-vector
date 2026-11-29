@@ -33,6 +33,8 @@ pub mod rotate;
 pub mod scan;
 pub mod segment;
 pub mod stage2;
+pub mod usearchwiki;
+pub mod usearchwiki_e2e;
 
 pub use block::{PaxBlock64, VectorId, BLOCK_BYTES, VECTORS_PER_BLOCK};
 pub use config::{

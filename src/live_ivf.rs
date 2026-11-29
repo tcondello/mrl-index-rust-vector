@@ -2,7 +2,7 @@
 //!
 //! Scans main IVF clusters and the flat delta Pax ring into one [`Shortlist`],
 //! with optional Stage-2 rerank. `compact_delta` assigns buffered vectors via
-//! [`crate::ivf::assign_centroids_mrl_batch`] and appends them into cluster slabs.
+//! [`crate::ivf::assign_centroids_auto_batch`] and appends them into cluster slabs.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use crate::config::EngineConfig;
 use crate::delta::{DeltaBuffer, DeltaError};
 use crate::eden::EdenFit;
 use crate::ivf::{
-    assign_centroids_mrl_batch, scan_ivf_blocks_with_clusters, IvfIndex, ASSIGN_BATCH,
+    assign_centroids_auto_batch, scan_ivf_blocks_with_clusters, IvfIndex, ASSIGN_BATCH,
 };
 use crate::pipeline::QueryPipeline;
 use crate::quantize::encode_block_with_fit;
@@ -404,13 +404,15 @@ impl LiveIvfIndex {
         while i < n {
             let bsz = (n - i).min(ASSIGN_BATCH);
             let batch = &embs[i * d..(i + bsz) * d];
-            let a = assign_centroids_mrl_batch(
+            let a = assign_centroids_auto_batch(
                 batch,
                 bsz,
                 d,
                 &self.ivf.centroids,
                 &self.ivf.centroids_mrl,
                 nlist,
+                self.ivf.omeans.as_ref(),
+                self.config.omeans_probe_cells.max(1),
             );
             assigns[i..i + bsz].copy_from_slice(&a);
             i += bsz;

@@ -8,6 +8,15 @@
 //! 1. **Stage A (64-d):** score against all prefixes via `matrixmultiply::sgemm`
 //! 2. **Stage B (full D):** refine only the top-`M` candidates at full width
 //!
+//! When `nlist > `[`OMEANS_NLIST_THRESHOLD`], assignment and query routing
+//! upgrade to **o-means** three-stage filtering:
+//!
+//! 1. **Stage A (coarse cells, 64-d):** score `n_coarse` cells, keep top
+//!    `probe_cells` (default 16)
+//! 2. **Stage B (fine centroids, 64-d):** score only member centroids inside
+//!    those cells, keep top `M = 64`
+//! 3. **Stage C (exact refine, full D):** identical to the flat MRL Stage B
+//!
 //! Pass-1 training is pure-Rust **e-means** (arXiv:2611.09501): mini-batch EMA
 //! updates with cosine-annealed step, dead-cluster revival, and last-epoch-mean
 //! finalization. Peak build RSS stays under 4 GiB by streaming batches (no full
@@ -40,6 +49,59 @@ pub const ASSIGN_REFINE_M: usize = 64;
 pub const EMEANS_EPOCHS: usize = 3;
 /// Query-time two-stage gate: below this, score full-dim against all centroids.
 pub const QUERY_TWOSTAGE_NLIST: usize = 256;
+/// Enable o-means two-level assignment when `nlist` exceeds this.
+pub const OMEANS_NLIST_THRESHOLD: usize = 2048;
+/// Default coarse cells probed in o-means Stage A (~128 centroids/cell × 16).
+pub const OMEANS_PROBE_CELLS: usize = 16;
+/// Target fine centroids per coarse cell (`n_coarse = nlist / this`).
+pub const OMEANS_CENTROIDS_PER_CELL: usize = 128;
+/// Refresh coarse-cell grouping every N mini-batches during e-means.
+pub const OMEANS_REFRESH_EVERY: usize = 10;
+/// Few-iteration 64-d k-means for coarse cell centroids.
+const OMEANS_COARSE_ITERS: usize = 5;
+
+/// Coarse-cell grouping over 64-d MRL centroid prefixes for o-means routing.
+///
+/// Layout: contiguous `n_coarse × 64` cell centroids + CSR member centroid ids,
+/// plus a CSR-ordered packed copy of fine MRL prefixes for gather-free Stage B.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OMeansCoarse {
+    pub n_coarse: usize,
+    /// Row-major `n_coarse × 64` L2-normalized coarse-cell centroids.
+    pub coarse_centroids: Vec<f32>,
+    /// CSR offsets into [`Self::cell_members`] (`len = n_coarse + 1`).
+    pub cell_offsets: Vec<u32>,
+    /// Packed fine-centroid ids per coarse cell.
+    pub cell_members: Vec<u16>,
+    /// Fine MRL prefixes in CSR member order (`nlist × 64`) for Stage B SGEMM.
+    #[serde(default)]
+    pub members_mrl: Vec<f32>,
+}
+
+impl OMeansCoarse {
+    pub fn is_valid(&self, nlist: usize) -> bool {
+        self.n_coarse > 0
+            && self.coarse_centroids.len() == self.n_coarse * MRL_CENTROID_DIMS
+            && self.cell_offsets.len() == self.n_coarse + 1
+            && self.cell_members.len() == nlist
+            && self.cell_offsets.last().copied().unwrap_or(0) as usize == nlist
+            && (self.members_mrl.is_empty() || self.members_mrl.len() == nlist * MRL_CENTROID_DIMS)
+    }
+
+    #[inline]
+    pub fn cell_members(&self, cell: usize) -> &[u16] {
+        let lo = self.cell_offsets[cell] as usize;
+        let hi = self.cell_offsets[cell + 1] as usize;
+        &self.cell_members[lo..hi]
+    }
+
+    #[inline]
+    pub fn cell_members_mrl(&self, cell: usize) -> &[f32] {
+        let lo = self.cell_offsets[cell] as usize;
+        let hi = self.cell_offsets[cell + 1] as usize;
+        &self.members_mrl[lo * MRL_CENTROID_DIMS..hi * MRL_CENTROID_DIMS]
+    }
+}
 
 /// Persisted / in-memory IVF routing table for a packed PaxBlock slab.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +125,9 @@ pub struct IvfIndex {
     /// Mean active vectors per packed PaxBlock64 after encode.
     #[serde(default)]
     pub active_per_block: f64,
+    /// o-means coarse cells (present when `nlist > `[`OMEANS_NLIST_THRESHOLD`]).
+    #[serde(default)]
+    pub omeans: Option<OMeansCoarse>,
 }
 
 impl IvfIndex {
@@ -78,6 +143,7 @@ impl IvfIndex {
             cluster_radius: Vec::new(),
             pass1_secs: 0.0,
             active_per_block: 0.0,
+            omeans: None,
         }
     }
 
@@ -101,6 +167,25 @@ impl IvfIndex {
         self.centroids_mrl = extract_mrl_prefixes(&self.centroids, self.nlist, self.cluster_dims);
     }
 
+    /// Build / refresh o-means coarse cells when `nlist` exceeds the threshold.
+    pub fn ensure_omeans(&mut self, seed: u64) {
+        if self.nlist <= OMEANS_NLIST_THRESHOLD {
+            self.omeans = None;
+            return;
+        }
+        self.ensure_mrl_prefix();
+        if self.omeans.as_ref().is_some_and(|c| c.is_valid(self.nlist)) {
+            return;
+        }
+        self.omeans = Some(build_omeans_coarse(&self.centroids_mrl, self.nlist, seed));
+    }
+
+    /// Whether query/assign should use the o-means coarse-cell filter.
+    pub fn uses_omeans(&self) -> bool {
+        self.nlist > OMEANS_NLIST_THRESHOLD
+            && self.omeans.as_ref().is_some_and(|c| c.is_valid(self.nlist))
+    }
+
     pub fn nprobe_clamped(&self, nprobe: usize) -> usize {
         if self.nlist == 0 {
             return 0;
@@ -115,8 +200,10 @@ impl IvfIndex {
 
     /// Like [`Self::select_clusters`], also returning wall time in milliseconds.
     ///
-    /// When `nlist > 256`, scores all centroids on the 64-d MRL prefix first,
-    /// then refines the top `M = (nprobe * 4).clamp(256, nlist)` at full width.
+    /// When `nlist > `[`OMEANS_NLIST_THRESHOLD`] and coarse cells are present,
+    /// uses the three-stage o-means cascade. Otherwise when `nlist > 256`,
+    /// scores all centroids on the 64-d MRL prefix first, then refines the top
+    /// `M = (nprobe * 4).clamp(256, nlist)` at full width.
     pub fn select_clusters_timed(&self, query: &[f32], nprobe: usize) -> (Vec<usize>, f64) {
         let t0 = Instant::now();
         if self.nlist == 0 {
@@ -135,11 +222,22 @@ impl IvfIndex {
             return self.select_clusters_full_only(query, nprobe, t0);
         };
 
-        // Two-stage when the refine shortlist is a proper subset of nlist; otherwise
-        // full-dim scoring is cheaper/identical in quality (L3-resident at nlist≤~2k).
         let m_lo = 256usize.min(self.nlist);
         let m_refine = (nprobe.saturating_mul(4)).clamp(m_lo, self.nlist);
-        let ids = if self.nlist > QUERY_TWOSTAGE_NLIST && m_refine * 2 < self.nlist {
+        let ids = if self.uses_omeans() {
+            let coarse = self.omeans.as_ref().unwrap();
+            select_clusters_omeans(
+                query,
+                d,
+                &self.centroids,
+                mrl,
+                coarse,
+                nprobe,
+                m_refine,
+                OMEANS_PROBE_CELLS,
+            )
+        } else if self.nlist > QUERY_TWOSTAGE_NLIST && m_refine * 2 < self.nlist {
+            // Flat two-stage when the refine shortlist is a proper subset of nlist.
             let mut coarse = score_mrl_prefix_all(query, mrl, self.nlist);
             let k = m_refine.min(coarse.len());
             if k < coarse.len() {
@@ -295,6 +393,39 @@ pub struct FitAssignResult {
     pub assignments: Vec<u16>,
     pub pass1_secs: f64,
     pub pass2_secs: f64,
+    /// o-means coarse cells when `nlist > `[`OMEANS_NLIST_THRESHOLD`].
+    pub omeans: Option<OMeansCoarse>,
+}
+
+/// Optional knobs for [`fit_emeans_assign_opts`].
+#[derive(Debug, Clone, Copy)]
+pub struct FitEmeansOpts {
+    pub epochs: usize,
+    pub omeans_threshold: usize,
+    pub omeans_probe_cells: usize,
+    pub omeans_refresh_every: usize,
+}
+
+impl Default for FitEmeansOpts {
+    fn default() -> Self {
+        Self {
+            epochs: EMEANS_EPOCHS,
+            omeans_threshold: OMEANS_NLIST_THRESHOLD,
+            omeans_probe_cells: OMEANS_PROBE_CELLS,
+            omeans_refresh_every: OMEANS_REFRESH_EVERY,
+        }
+    }
+}
+
+impl FitEmeansOpts {
+    pub fn from_engine(cfg: &EngineConfig) -> Self {
+        Self {
+            epochs: EMEANS_EPOCHS,
+            omeans_threshold: cfg.omeans_nlist_threshold,
+            omeans_probe_cells: cfg.omeans_probe_cells.max(1),
+            omeans_refresh_every: OMEANS_REFRESH_EVERY,
+        }
+    }
 }
 
 /// Fit e-means on the full `cluster_dims` subspace; assign all rows via MRL cascade.
@@ -314,7 +445,7 @@ where
     (r.centroids, r.assignments)
 }
 
-/// Pure-Rust e-means (arXiv:2611.09501) + batched MRL assignment.
+/// Pure-Rust e-means (arXiv:2611.09501) + batched MRL / o-means assignment.
 pub fn fit_emeans_assign<'a, F>(
     rows: F,
     n_rows: usize,
@@ -326,6 +457,31 @@ pub fn fit_emeans_assign<'a, F>(
 where
     F: Sync + Fn(usize) -> &'a [f32],
 {
+    fit_emeans_assign_opts(
+        rows,
+        n_rows,
+        nlist,
+        cluster_dims,
+        seed,
+        FitEmeansOpts {
+            epochs,
+            ..FitEmeansOpts::default()
+        },
+    )
+}
+
+/// Pure-Rust e-means with explicit o-means threshold / probe knobs.
+pub fn fit_emeans_assign_opts<'a, F>(
+    rows: F,
+    n_rows: usize,
+    nlist: usize,
+    cluster_dims: usize,
+    seed: u64,
+    opts: FitEmeansOpts,
+) -> FitAssignResult
+where
+    F: Sync + Fn(usize) -> &'a [f32],
+{
     assert!(n_rows > 0, "e-means requires n_rows > 0");
     let nlist = nlist.clamp(1, n_rows);
     let d = cluster_dims.min(rows(0).len());
@@ -333,7 +489,10 @@ where
         d >= MRL_CENTROID_DIMS,
         "IVF cluster_dims {d} < mandatory MRL {MRL_CENTROID_DIMS}"
     );
-    let epochs = epochs.max(1);
+    let epochs = opts.epochs.max(1);
+    let use_omeans = nlist > opts.omeans_threshold;
+    let probe_cells = opts.omeans_probe_cells.max(1);
+    let refresh_every = opts.omeans_refresh_every.max(1);
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
     // --- init centroids from strided sample ---
@@ -346,6 +505,15 @@ where
         l2_normalize_inplace(&mut centroids[base..base + d]);
     }
     let mut centroids_mrl = extract_mrl_prefixes(&centroids, nlist, d);
+    let mut omeans = if use_omeans {
+        Some(build_omeans_coarse(
+            &centroids_mrl,
+            nlist,
+            seed ^ 0x0A5E_u64,
+        ))
+    } else {
+        None
+    };
 
     // EMA state: S_j, N_j
     let mut n_ema = vec![1e-10f32; nlist];
@@ -361,7 +529,15 @@ where
     let batches_per_epoch = (n_rows / batch_b).max(1);
     let m_updates = epochs * batches_per_epoch;
     eprintln!(
-        "e-means: n={n_rows} k={nlist} d={d} epochs={epochs} B={batch_b} α0={alpha0:.4} M={m_updates}"
+        "e-means: n={n_rows} k={nlist} d={d} epochs={epochs} B={batch_b} α0={alpha0:.4} M={m_updates} omeans={}",
+        if use_omeans {
+            format!(
+                "on(n_coarse={}, probe={probe_cells})",
+                omeans.as_ref().map(|c| c.n_coarse).unwrap_or(0)
+            )
+        } else {
+            "off".into()
+        }
     );
 
     let mut order: Vec<usize> = (0..n_rows).collect();
@@ -383,8 +559,16 @@ where
             for (i, &ri) in batch_idx.iter().enumerate() {
                 batch_full[i * d..i * d + d].copy_from_slice(&rows(ri)[..d]);
             }
-            let assigns =
-                assign_centroids_mrl_batch(&batch_full, bsz, d, &centroids, &centroids_mrl, nlist);
+            let assigns = assign_centroids_auto_batch(
+                &batch_full,
+                bsz,
+                d,
+                &centroids,
+                &centroids_mrl,
+                nlist,
+                omeans.as_ref(),
+                probe_cells,
+            );
 
             // Batch contributions n_j, s_j
             let mut n_batch = vec![0.0f32; nlist];
@@ -425,6 +609,7 @@ where
             update_t += 1;
             // Paper default is every 5 batches; revive more often to limit
             // SuperEMeans-style dense-cluster bloat on the IVF scan path.
+            let mut revived = false;
             if update_t.is_multiple_of(3) {
                 revive_dead_clusters(
                     &mut n_ema,
@@ -435,6 +620,14 @@ where
                     d,
                     &mut rng,
                 );
+                revived = true;
+            }
+            if use_omeans && (revived || update_t.is_multiple_of(refresh_every)) {
+                omeans = Some(build_omeans_coarse(
+                    &centroids_mrl,
+                    nlist,
+                    seed ^ update_t as u64,
+                ));
             }
         }
         // Points beyond floor(n/B)*B in the last partial slice: assign for final epoch bookkeeping.
@@ -443,7 +636,16 @@ where
                 let row = rows(ri);
                 let mut tmp = vec![0.0f32; d];
                 tmp.copy_from_slice(&row[..d]);
-                let a = assign_centroids_mrl_batch(&tmp, 1, d, &centroids, &centroids_mrl, nlist);
+                let a = assign_centroids_auto_batch(
+                    &tmp,
+                    1,
+                    d,
+                    &centroids,
+                    &centroids_mrl,
+                    nlist,
+                    omeans.as_ref(),
+                    probe_cells,
+                );
                 last_epoch_assign[ri] = a[0];
             }
         }
@@ -455,9 +657,27 @@ where
         );
     }
 
+    // Final coarse refresh for Pass-2 / query routing.
+    if use_omeans {
+        omeans = Some(build_omeans_coarse(
+            &centroids_mrl,
+            nlist,
+            seed ^ 0xF1A1_u64,
+        ));
+    }
+
     // Last-epoch-mean finalization: full assignment over training set, then exact means.
     let t_fin = Instant::now();
-    last_epoch_assign = assign_all_mrl(&rows, n_rows, d, &centroids, &centroids_mrl, nlist);
+    last_epoch_assign = assign_all_auto(
+        &rows,
+        n_rows,
+        d,
+        &centroids,
+        &centroids_mrl,
+        nlist,
+        omeans.as_ref(),
+        probe_cells,
+    );
     let mut sums = vec![0.0f32; nlist * d];
     let mut counts = vec![0u32; nlist];
     for (ri, &c) in last_epoch_assign.iter().enumerate() {
@@ -481,6 +701,13 @@ where
         l2_normalize_inplace(&mut centroids[base..base + d]);
     }
     refresh_mrl_prefixes(&centroids, nlist, d, &mut centroids_mrl);
+    if use_omeans {
+        omeans = Some(build_omeans_coarse(
+            &centroids_mrl,
+            nlist,
+            seed ^ 0xF1A1_u64,
+        ));
+    }
     let pass1_secs = t_pass1.elapsed().as_secs_f64();
     eprintln!(
         "e-means finalize ({:.1}s) pass1_total={pass1_secs:.1}s",
@@ -498,7 +725,37 @@ where
         assignments,
         pass1_secs,
         pass2_secs,
+        omeans,
     }
+}
+
+/// Dispatch flat MRL or o-means assignment based on whether coarse cells are supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn assign_centroids_auto_batch(
+    batch_full: &[f32],
+    bsz: usize,
+    d: usize,
+    centroids: &[f32],
+    centroids_mrl: &[f32],
+    nlist: usize,
+    omeans: Option<&OMeansCoarse>,
+    probe_cells: usize,
+) -> Vec<u16> {
+    if let Some(coarse) = omeans {
+        if coarse.is_valid(nlist) && nlist > OMEANS_NLIST_THRESHOLD {
+            return assign_centroids_omeans_batch(
+                batch_full,
+                bsz,
+                d,
+                centroids,
+                centroids_mrl,
+                nlist,
+                coarse,
+                probe_cells,
+            );
+        }
+    }
+    assign_centroids_mrl_batch(batch_full, bsz, d, centroids, centroids_mrl, nlist)
 }
 
 /// Batched two-stage MRL assignment for `bsz` packed rows (`row-major bsz × d`).
@@ -555,20 +812,129 @@ pub fn assign_centroids_mrl_batch(
     out
 }
 
-fn assign_all_mrl<'a, F>(
+/// Three-stage o-means assignment: coarse cells → fine 64-d → full-d refine.
+#[allow(clippy::too_many_arguments)]
+pub fn assign_centroids_omeans_batch(
+    batch_full: &[f32],
+    bsz: usize,
+    d: usize,
+    centroids: &[f32],
+    centroids_mrl: &[f32],
+    nlist: usize,
+    coarse: &OMeansCoarse,
+    probe_cells: usize,
+) -> Vec<u16> {
+    assert_eq!(batch_full.len(), bsz * d);
+    assert!(d >= MRL_CENTROID_DIMS);
+    assert_eq!(centroids_mrl.len(), nlist * MRL_CENTROID_DIMS);
+    assert_eq!(centroids.len(), nlist * d);
+    assert!(coarse.is_valid(nlist));
+
+    let n_coarse = coarse.n_coarse;
+    let probe = probe_cells.clamp(1, n_coarse);
+    let m_refine = ASSIGN_REFINE_M.min(nlist);
+    let use_packed = coarse.members_mrl.len() == nlist * MRL_CENTROID_DIMS;
+
+    let mut batch_mrl = vec![0.0f32; bsz * MRL_CENTROID_DIMS];
+    for i in 0..bsz {
+        batch_mrl[i * MRL_CENTROID_DIMS..(i + 1) * MRL_CENTROID_DIMS]
+            .copy_from_slice(&batch_full[i * d..i * d + MRL_CENTROID_DIMS]);
+    }
+
+    // Stage A: [B × 64] × [64 × n_coarse]
+    let mut cell_scores = vec![0.0f32; bsz * n_coarse];
+    sgemm_mrl_scores(
+        &batch_mrl,
+        bsz,
+        &coarse.coarse_centroids,
+        n_coarse,
+        &mut cell_scores,
+    );
+
+    (0..bsz)
+        .into_par_iter()
+        .map(|i| {
+            let mut cells: Vec<(f32, usize)> = (0..n_coarse)
+                .map(|c| (cell_scores[i * n_coarse + c], c))
+                .collect();
+            if probe < n_coarse {
+                cells.select_nth_unstable_by(probe, |a, b| b.0.total_cmp(&a.0));
+            }
+            cells.truncate(probe);
+
+            // Stage B: score CSR-contiguous member MRL prefixes (gather-free,
+            // sequential reads — faster than tiny 1×Mc SGEMMs at Mc≈128).
+            let q_mrl = &batch_mrl[i * MRL_CENTROID_DIMS..(i + 1) * MRL_CENTROID_DIMS];
+            let mut fine: Vec<(f32, usize)> =
+                Vec::with_capacity(probe.saturating_mul(OMEANS_CENTROIDS_PER_CELL + 8));
+            for &(_, cell) in &cells {
+                let members = coarse.cell_members(cell);
+                let n_mem = members.len();
+                if n_mem == 0 {
+                    continue;
+                }
+                if use_packed {
+                    let mem_mrl = coarse.cell_members_mrl(cell);
+                    for (k, &cid) in members.iter().enumerate() {
+                        let ip = dot_full(
+                            q_mrl,
+                            &mem_mrl[k * MRL_CENTROID_DIMS..(k + 1) * MRL_CENTROID_DIMS],
+                            MRL_CENTROID_DIMS,
+                        );
+                        fine.push((ip, cid as usize));
+                    }
+                } else {
+                    for &cid in members {
+                        let c = cid as usize;
+                        let ip = dot_full(
+                            q_mrl,
+                            &centroids_mrl[c * MRL_CENTROID_DIMS..(c + 1) * MRL_CENTROID_DIMS],
+                            MRL_CENTROID_DIMS,
+                        );
+                        fine.push((ip, c));
+                    }
+                }
+            }
+            if fine.is_empty() {
+                return 0;
+            }
+            let k = m_refine.min(fine.len());
+            if k < fine.len() {
+                fine.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
+            }
+
+            // Stage C: exact full-d refine.
+            let row = &batch_full[i * d..i * d + d];
+            let mut best = fine[0].1;
+            let mut best_ip = f32::NEG_INFINITY;
+            for &(_, c) in fine.iter().take(k) {
+                let ip = dot_full(row, &centroids[c * d..c * d + d], d);
+                if ip > best_ip {
+                    best_ip = ip;
+                    best = c;
+                }
+            }
+            best as u16
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assign_all_auto<'a, F>(
     rows: &F,
     n_rows: usize,
     d: usize,
     centroids: &[f32],
     centroids_mrl: &[f32],
     nlist: usize,
+    omeans: Option<&OMeansCoarse>,
+    probe_cells: usize,
 ) -> Vec<u16>
 where
     F: Sync + Fn(usize) -> &'a [f32],
 {
     let batch = ASSIGN_BATCH;
     let mut out = vec![0u16; n_rows];
-    // Parallel over batches of rows.
     out.par_chunks_mut(batch)
         .enumerate()
         .for_each(|(chunk_i, chunk)| {
@@ -579,8 +945,16 @@ where
                 let row = rows(start + i);
                 batch_full[i * d..i * d + d].copy_from_slice(&row[..d]);
             }
-            let assigns =
-                assign_centroids_mrl_batch(&batch_full, bsz, d, centroids, centroids_mrl, nlist);
+            let assigns = assign_centroids_auto_batch(
+                &batch_full,
+                bsz,
+                d,
+                centroids,
+                centroids_mrl,
+                nlist,
+                omeans,
+                probe_cells,
+            );
             chunk.copy_from_slice(&assigns);
         });
     out
@@ -615,6 +989,7 @@ where
     let centroids_mrl = fit.centroids_mrl;
     let assign = fit.assignments;
     let pass1_secs = fit.pass1_secs;
+    let omeans = fit.omeans;
 
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); nlist];
     for (i, &c) in assign.iter().enumerate() {
@@ -690,6 +1065,7 @@ where
             cluster_radius,
             pass1_secs,
             active_per_block,
+            omeans,
         },
     )
 }
@@ -733,6 +1109,7 @@ pub fn load_ivf_index(dir: impl AsRef<Path>) -> std::io::Result<(Vec<PaxBlock64>
     let mut ivf: IvfIndex = serde_json::from_str(&meta)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     ivf.ensure_mrl_prefix();
+    ivf.ensure_omeans(1);
     if ivf.active_per_block == 0.0 && !blocks.is_empty() {
         let active: u64 = blocks.iter().map(|b| b.active_count() as u64).sum();
         ivf.active_per_block = active as f64 / blocks.len() as f64;
@@ -877,7 +1254,24 @@ fn l2_normalize_inplace(v: &mut [f32]) {
     }
 }
 
+#[inline]
 fn dot_full(a: &[f32], b: &[f32], d: usize) -> f32 {
+    debug_assert!(a.len() >= d && b.len() >= d);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Prefer AVX-512 / AVX2 when available — Stage B/C dominate o-means assign.
+        if is_x86_feature_detected!("avx512f") {
+            return unsafe { dot_full_avx512(a, b, d) };
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { dot_full_avx2(a, b, d) };
+        }
+    }
+    dot_full_scalar(a, b, d)
+}
+
+#[inline]
+fn dot_full_scalar(a: &[f32], b: &[f32], d: usize) -> f32 {
     let mut ip = 0.0f32;
     let mut i = 0;
     while i + 4 <= d {
@@ -886,6 +1280,54 @@ fn dot_full(a: &[f32], b: &[f32], d: usize) -> f32 {
     }
     while i < d {
         ip += a[i] * b[i];
+        i += 1;
+    }
+    ip
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_full_avx512(a: &[f32], b: &[f32], d: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let mut acc = _mm512_setzero_ps();
+    while i + 16 <= d {
+        let va = _mm512_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm512_loadu_ps(b.as_ptr().add(i));
+        acc = _mm512_fmadd_ps(va, vb, acc);
+        i += 16;
+    }
+    let mut ip = _mm512_reduce_add_ps(acc);
+    while i < d {
+        ip += *a.get_unchecked(i) * *b.get_unchecked(i);
+        i += 1;
+    }
+    ip
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_full_avx2(a: &[f32], b: &[f32], d: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let mut acc = _mm256_setzero_ps();
+    while i + 8 <= d {
+        let va = _mm256_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(va, vb, acc);
+        i += 8;
+    }
+    // Horizontal sum of AVX2 register.
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let sum = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum);
+    let sums = _mm_add_ps(sum, shuf);
+    let shuf2 = _mm_movehl_ps(sums, sums);
+    let sumss = _mm_add_ss(sums, shuf2);
+    let mut ip = _mm_cvtss_f32(sumss);
+    while i < d {
+        ip += *a.get_unchecked(i) * *b.get_unchecked(i);
         i += 1;
     }
     ip
@@ -933,6 +1375,196 @@ fn sgemm_mrl_scores(
             1,
         );
     }
+}
+
+/// `n_coarse = (nlist / 128).max(16)`, capped at `nlist`.
+pub fn omeans_n_coarse(nlist: usize) -> usize {
+    (nlist / OMEANS_CENTROIDS_PER_CELL)
+        .max(16)
+        .min(nlist)
+        .max(1)
+}
+
+/// Few-iteration 64-d k-means over MRL prefixes → CSR coarse cells.
+pub fn build_omeans_coarse(centroids_mrl: &[f32], nlist: usize, seed: u64) -> OMeansCoarse {
+    assert_eq!(centroids_mrl.len(), nlist * MRL_CENTROID_DIMS);
+    let n_coarse = omeans_n_coarse(nlist);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+
+    // Init coarse centroids from strided fine prefixes.
+    let mut coarse = vec![0.0f32; n_coarse * MRL_CENTROID_DIMS];
+    for c in 0..n_coarse {
+        let src = (c * nlist / n_coarse).min(nlist - 1);
+        let dst = c * MRL_CENTROID_DIMS;
+        coarse[dst..dst + MRL_CENTROID_DIMS].copy_from_slice(
+            &centroids_mrl[src * MRL_CENTROID_DIMS..(src + 1) * MRL_CENTROID_DIMS],
+        );
+        l2_normalize_inplace(&mut coarse[dst..dst + MRL_CENTROID_DIMS]);
+    }
+
+    let mut assign = vec![0u16; nlist];
+    for _ in 0..OMEANS_COARSE_ITERS {
+        // Assign each fine centroid to nearest coarse cell (SGEMM  nlist×n_coarse).
+        let mut scores = vec![0.0f32; nlist * n_coarse];
+        sgemm_mrl_scores(centroids_mrl, nlist, &coarse, n_coarse, &mut scores);
+        for i in 0..nlist {
+            let mut best = 0usize;
+            let mut best_ip = f32::NEG_INFINITY;
+            for c in 0..n_coarse {
+                let s = scores[i * n_coarse + c];
+                if s > best_ip {
+                    best_ip = s;
+                    best = c;
+                }
+            }
+            assign[i] = best as u16;
+        }
+
+        // Update means.
+        let mut sums = vec![0.0f32; n_coarse * MRL_CENTROID_DIMS];
+        let mut counts = vec![0u32; n_coarse];
+        for i in 0..nlist {
+            let c = assign[i] as usize;
+            counts[c] += 1;
+            let base = c * MRL_CENTROID_DIMS;
+            let src = &centroids_mrl[i * MRL_CENTROID_DIMS..(i + 1) * MRL_CENTROID_DIMS];
+            for j in 0..MRL_CENTROID_DIMS {
+                sums[base + j] += src[j];
+            }
+        }
+        for c in 0..n_coarse {
+            let base = c * MRL_CENTROID_DIMS;
+            if counts[c] == 0 {
+                // Revive empty cell from a random fine centroid.
+                let src = rng.gen_range(0..nlist);
+                coarse[base..base + MRL_CENTROID_DIMS].copy_from_slice(
+                    &centroids_mrl[src * MRL_CENTROID_DIMS..(src + 1) * MRL_CENTROID_DIMS],
+                );
+            } else {
+                let inv = 1.0 / counts[c] as f32;
+                for j in 0..MRL_CENTROID_DIMS {
+                    coarse[base + j] = sums[base + j] * inv;
+                }
+            }
+            l2_normalize_inplace(&mut coarse[base..base + MRL_CENTROID_DIMS]);
+        }
+    }
+
+    // Final assign + CSR pack (stable order by cell, then fine id).
+    let mut scores = vec![0.0f32; nlist * n_coarse];
+    sgemm_mrl_scores(centroids_mrl, nlist, &coarse, n_coarse, &mut scores);
+    for i in 0..nlist {
+        let mut best = 0usize;
+        let mut best_ip = f32::NEG_INFINITY;
+        for c in 0..n_coarse {
+            let s = scores[i * n_coarse + c];
+            if s > best_ip {
+                best_ip = s;
+                best = c;
+            }
+        }
+        assign[i] = best as u16;
+    }
+
+    let mut buckets: Vec<Vec<u16>> = vec![Vec::new(); n_coarse];
+    for (i, &c) in assign.iter().enumerate() {
+        buckets[c as usize].push(i as u16);
+    }
+    let mut cell_offsets = Vec::with_capacity(n_coarse + 1);
+    let mut cell_members = Vec::with_capacity(nlist);
+    let mut members_mrl = vec![0.0f32; nlist * MRL_CENTROID_DIMS];
+    cell_offsets.push(0);
+    for b in &buckets {
+        for &cid in b {
+            let dst = cell_members.len() * MRL_CENTROID_DIMS;
+            let c = cid as usize;
+            members_mrl[dst..dst + MRL_CENTROID_DIMS].copy_from_slice(
+                &centroids_mrl[c * MRL_CENTROID_DIMS..(c + 1) * MRL_CENTROID_DIMS],
+            );
+            cell_members.push(cid);
+        }
+        cell_offsets.push(cell_members.len() as u32);
+    }
+
+    OMeansCoarse {
+        n_coarse,
+        coarse_centroids: coarse,
+        cell_offsets,
+        cell_members,
+        members_mrl,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_clusters_omeans(
+    query: &[f32],
+    d: usize,
+    centroids: &[f32],
+    centroids_mrl: &[f32],
+    coarse: &OMeansCoarse,
+    nprobe: usize,
+    m_refine: usize,
+    probe_cells: usize,
+) -> Vec<usize> {
+    let n_coarse = coarse.n_coarse;
+    let probe = probe_cells.clamp(1, n_coarse);
+
+    let mut batch_mrl = [0.0f32; MRL_CENTROID_DIMS];
+    batch_mrl.copy_from_slice(&query[..MRL_CENTROID_DIMS]);
+    let mut cell_scores = vec![0.0f32; n_coarse];
+    sgemm_mrl_scores(
+        &batch_mrl,
+        1,
+        &coarse.coarse_centroids,
+        n_coarse,
+        &mut cell_scores,
+    );
+
+    let mut cells: Vec<(f32, usize)> = cell_scores
+        .into_iter()
+        .enumerate()
+        .map(|(c, s)| (s, c))
+        .collect();
+    if probe < n_coarse {
+        cells.select_nth_unstable_by(probe, |a, b| b.0.total_cmp(&a.0));
+    }
+    cells.truncate(probe);
+
+    let mut fine: Vec<(f32, usize)> = Vec::with_capacity(probe * OMEANS_CENTROIDS_PER_CELL);
+    for &(_, cell) in &cells {
+        for &cid in coarse.cell_members(cell) {
+            let c = cid as usize;
+            let ip = dot_full(
+                &batch_mrl,
+                &centroids_mrl[c * MRL_CENTROID_DIMS..(c + 1) * MRL_CENTROID_DIMS],
+                MRL_CENTROID_DIMS,
+            );
+            fine.push((ip, c));
+        }
+    }
+    if fine.is_empty() {
+        return Vec::new();
+    }
+    let k = m_refine.min(fine.len());
+    if k < fine.len() {
+        fine.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
+    }
+
+    let mut refined: Vec<(f32, usize)> = fine
+        .into_iter()
+        .take(k)
+        .map(|(_, c)| {
+            let ip = dot_full(query, &centroids[c * d..c * d + d], d);
+            (ip, c)
+        })
+        .collect();
+    let k2 = nprobe.min(refined.len());
+    if k2 < refined.len() {
+        refined.select_nth_unstable_by(k2, |a, b| b.0.total_cmp(&a.0));
+        refined.truncate(k2);
+    }
+    refined.sort_by(|a, b| b.0.total_cmp(&a.0));
+    refined.into_iter().map(|(_, c)| c).collect()
 }
 
 #[cfg(test)]
@@ -997,6 +1629,7 @@ mod tests {
             cluster_radius: vec![0.0; nlist],
             pass1_secs: 0.0,
             active_per_block: 64.0,
+            omeans: None,
         };
         let mut q = vec![0.0f32; d];
         q[0] = 1.0;
@@ -1026,6 +1659,7 @@ mod tests {
             cluster_radius: vec![0.0; 4],
             pass1_secs: 0.0,
             active_per_block: 1.0,
+            omeans: None,
         };
         let mut ivf = ivf;
         ivf.ensure_mrl_prefix();
@@ -1042,5 +1676,172 @@ mod tests {
         let (b, a) = emeans_hyperparams(1_000_000, 1024, 3);
         assert!(b >= 256, "B={b}");
         assert!(a > 0.0 && a <= 1.0, "alpha0={a}");
+    }
+
+    fn synthetic_centroids(nlist: usize, d: usize, seed: u64) -> (Vec<f32>, Vec<f32>) {
+        // Hierarchical: n_coarse hubs + noisy children — matches o-means coarse geometry.
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let n_coarse = omeans_n_coarse(nlist);
+        let mut hubs = vec![0.0f32; n_coarse * d];
+        for c in 0..n_coarse {
+            let base = c * d;
+            for j in 0..d {
+                hubs[base + j] = rng.gen::<f32>() * 2.0 - 1.0;
+            }
+            l2_normalize_inplace(&mut hubs[base..base + d]);
+        }
+        let mut centroids = vec![0.0f32; nlist * d];
+        for c in 0..nlist {
+            let hub = c % n_coarse;
+            let base = c * d;
+            let hbase = hub * d;
+            for j in 0..d {
+                centroids[base + j] = hubs[hbase + j] + 0.05 * (rng.gen::<f32>() * 2.0 - 1.0);
+            }
+            l2_normalize_inplace(&mut centroids[base..base + d]);
+        }
+        let mrl = extract_mrl_prefixes(&centroids, nlist, d);
+        (centroids, mrl)
+    }
+
+    fn synthetic_queries_near_centroids(
+        centroids: &[f32],
+        nlist: usize,
+        d: usize,
+        n: usize,
+        seed: u64,
+    ) -> Vec<f32> {
+        // Pass-2-like vectors: near some centroid (not uniform on the sphere).
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut out = vec![0.0f32; n * d];
+        for i in 0..n {
+            let c = rng.gen_range(0..nlist);
+            let base = i * d;
+            let cbase = c * d;
+            for j in 0..d {
+                out[base + j] = centroids[cbase + j] + 0.08 * (rng.gen::<f32>() * 2.0 - 1.0);
+            }
+            l2_normalize_inplace(&mut out[base..base + d]);
+        }
+        out
+    }
+
+    fn agreement_rate(flat: &[u16], omeans: &[u16]) -> f64 {
+        assert_eq!(flat.len(), omeans.len());
+        let agree = flat
+            .iter()
+            .zip(omeans.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        agree as f64 / flat.len() as f64
+    }
+
+    #[test]
+    fn omeans_n_coarse_for_16384() {
+        assert_eq!(omeans_n_coarse(16_384), 128);
+        assert_eq!(omeans_n_coarse(4_096), 32);
+        assert_eq!(omeans_n_coarse(2_000), 16);
+    }
+
+    #[test]
+    fn omeans_agreement_vs_flat_k4096() {
+        let nlist = 4_096;
+        let d = 768;
+        let nq = 2_048;
+        let (centroids, mrl) = synthetic_centroids(nlist, d, 11);
+        let coarse = build_omeans_coarse(&mrl, nlist, 22);
+        assert!(coarse.is_valid(nlist));
+        let queries = synthetic_queries_near_centroids(&centroids, nlist, d, nq, 33);
+        let flat = assign_centroids_mrl_batch(&queries, nq, d, &centroids, &mrl, nlist);
+        let om = assign_centroids_omeans_batch(
+            &queries,
+            nq,
+            d,
+            &centroids,
+            &mrl,
+            nlist,
+            &coarse,
+            OMEANS_PROBE_CELLS,
+        );
+        let rate = agreement_rate(&flat, &om);
+        assert!(
+            rate >= 0.98,
+            "o-means agreement {rate:.4} < 0.98 at k={nlist}"
+        );
+    }
+
+    #[test]
+    fn omeans_agreement_vs_flat_k16384() {
+        let nlist = 16_384;
+        let d = 768;
+        let nq = 2_048;
+        let (centroids, mrl) = synthetic_centroids(nlist, d, 44);
+        let coarse = build_omeans_coarse(&mrl, nlist, 55);
+        assert_eq!(coarse.n_coarse, 128);
+        let queries = synthetic_queries_near_centroids(&centroids, nlist, d, nq, 66);
+        let flat = assign_centroids_mrl_batch(&queries, nq, d, &centroids, &mrl, nlist);
+        let om = assign_centroids_omeans_batch(
+            &queries,
+            nq,
+            d,
+            &centroids,
+            &mrl,
+            nlist,
+            &coarse,
+            OMEANS_PROBE_CELLS,
+        );
+        let rate = agreement_rate(&flat, &om);
+        assert!(
+            rate >= 0.98,
+            "o-means agreement {rate:.4} < 0.98 at k={nlist}"
+        );
+    }
+
+    #[test]
+    fn omeans_threshold_keeps_flat_at_nlist_1024() {
+        // nlist=1024 <= 2048 → auto path must stay flat MRL (bit-exact).
+        let nlist = 1_024;
+        let d = 64;
+        let nq = 256;
+        let (centroids, mrl) = synthetic_centroids(nlist, d, 77);
+        let coarse = build_omeans_coarse(&mrl, nlist, 88);
+        let queries = synthetic_queries_near_centroids(&centroids, nlist, d, nq, 99);
+        let flat = assign_centroids_mrl_batch(&queries, nq, d, &centroids, &mrl, nlist);
+        let auto = assign_centroids_auto_batch(
+            &queries,
+            nq,
+            d,
+            &centroids,
+            &mrl,
+            nlist,
+            Some(&coarse),
+            OMEANS_PROBE_CELLS,
+        );
+        assert_eq!(flat, auto);
+    }
+
+    #[test]
+    fn select_clusters_omeans_returns_nprobe() {
+        let nlist = 4_096;
+        let d = 64;
+        let (centroids, centroids_mrl) = synthetic_centroids(nlist, d, 101);
+        let omeans = Some(build_omeans_coarse(&centroids_mrl, nlist, 102));
+        let ivf = IvfIndex {
+            nlist,
+            cluster_dims: d,
+            centroids,
+            centroids_mrl,
+            cluster_ranges: (0..nlist as u32).map(|i| (i, i + 1)).collect(),
+            row_perm: (0..nlist as u32).collect(),
+            cluster_radius: vec![0.0; nlist],
+            pass1_secs: 0.0,
+            active_per_block: 64.0,
+            omeans,
+        };
+        assert!(ivf.uses_omeans());
+        let mut q = vec![0.0f32; d];
+        q[0] = 1.0;
+        let sel = ivf.select_clusters(&q, 64);
+        assert_eq!(sel.len(), 64);
     }
 }

@@ -234,6 +234,12 @@ pub struct EngineConfig {
     /// Opt-in `MADV_WILLNEED` on `.pax` slabs at open (default off).
     #[serde(default)]
     pub prefault_pax: bool,
+    /// Enable o-means two-level assignment when `ivf_nlist` exceeds this (default 2048).
+    #[serde(default = "default_omeans_nlist_threshold")]
+    pub omeans_nlist_threshold: usize,
+    /// Coarse cells probed in o-means Stage A (default 16 ≈ 2,048 fine centroids).
+    #[serde(default = "default_omeans_probe_cells")]
+    pub omeans_probe_cells: usize,
 }
 
 fn default_passages_zstd_dict_bytes() -> usize {
@@ -258,6 +264,14 @@ fn default_ivf_auto_promote_threshold() -> usize {
 
 fn default_stage2_auto_mmap_bytes() -> u64 {
     2 * 1024 * 1024 * 1024
+}
+
+fn default_omeans_nlist_threshold() -> usize {
+    2048
+}
+
+fn default_omeans_probe_cells() -> usize {
+    16
 }
 
 impl Default for EngineConfig {
@@ -298,6 +312,8 @@ impl Default for EngineConfig {
             stage2_io_mode: Stage2IoMode::Auto,
             stage2_auto_mmap_bytes: default_stage2_auto_mmap_bytes(),
             prefault_pax: false,
+            omeans_nlist_threshold: default_omeans_nlist_threshold(),
+            omeans_probe_cells: default_omeans_probe_cells(),
         }
     }
 }
@@ -376,6 +392,12 @@ impl EngineConfig {
         }
         if self.mrl_prefix != 64 {
             return Err("mrl_prefix must be 64 for PaxBlock64 layout".into());
+        }
+        if self.omeans_nlist_threshold < 256 {
+            return Err("omeans_nlist_threshold must be >= 256".into());
+        }
+        if self.omeans_probe_cells == 0 || self.omeans_probe_cells > 256 {
+            return Err("omeans_probe_cells must be in [1, 256]".into());
         }
         if self.ring_buffer_size < 64 {
             return Err("ring_buffer_size must be >= 64".into());

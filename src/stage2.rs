@@ -490,7 +490,7 @@ unsafe fn libc_posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32
     posix_fadvise(fd, offset as _, len as _, advice)
 }
 
-fn encode_row(v: &[f32], bits: Stage2Bits, dims: usize, out: &mut [u8]) {
+pub(crate) fn encode_row(v: &[f32], bits: Stage2Bits, dims: usize, out: &mut [u8]) {
     debug_assert_eq!(v.len(), dims);
     debug_assert_eq!(out.len(), bits.bytes_per_vec(dims));
     let half = bits.half_levels();

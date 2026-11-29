@@ -63,3 +63,6 @@ required-features = ["ablation"]
 [[example]]
 name = "diag_recall"
 required-features = ["ablation"]
+
+[[example]]
+name = "omeans_usearchwiki_e2e"
