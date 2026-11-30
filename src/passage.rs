@@ -10,13 +10,18 @@
 //! `fetch_tokens_many` can read compact `u16` IDs without touching UTF-8, while
 //! `fetch_many` / `fetch_text` still serve raw text for the final `top_k` hits.
 //!
-//! ## Opt-in Zstd-dict text codec (Exp05)
-//! When `manifest.json` has `passages_zstd: true`, UTF-8 text payloads are
-//! individually Zstd-compressed with a shared dictionary (`zstd.dict`).
-//! Index semantics in that mode:
-//! - `file_offset` → compressed blob
+//! ## Opt-in text codecs (Exp05 Zstd-dict / Exp FSST)
+//! When `manifest.json` has `passages_zstd: true` (or `codec: "zstd_dict_*"`),
+//! UTF-8 text payloads use a shared Zstd dictionary (`zstd.dict`), optionally
+//! packed into ~4 KiB chunks.
+//!
+//! When `codec: "fsst"` (and `passages_fsst: true`), each passage is compressed
+//! independently with a ~2 KiB FSST symbol table (`fsst.table`) — no chunk
+//! framing, so fetching N winners reads and decompresses only those passages.
+//! Index semantics for per-passage FSST / non-chunk Zstd:
+//! - `file_offset` → compressed blob (FSST: `[comp_len:u32][bytes…]`)
 //! - `text_len` → uncompressed UTF-8 length
-//! - `token_len` → compressed length (tokens omitted / stored separately)
+//! - `token_len` / `token_offset` → optional token span (unchanged for FSST)
 //!
 //! Uncompressed stores remain the default and stay fully readable.
 //!
@@ -29,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
+use fsst::{Compressor as FsstCompressor, Symbol as FsstSymbol};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -62,6 +68,8 @@ pub const FLAG_HAS_TOKENS: u16 = 1;
 pub const FLAG_TOKENS_U32: u16 = 2;
 /// Flag bit: text payload is Zstd-dict compressed (Exp05).
 pub const FLAG_TEXT_ZSTD: u16 = 4;
+/// Flag bit: text payload is per-passage FSST compressed.
+pub const FLAG_TEXT_FSST: u16 = 8;
 
 /// Default Zstd dictionary size (64 KiB).
 pub const DEFAULT_ZSTD_DICT_BYTES: usize = 64 * 1024;
@@ -69,6 +77,10 @@ pub const DEFAULT_ZSTD_DICT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 /// Pack passages into ~4 KiB uncompressed chunks before Zstd (better ratio on short text).
 pub const DEFAULT_ZSTD_CHUNK_TARGET: usize = 4096;
+/// Default FSST training sample size (passages).
+pub const DEFAULT_FSST_SAMPLE_N: usize = 8_192;
+/// On-disk FSST symbol-table filename.
+pub const FSST_TABLE_FILE: &str = "fsst.table";
 
 /// High bit in `PassageIndexEntry::token_len` indicating 4-byte `u32` token storage.
 const TOKEN_LEN_U32_BIT: u32 = 1 << 31;
@@ -160,6 +172,8 @@ pub enum PassageError {
     CorruptTokens(u64),
     #[error("zstd: {0}")]
     Zstd(String),
+    #[error("fsst: {0}")]
+    Fsst(String),
 }
 
 /// On-disk passage-store manifest (optional; absent ⇒ uncompressed v2).
@@ -167,6 +181,9 @@ pub enum PassageError {
 pub struct PassageManifest {
     #[serde(default)]
     pub passages_zstd: bool,
+    /// Opt-in FSST per-passage text codec.
+    #[serde(default)]
+    pub passages_fsst: bool,
     #[serde(default = "default_dict_file")]
     pub dict_file: String,
     #[serde(default)]
@@ -180,6 +197,12 @@ pub struct PassageManifest {
     /// When set, texts are packed into ~`chunk_target` byte chunks before Zstd.
     #[serde(default)]
     pub chunk_target: Option<usize>,
+    /// Wall time to train the FSST symbol table (milliseconds), when applicable.
+    #[serde(default)]
+    pub fsst_train_ms: Option<f64>,
+    /// Number of symbols in the FSST table (≤ 255).
+    #[serde(default)]
+    pub fsst_n_symbols: Option<usize>,
 }
 
 fn default_dict_file() -> String {
@@ -235,6 +258,89 @@ impl ZstdCodec {
     }
 }
 
+/// FSST symbol table + compressor (owned; ~2 KiB on disk).
+struct FsstCodec {
+    compressor: FsstCompressor,
+}
+
+impl FsstCodec {
+    fn train(samples: &[&[u8]]) -> Result<(Self, f64), PassageError> {
+        if samples.is_empty() {
+            return Err(PassageError::Fsst("no samples for FSST training".into()));
+        }
+        let sample_owned: Vec<&[u8]> = samples.to_vec();
+        let t0 = std::time::Instant::now();
+        let compressor = FsstCompressor::train(&sample_owned);
+        let train_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok((Self { compressor }, train_ms))
+    }
+
+    fn from_table_bytes(bytes: &[u8]) -> Result<Self, PassageError> {
+        if bytes.len() < 2 {
+            return Err(PassageError::Fsst("fsst.table too short".into()));
+        }
+        let n = bytes[0] as usize;
+        if n > 255 {
+            return Err(PassageError::Fsst(format!("invalid n_symbols {n}")));
+        }
+        let need = 1 + n * 8 + n;
+        if bytes.len() < need {
+            return Err(PassageError::Fsst(format!(
+                "fsst.table len {} < expected {need}",
+                bytes.len()
+            )));
+        }
+        let mut symbols = Vec::with_capacity(n);
+        let mut lengths = Vec::with_capacity(n);
+        let mut off = 1;
+        for _ in 0..n {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[off..off + 8]);
+            symbols.push(FsstSymbol::from_slice(&word));
+            off += 8;
+        }
+        lengths.extend_from_slice(&bytes[off..off + n]);
+        let compressor = FsstCompressor::rebuild_from(&symbols, &lengths);
+        Ok(Self { compressor })
+    }
+
+    fn to_table_bytes(&self) -> Vec<u8> {
+        let n = self.compressor.n_symbols();
+        let symbols = self.compressor.symbol_table();
+        let lengths = self.compressor.symbol_lengths();
+        let mut out = Vec::with_capacity(1 + n * 8 + n);
+        out.push(n as u8);
+        for sym in symbols {
+            out.extend_from_slice(&sym.to_u64().to_le_bytes());
+        }
+        out.extend_from_slice(lengths);
+        out
+    }
+
+    fn compress(&self, plain: &[u8]) -> Vec<u8> {
+        self.compressor.compress(plain)
+    }
+
+    fn decompress(
+        &self,
+        compressed: &[u8],
+        uncompressed_len: usize,
+    ) -> Result<Vec<u8>, PassageError> {
+        let out = self.compressor.decompressor().decompress(compressed);
+        if out.len() != uncompressed_len {
+            return Err(PassageError::Fsst(format!(
+                "decompressed len {} != expected {uncompressed_len}",
+                out.len()
+            )));
+        }
+        Ok(out)
+    }
+
+    fn n_symbols(&self) -> usize {
+        self.compressor.n_symbols()
+    }
+}
+
 pub struct PassageStore {
     dir: PathBuf,
     data: File,
@@ -245,6 +351,8 @@ pub struct PassageStore {
     unflushed_idx: Vec<u8>,
     /// Present when this store uses Zstd-dict text payloads.
     zstd: Option<ZstdCodec>,
+    /// Present when this store uses per-passage FSST text payloads.
+    fsst: Option<FsstCodec>,
     /// Target uncompressed chunk size (None ⇒ one frame per passage).
     zstd_chunk_target: Option<usize>,
     /// Tiny LRU of recently decompressed chunks: (file_offset → plain bytes).
@@ -285,7 +393,7 @@ impl PassageStore {
             entries.push(entry);
         }
 
-        let (zstd, chunk_target) = Self::load_zstd_codec(&dir)?;
+        let (zstd, chunk_target, fsst) = Self::load_codecs(&dir)?;
 
         Ok(Self {
             dir,
@@ -296,27 +404,54 @@ impl PassageStore {
             unflushed_data: Vec::with_capacity(64 * 1024),
             unflushed_idx: Vec::with_capacity(4 * 1024),
             zstd,
+            fsst,
             zstd_chunk_target: chunk_target,
             chunk_cache: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
-    fn load_zstd_codec(dir: &Path) -> Result<(Option<ZstdCodec>, Option<usize>), PassageError> {
+    #[allow(clippy::type_complexity)]
+    fn load_codecs(
+        dir: &Path,
+    ) -> Result<(Option<ZstdCodec>, Option<usize>, Option<FsstCodec>), PassageError> {
         let manifest_path = dir.join("manifest.json");
         if !manifest_path.exists() {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
         let manifest: PassageManifest =
             serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)?;
-        if !manifest.passages_zstd {
-            return Ok((None, None));
+        let codec = manifest.codec.as_deref().unwrap_or("");
+        let want_fsst = manifest.passages_fsst || codec == "fsst";
+        let want_zstd = manifest.passages_zstd || codec.starts_with("zstd");
+        if want_fsst && want_zstd {
+            return Err(PassageError::Fsst(
+                "manifest requests both FSST and Zstd".into(),
+            ));
         }
-        let dict_path = dir.join(&manifest.dict_file);
-        let dict = std::fs::read(&dict_path)?;
-        Ok((
-            Some(ZstdCodec::from_dict_bytes(dict, manifest.zstd_level)?),
-            manifest.chunk_target,
-        ))
+        if want_fsst {
+            let table_path = dir.join(if manifest.dict_file == "zstd.dict" {
+                FSST_TABLE_FILE.to_string()
+            } else {
+                manifest.dict_file.clone()
+            });
+            let table_path = if table_path.exists() {
+                table_path
+            } else {
+                dir.join(FSST_TABLE_FILE)
+            };
+            let bytes = std::fs::read(&table_path)?;
+            return Ok((None, None, Some(FsstCodec::from_table_bytes(&bytes)?)));
+        }
+        if want_zstd {
+            let dict_path = dir.join(&manifest.dict_file);
+            let dict = std::fs::read(&dict_path)?;
+            return Ok((
+                Some(ZstdCodec::from_dict_bytes(dict, manifest.zstd_level)?),
+                manifest.chunk_target,
+                None,
+            ));
+        }
+        Ok((None, None, None))
     }
 
     /// Whether this store serves Zstd-dict compressed text payloads.
@@ -324,8 +459,21 @@ impl PassageStore {
         self.zstd.is_some()
     }
 
+    /// Whether this store serves per-passage FSST compressed text payloads.
+    pub fn is_fsst(&self) -> bool {
+        self.fsst.is_some()
+    }
+
     pub fn zstd_dict_len(&self) -> Option<usize> {
         self.zstd.as_ref().map(|z| z.dict_bytes.len())
+    }
+
+    pub fn fsst_table_len(&self) -> Option<usize> {
+        self.fsst.as_ref().map(|f| f.to_table_bytes().len())
+    }
+
+    pub fn fsst_n_symbols(&self) -> Option<usize> {
+        self.fsst.as_ref().map(|f| f.n_symbols())
     }
 
     pub fn path(&self) -> &Path {
@@ -374,6 +522,9 @@ impl PassageStore {
     }
 
     /// Append with an explicit token span (preferred ingest path for Step 5).
+    ///
+    /// When this store has a loaded FSST symbol table, the UTF-8 text is compressed
+    /// immediately (WAL / delta ingest path) as `[comp_len:u32][fsst…]`.
     pub fn append_with_tokens(
         &mut self,
         mut record: PassageRecord,
@@ -396,7 +547,18 @@ impl PassageStore {
         };
         let meta_len = meta_bytes.len() as u32;
         let token_len = tokens.len() as u16;
-        let flags = if token_len > 0 { FLAG_HAS_TOKENS } else { 0 };
+        let mut flags = if token_len > 0 { FLAG_HAS_TOKENS } else { 0 };
+
+        let payload_text: Vec<u8> = if let Some(fsst) = &self.fsst {
+            flags |= FLAG_TEXT_FSST;
+            let compressed = fsst.compress(text_bytes);
+            let mut buf = Vec::with_capacity(4 + compressed.len());
+            buf.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&compressed);
+            buf
+        } else {
+            text_bytes.to_vec()
+        };
 
         self.unflushed_data.extend_from_slice(&id.to_le_bytes());
         self.unflushed_data
@@ -410,7 +572,7 @@ impl PassageStore {
         self.unflushed_data
             .extend_from_slice(&token_len.to_le_bytes());
         self.unflushed_data.extend_from_slice(&flags.to_le_bytes());
-        self.unflushed_data.extend_from_slice(text_bytes);
+        self.unflushed_data.extend_from_slice(&payload_text);
         if !meta_bytes.is_empty() {
             self.unflushed_data.extend_from_slice(&meta_bytes);
         }
@@ -464,10 +626,21 @@ impl PassageStore {
         };
         let meta_len = meta_bytes.len() as u32;
         let token_len_u16 = tokens.len().min(u16::MAX as usize) as u16;
-        let flags = if !tokens.is_empty() {
+        let mut flags = if !tokens.is_empty() {
             FLAG_HAS_TOKENS | FLAG_TOKENS_U32
         } else {
             0
+        };
+
+        let payload_text: Vec<u8> = if let Some(fsst) = &self.fsst {
+            flags |= FLAG_TEXT_FSST;
+            let compressed = fsst.compress(text_bytes);
+            let mut buf = Vec::with_capacity(4 + compressed.len());
+            buf.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&compressed);
+            buf
+        } else {
+            text_bytes.to_vec()
         };
 
         self.unflushed_data.extend_from_slice(&id.to_le_bytes());
@@ -482,7 +655,7 @@ impl PassageStore {
         self.unflushed_data
             .extend_from_slice(&token_len_u16.to_le_bytes());
         self.unflushed_data.extend_from_slice(&flags.to_le_bytes());
-        self.unflushed_data.extend_from_slice(text_bytes);
+        self.unflushed_data.extend_from_slice(&payload_text);
         if !meta_bytes.is_empty() {
             self.unflushed_data.extend_from_slice(&meta_bytes);
         }
@@ -558,6 +731,14 @@ impl PassageStore {
 
     #[inline]
     fn decode_text_entry(&self, entry: PassageIndexEntry) -> Result<String, PassageError> {
+        if let Some(fsst) = &self.fsst {
+            // Per-passage FSST: file_offset → [comp_len:u32][fsst…]; text_len = unc len.
+            let header = self.read_range(entry.file_offset, 4)?;
+            let comp_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+            let compressed = self.read_range(entry.file_offset + 4, comp_len)?;
+            let plain = fsst.decompress(&compressed, entry.text_len as usize)?;
+            return Ok(String::from_utf8(plain)?);
+        }
         if let Some(zstd) = &self.zstd {
             if self.zstd_chunk_target.is_some() {
                 // 4 KiB chunk mode: file_offset → [unc_len:u32][comp_len:u32][zstd…];
@@ -870,12 +1051,15 @@ impl PassageStore {
         store.flush()?;
         let manifest = PassageManifest {
             passages_zstd: false,
+            passages_fsst: false,
             dict_file: default_dict_file(),
             dict_bytes: 0,
             n,
             zstd_level: DEFAULT_ZSTD_LEVEL,
             codec: Some("raw".into()),
             chunk_target: None,
+            fsst_train_ms: None,
+            fsst_n_symbols: None,
         };
         std::fs::write(
             dir.join("manifest.json"),
@@ -883,6 +1067,104 @@ impl PassageStore {
         )?;
         // Re-open to drop append-only buffers into a clean reader.
         Self::open(dir)
+    }
+
+    /// Build a per-passage FSST compressed text-only store.
+    ///
+    /// Trains a ~2 KiB symbol table on a sample, then compresses each passage
+    /// independently as `[comp_len:u32][fsst…]` with O(1) `passages.idx` lookup.
+    pub fn build_fsst_texts(
+        dir: impl AsRef<Path>,
+        texts: &[String],
+        sample_n: usize,
+    ) -> Result<(Self, f64), PassageError> {
+        let dir = dir.as_ref();
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        std::fs::create_dir_all(dir)?;
+
+        let sample_n = sample_n.min(texts.len()).max(1);
+        let step = (texts.len() / sample_n).max(1);
+        let samples: Vec<&[u8]> = (0..sample_n)
+            .map(|i| texts[(i * step) % texts.len()].as_bytes())
+            .collect();
+        eprintln!(
+            "training FSST symbol table: samples={sample_n} corpus={} …",
+            texts.len()
+        );
+        let (codec, train_ms) = FsstCodec::train(&samples)?;
+        eprintln!(
+            "  FSST train {train_ms:.2} ms, n_symbols={}",
+            codec.n_symbols()
+        );
+        let table_bytes = codec.to_table_bytes();
+        std::fs::write(dir.join(FSST_TABLE_FILE), &table_bytes)?;
+
+        let manifest = PassageManifest {
+            passages_zstd: false,
+            passages_fsst: true,
+            dict_file: FSST_TABLE_FILE.into(),
+            dict_bytes: table_bytes.len(),
+            n: texts.len(),
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            codec: Some("fsst".into()),
+            chunk_target: None,
+            fsst_train_ms: Some(train_ms),
+            fsst_n_symbols: Some(codec.n_symbols()),
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+
+        let mut data_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(dir.join("passages.bin"))?;
+        let mut idx_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(dir.join("passages.idx"))?;
+
+        // Text-only FSST layout: contiguous `[comp_len:u32][fsst…]` blobs (no 28 B
+        // record headers). `passages.idx` provides O(1) (offset, unc_len); WAL
+        // append still writes full headers when tokens/meta are needed.
+        let mut file_offset = 0u64;
+        let progress = (texts.len() / 20).max(1);
+        for (i, text) in texts.iter().enumerate() {
+            let plain = text.as_bytes();
+            let compressed = codec.compress(plain);
+            let comp_len = compressed.len() as u32;
+            let text_len = plain.len() as u32;
+            data_file.write_all(&comp_len.to_le_bytes())?;
+            data_file.write_all(&compressed)?;
+            let entry = PassageIndexEntry {
+                file_offset,
+                text_len,
+                token_len: 0,
+                token_offset: 0,
+            };
+            idx_file.write_all(bytemuck::bytes_of(&entry))?;
+            file_offset += 4 + compressed.len() as u64;
+            if (i + 1) % progress == 0 || i + 1 == texts.len() {
+                eprintln!(
+                    "  fsst passages {}/{} ({:.0}%)",
+                    i + 1,
+                    texts.len(),
+                    100.0 * (i + 1) as f64 / texts.len() as f64
+                );
+            }
+        }
+        data_file.sync_all()?;
+        idx_file.sync_all()?;
+        drop(data_file);
+        drop(idx_file);
+        drop(codec);
+
+        Ok((Self::open(dir)?, train_ms))
     }
 
     /// Build a Zstd-dict compressed text-only passage store (Exp05).
@@ -946,12 +1228,15 @@ impl PassageStore {
 
         let manifest = PassageManifest {
             passages_zstd: true,
+            passages_fsst: false,
             dict_file: "zstd.dict".into(),
             dict_bytes: dict.len(),
             n: texts.len(),
             zstd_level: level,
             codec: Some("zstd_dict_chunk4k".into()),
             chunk_target: Some(chunk_target),
+            fsst_train_ms: None,
+            fsst_n_symbols: None,
         };
         std::fs::write(
             dir.join("manifest.json"),
@@ -1117,5 +1402,81 @@ mod tests {
             .unwrap();
         store.flush().unwrap();
         assert_eq!(store.fetch_text(0).unwrap(), "hello");
+    }
+
+    #[test]
+    fn fsst_roundtrip_exact_parity() {
+        let texts: Vec<String> = (0..128)
+            .map(|i| {
+                format!(
+                    "passage {i}: the quick brown fox jumps over the lazy dog near the river bank #{i}"
+                )
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let fdir = dir.path().join("fsst");
+        let (store, train_ms) = PassageStore::build_fsst_texts(&fdir, &texts, 64).unwrap();
+        assert!(store.is_fsst());
+        assert!(train_ms < 5_000.0, "train_ms={train_ms}");
+        for (i, t) in texts.iter().enumerate() {
+            assert_eq!(&store.fetch_text(i as u64).unwrap(), t);
+        }
+        let ids: Vec<u64> = (0..128).collect();
+        let fetched = store.fetch_many_parallel(&ids, 4).unwrap();
+        assert_eq!(fetched.len(), 128);
+        for (id, text) in fetched {
+            assert_eq!(&text, &texts[id as usize]);
+        }
+    }
+
+    #[test]
+    fn fsst_thousand_passage_byte_exact_parity() {
+        let texts: Vec<String> = (0..1_000)
+            .map(|i| {
+                format!(
+                    "doc-{i}: MS MARCO style passage with repeated tokens tokens tokens {i} end"
+                )
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let fdir = dir.path().join("fsst1k");
+        let (store, _) = PassageStore::build_fsst_texts(&fdir, &texts, 256).unwrap();
+        let mut ok = 0usize;
+        for (i, t) in texts.iter().enumerate() {
+            if store.fetch_text(i as u64).unwrap() == *t {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 1_000);
+    }
+
+    #[test]
+    fn fsst_wal_append_uses_loaded_symbol_table() {
+        let train_texts: Vec<String> = (0..64)
+            .map(|i| format!("train sample {i} the quick brown fox"))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let fdir = dir.path().join("fsst_wal");
+        let (store, _) = PassageStore::build_fsst_texts(&fdir, &train_texts, 32).unwrap();
+        drop(store);
+
+        // Re-open and append a new passage — must compress with loaded table.
+        let mut store = PassageStore::open(&fdir).unwrap();
+        assert!(store.is_fsst());
+        let new_id = store
+            .append(PassageRecord {
+                id: 0,
+                text: "wal ingested passage the quick brown fox".into(),
+                timestamp: 9,
+                source: 1,
+                meta: serde_json::json!({}),
+                tokens: Vec::new(),
+            })
+            .unwrap();
+        store.flush().unwrap();
+        assert_eq!(
+            store.fetch_text(new_id).unwrap(),
+            "wal ingested passage the quick brown fox"
+        );
     }
 }

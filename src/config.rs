@@ -87,6 +87,19 @@ pub enum SlabResidency {
     DirectNvme,
 }
 
+/// Opt-in compression for `passages.bin` text payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PassageCompression {
+    /// Raw UTF-8 (default; backward compatible).
+    #[default]
+    None,
+    /// Shared Zstd dictionary (optionally 4 KiB chunked).
+    ZstdDict,
+    /// Per-passage FSST with a ~2 KiB static symbol table (no chunk framing).
+    Fsst,
+}
+
 /// How Stage-2 quantized codes are resident / fetched at query time.
 ///
 /// On-disk Stage-2 format is unchanged; modes only affect open / fetch policy.
@@ -216,11 +229,16 @@ pub struct EngineConfig {
     #[serde(default = "default_stage2_bits")]
     pub stage2_bits: u8,
     /// Opt-in Zstd-dictionary compression for `passages.bin` (default off).
+    /// Prefer [`Self::passage_compression`]; kept for serde backward compatibility.
     #[serde(default)]
     pub passages_zstd: bool,
     /// Zstd dictionary size in bytes when `passages_zstd` (64–112 KiB typical).
     #[serde(default = "default_passages_zstd_dict_bytes")]
     pub passages_zstd_dict_bytes: usize,
+    /// Passage text compression mode (default [`PassageCompression::None`]).
+    /// When `passages_zstd` is true and this is `None`, behaves as `ZstdDict`.
+    #[serde(default)]
+    pub passage_compression: PassageCompression,
     /// Auto-compact WAL delta into IVF when live delta rows reach this size.
     #[serde(default = "default_delta_compact_threshold")]
     pub delta_compact_threshold: usize,
@@ -312,6 +330,7 @@ impl Default for EngineConfig {
             stage2_bits: default_stage2_bits(),
             passages_zstd: false,
             passages_zstd_dict_bytes: default_passages_zstd_dict_bytes(),
+            passage_compression: PassageCompression::None,
             delta_compact_threshold: default_delta_compact_threshold(),
             ivf_auto_promote_threshold: default_ivf_auto_promote_threshold(),
             stage2_io_mode: Stage2IoMode::Auto,
@@ -325,6 +344,15 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
+    /// Resolve passage codec, honoring legacy `passages_zstd`.
+    #[inline]
+    pub fn effective_passage_compression(&self) -> PassageCompression {
+        match self.passage_compression {
+            PassageCompression::None if self.passages_zstd => PassageCompression::ZstdDict,
+            other => other,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         ScanConfig::from_engine(self).validate()?;
         self.geometry().validate()?;
@@ -387,11 +415,18 @@ impl EngineConfig {
                 return Err("stage2_bits must be 2 or 4".into());
             }
         }
-        if self.passages_zstd {
+        let passage_mode = self.effective_passage_compression();
+        if matches!(passage_mode, PassageCompression::ZstdDict) || self.passages_zstd {
             let kib = self.passages_zstd_dict_bytes;
             if !(32 * 1024..=128 * 1024).contains(&kib) {
                 return Err("passages_zstd_dict_bytes must be in [32 KiB, 128 KiB]".into());
             }
+        }
+        if matches!(
+            (passage_mode, self.passages_zstd),
+            (PassageCompression::Fsst, true)
+        ) {
+            return Err("passage_compression=fsst is incompatible with passages_zstd=true".into());
         }
         if self.use_gemma2 && self.embed_dims != 768 {
             return Err("use_gemma2 (--gemma2) requires embed_dims == 768".into());

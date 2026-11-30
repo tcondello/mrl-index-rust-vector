@@ -38,7 +38,8 @@ pub mod usearchwiki_e2e;
 
 pub use block::{PaxBlock64, VectorId, BLOCK_BYTES, VECTORS_PER_BLOCK};
 pub use config::{
-    EngineConfig, MidCodec, PrefixCodec, ScanConfig, SlabResidency, Stage2IoMode, StrataDepth,
+    EngineConfig, MidCodec, PassageCompression, PrefixCodec, ScanConfig, SlabResidency,
+    Stage2IoMode, StrataDepth,
 };
 pub use delta::{DeltaBuffer, DeltaError};
 pub use embed::HashingEmbedder;

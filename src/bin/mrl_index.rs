@@ -224,6 +224,31 @@ enum Cmd {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// FSST vs Zstd-dict vs uncompressed passages gate (1M MS MARCO).
+    BenchPassagesFsst {
+        #[arg(long, default_value = "exp-fsst")]
+        label: String,
+        #[arg(long)]
+        texts: PathBuf,
+        #[arg(long, default_value = "bench_indexes/passages_raw")]
+        raw_dir: PathBuf,
+        #[arg(long, default_value = "bench_indexes/passages_zstd")]
+        zstd_dir: PathBuf,
+        #[arg(long, default_value = "bench_indexes/passages_fsst")]
+        fsst_dir: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = mrl_index::passage::DEFAULT_ZSTD_DICT_BYTES)]
+        dict_bytes: usize,
+        #[arg(long, default_value_t = mrl_index::passage::DEFAULT_ZSTD_LEVEL)]
+        zstd_level: i32,
+        #[arg(long, default_value_t = mrl_index::passage::DEFAULT_FSST_SAMPLE_N)]
+        fsst_sample_n: usize,
+        #[arg(long, default_value_t = 4)]
+        io_workers: usize,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 fn parse_strata(s: &str) -> Result<StrataDepth> {
@@ -630,9 +655,73 @@ fn main() -> Result<()> {
             );
             for c in &report.cells {
                 println!(
-                    "  {:12} bin={:.1} MB  fetch128 p99={:.3} ms  fetch256 p99={:.3} ms  parity={:.1}%",
+                    "  {:12} train={:.1} ms  bin={:.1} MB  ratio={:.2}×  fetch10/128/256 p99={:.3}/{:.3}/{:.3} ms  parity={:.1}%",
                     c.mode,
+                    c.train_ms,
                     c.passages_bin_mb,
+                    c.compression_ratio,
+                    c.fetch_10_p99_ms,
+                    c.fetch_128_p99_ms,
+                    c.fetch_256_p99_ms,
+                    c.parity_pct
+                );
+            }
+            println!(
+                "gate: {} — {}",
+                if report.gate_pass { "PASS" } else { "FAIL" },
+                report.gate_notes.join("; ")
+            );
+            if let Some(path) = out {
+                mrl_index::passage_bench::write_report(&path, &report)?;
+                println!("wrote {}", path.display());
+            }
+        }
+        Cmd::BenchPassagesFsst {
+            label,
+            texts,
+            raw_dir,
+            zstd_dir,
+            fsst_dir,
+            out,
+            dict_bytes,
+            zstd_level,
+            fsst_sample_n,
+            io_workers,
+            limit,
+        } => {
+            let report = mrl_index::passage_bench::run_passage_fsst_bench_ex(
+                mrl_index::passage_bench::PassageFsstBenchArgs {
+                    label: &label,
+                    texts_jsonl: &texts,
+                    out_raw_dir: &raw_dir,
+                    out_zstd_dir: &zstd_dir,
+                    out_fsst_dir: &fsst_dir,
+                    dict_bytes,
+                    zstd_level,
+                    fsst_sample_n,
+                    io_workers,
+                    n_limit: limit,
+                },
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            println!("=== passage FSST bench [{}] ===", report.label);
+            println!(
+                "n={}  fsst_table={} B  ratio={:.2}×  (raw {:.1} MB → fsst {:.1} MB)",
+                report.n_passages,
+                report.dict_bytes,
+                report.compression_ratio,
+                report.raw_passages_mb,
+                report.fsst_passages_mb.unwrap_or(0.0)
+            );
+            println!("MODE\ttrain_ms\tbin_MB\tratio\tp10\tp128\tp256\tparity");
+            for c in &report.cells {
+                println!(
+                    "{}\t{:.2}\t{:.1}\t{:.2}\t{:.3}\t{:.3}\t{:.3}\t{:.1}%",
+                    c.mode,
+                    c.train_ms,
+                    c.passages_bin_mb,
+                    c.compression_ratio,
+                    c.fetch_10_p99_ms,
                     c.fetch_128_p99_ms,
                     c.fetch_256_p99_ms,
                     c.parity_pct
