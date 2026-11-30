@@ -7,9 +7,8 @@ use half::f16;
 
 use crate::block::{source, PaxBlock64, VECTORS_PER_BLOCK};
 use crate::eden::EdenFit;
-use crate::embed::dot;
 use crate::encoder::encode_pending_embeddings_eden;
-use crate::lowprec::{Fp16Vec768, Int8Vec768, EMBED_DIMS_768};
+use crate::lowprec::{dot, Fp16Vec768, Int8Vec768, EMBED_DIMS_768};
 
 #[derive(Debug, Clone)]
 pub struct PendingVector {
@@ -55,7 +54,7 @@ impl PendingVector {
 pub struct RingBuffer {
     capacity: usize,
     /// Hot unflushed vectors (queryable with 0 ms build latency).
-    pub(crate) pending: Vec<PendingVector>,
+    pending: Vec<PendingVector>,
 }
 
 impl RingBuffer {
@@ -76,6 +75,20 @@ impl RingBuffer {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Look up `(passage_id, text)` for an unflushed ring slot.
+    pub fn passage_at(&self, slot: usize) -> Option<(u64, &str)> {
+        self.pending
+            .get(slot)
+            .map(|p| (p.passage_id, p.text.as_str()))
+    }
+
+    /// Compute the exact dot product for an unflushed ring slot and return `(passage_id, score, text)`.
+    pub fn score_slot(&self, slot: usize, query: &[f32]) -> Option<(u64, f32, &str)> {
+        self.pending
+            .get(slot)
+            .map(|p| (p.passage_id, dot(query, &p.embedding), p.text.as_str()))
     }
 
     /// Instant availability: vector is queryable from the hot ring before flush.

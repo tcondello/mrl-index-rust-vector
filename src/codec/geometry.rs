@@ -106,6 +106,15 @@ impl Default for SketchGeometry {
     }
 }
 
+impl crate::config::EngineConfig {
+    /// Sketch geometry implied by `embed_dims` / `mrl_prefix`.
+    pub fn geometry(&self) -> SketchGeometry {
+        let mut g = SketchGeometry::for_embed_dims(self.embed_dims);
+        g.mrl_prefix = self.mrl_prefix;
+        g
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

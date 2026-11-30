@@ -233,6 +233,10 @@ impl ZstdCodec {
         })
     }
 
+    fn dict_len(&self) -> usize {
+        self.dict_bytes.len()
+    }
+
     fn compress(&self, plain: &[u8]) -> Result<Vec<u8>, PassageError> {
         let mut enc = self.encoder.lock().unwrap();
         enc.compress(plain)
@@ -465,7 +469,7 @@ impl PassageStore {
     }
 
     pub fn zstd_dict_len(&self) -> Option<usize> {
-        self.zstd.as_ref().map(|z| z.dict_bytes.len())
+        self.zstd.as_ref().map(|z| z.dict_len())
     }
 
     pub fn fsst_table_len(&self) -> Option<usize> {

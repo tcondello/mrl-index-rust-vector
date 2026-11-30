@@ -8,58 +8,44 @@
 
 #![allow(clippy::needless_range_loop)]
 
-pub mod benchmark;
-pub mod block;
+pub mod bench;
+pub mod codec;
 pub mod config;
-pub mod corpus;
-pub mod delta;
-pub mod eden;
 pub mod embed;
-pub mod encoder;
-pub mod engine;
-pub mod gemma_embed;
-pub mod geometry;
-pub mod ivf;
-pub mod live_ivf;
-pub mod lowprec;
-pub mod passage;
-pub mod passage_bench;
-pub mod pipeline;
-pub mod quantize;
-pub mod rerank;
-pub mod retrieval_bench;
-pub mod ring;
-pub mod rotate;
-pub mod scan;
-pub mod segment;
-pub mod stage2;
-pub mod usearchwiki;
-pub mod usearchwiki_e2e;
+pub mod index;
+pub mod storage;
 
-pub use block::{PaxBlock64, VectorId, BLOCK_BYTES, VECTORS_PER_BLOCK};
-pub use config::{
-    EngineConfig, MidCodec, PassageCompression, PrefixCodec, ScanConfig, SlabResidency,
-    Stage2IoMode, StrataDepth,
-};
-pub use delta::{DeltaBuffer, DeltaError};
-pub use embed::HashingEmbedder;
+// Top-level module re-exports preserving flat paths (`mrl_index::block::*`, etc.).
+pub use bench::{benchmark, passage_bench, retrieval_bench, usearchwiki, usearchwiki_e2e};
+pub use codec::{block, eden, encoder, geometry, lowprec, quantize, rotate, scan, segment};
+pub use embed::{gemma as gemma_embed, rerank};
+pub use index::{delta, engine, ivf, live_ivf, pipeline, ring, stage2};
+pub use storage::{corpus, passage};
+
+pub use codec::block::{PaxBlock64, VectorId, BLOCK_BYTES, VECTORS_PER_BLOCK};
 #[cfg(feature = "ablation")]
-pub use encoder::EdenDualEncoder;
-pub use encoder::{
+pub use codec::encoder::EdenDualEncoder;
+pub use codec::encoder::{
     AugmentedEncoder, EdenPrefixEncoder, Encoder, FusedPackedEncoder, QuantizeEncoder,
 };
-pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};
-pub use gemma_embed::{Gemma2Config, Gemma2Embedder, PrefixKVCache};
-pub use geometry::SketchGeometry;
-pub use ivf::IvfIndex;
-pub use live_ivf::{CompactStats, LiveIvfError, LiveIvfIndex, QueryVectorResult};
-pub use passage::{
-    OwnedPackedTokenBatch, PassageIndexEntry, PassageManifest, PassageRecord, PassageStore,
-};
-pub use pipeline::{QueryPipeline, ScanPhase};
-pub use rerank::{Embedder, PackedTokenBatch, QuerySession, RerankHit, UnifiedEmbedder};
-pub use scan::{
+pub use codec::geometry::SketchGeometry;
+pub use codec::scan::{
     avx2_prefix_fastscan_available, set_force_scalar_prefix_scan, QueryPlan, ScanStats, ScoredHit,
     Shortlist,
 };
-pub use stage2::{Stage2Bits, Stage2Meta, Stage2QuantMode, Stage2Store};
+pub use config::{
+    EngineConfig, MidCodec, PassageCompression, PrefixCodec, ScanConfig, SlabResidency,
+    Stage2IoMode, Stage2QuantMode, StrataDepth,
+};
+pub use embed::gemma::{Gemma2Config, Gemma2Embedder, PrefixKVCache};
+pub use embed::hashing::HashingEmbedder;
+pub use embed::rerank::{Embedder, PackedTokenBatch, QuerySession, RerankHit, UnifiedEmbedder};
+pub use index::delta::{DeltaBuffer, DeltaError};
+pub use index::engine::{EngineError, IndexEngine, QueryResult, QueryStats};
+pub use index::ivf::IvfIndex;
+pub use index::live_ivf::{CompactStats, LiveIvfError, LiveIvfIndex, QueryVectorResult};
+pub use index::pipeline::{QueryPipeline, ScanPhase};
+pub use index::stage2::{Stage2Bits, Stage2Meta, Stage2Store};
+pub use storage::passage::{
+    OwnedPackedTokenBatch, PassageIndexEntry, PassageManifest, PassageRecord, PassageStore,
+};

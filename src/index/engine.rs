@@ -376,7 +376,7 @@ impl IndexEngine {
         let mut committed_any = false;
 
         // If ring has partial items, flush or top up via standard ring path first
-        let ring_is_empty = self.ring.lock().pending.is_empty();
+        let ring_is_empty = self.ring.lock().is_empty();
         if !ring_is_empty {
             let b = {
                 let fit = self.eden_fit.lock();
@@ -610,8 +610,8 @@ impl IndexEngine {
 
         for hit in &scanned {
             if hit.id.block == u32::MAX {
-                if let Some(p) = ring.pending.get(hit.id.slot as usize) {
-                    candidates.push((p.passage_id, p.text.clone(), hit.score));
+                if let Some((pid, text)) = ring.passage_at(hit.id.slot as usize) {
+                    candidates.push((pid, text.to_owned(), hit.score));
                 }
                 continue;
             }
@@ -734,9 +734,8 @@ impl IndexEngine {
 
         for hit in &scanned {
             if hit.id.block == u32::MAX {
-                if let Some(p) = ring.pending.get(hit.id.slot as usize) {
-                    let exact = crate::embed::dot(query, &p.embedding);
-                    scored_all.push((p.passage_id, exact, hit.score, Some(p.text.clone())));
+                if let Some((pid, exact, text)) = ring.score_slot(hit.id.slot as usize, query) {
+                    scored_all.push((pid, exact, hit.score, Some(text.to_owned())));
                 }
                 continue;
             }

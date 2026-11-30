@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::block::PaxBlock64;
-use crate::embed::dot;
+use crate::lowprec::dot;
 
 /// Pluggable on-device embedder (MLX / CUDA / hashing demo).
 pub trait Embedder: Send + Sync {

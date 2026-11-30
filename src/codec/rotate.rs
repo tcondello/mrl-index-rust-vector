@@ -117,7 +117,7 @@ pub fn mmse_stratum4_weight(n_blocks: usize) -> f32 {
 ///
 /// Locked from Stage 2 Pareto sweep: `0.20` beats pure MMSE `1/√9 ≈ 0.333`
 /// on both 1M (R@10 0.881 vs 0.857) and 8.8M (R@10 0.899 vs 0.881) at sl=256.
-pub const DEFAULT_STRATUM4_WEIGHT: f32 = 0.20;
+pub use crate::config::DEFAULT_STRATUM4_WEIGHT;
 
 /// IP scale for 64-d folded-tail 1-bit codes (same derivation as RaBitQ).
 #[inline]

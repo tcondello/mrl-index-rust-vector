@@ -2,9 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::stage2::Stage2QuantMode;
-
-use crate::geometry::SketchGeometry;
+/// Locked Stage-2 default weight for folded stratum-4 (`w = 0.20`, Stage-2 grid winner).
+pub const DEFAULT_STRATUM4_WEIGHT: f32 = 0.20;
 
 /// How the leading MRL prefix (64-d, 4 bitplanes) is coded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -116,6 +115,42 @@ pub enum Stage2IoMode {
     /// else `ParallelPread`.
     #[default]
     Auto,
+}
+
+/// Which dimensions Stage-2 quantizes (full 768 vs residual tail only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage2QuantMode {
+    /// Existing layout: 4-bit (or 2-bit) on dims `0..dims`, header version 1 or 2 with mode 0.
+    #[default]
+    Full4Bit,
+    /// 4-bit on dims `64..dims` only (~354 B/vec @768).
+    Residual4Bit,
+    /// 2-bit on dims `64..dims` only (~178 B/vec @768).
+    Residual2Bit,
+}
+
+impl Stage2QuantMode {
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Full4Bit => 0,
+            Self::Residual4Bit => 1,
+            Self::Residual2Bit => 2,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Full4Bit),
+            1 => Some(Self::Residual4Bit),
+            2 => Some(Self::Residual2Bit),
+            _ => None,
+        }
+    }
+
+    pub fn residual_encoding(self) -> bool {
+        matches!(self, Self::Residual4Bit | Self::Residual2Bit)
+    }
 }
 
 /// Scan-time policy knobs (subset of [`EngineConfig`] consumed by the scan kernel).
@@ -308,7 +343,7 @@ impl Default for EngineConfig {
             // Quality default for Gemma@768 (sl64 under-recalls ~13pp ANN R@10 on 1M).
             shortlist_cand: 256,
             cs_tolerance: 1.0,
-            stratum4_weight: crate::rotate::DEFAULT_STRATUM4_WEIGHT,
+            stratum4_weight: DEFAULT_STRATUM4_WEIGHT,
             jit_batch_size: 64,
             io_read_workers: 4,
             ring_buffer_size: 1024,
@@ -355,7 +390,15 @@ impl EngineConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         ScanConfig::from_engine(self).validate()?;
-        self.geometry().validate()?;
+        if self.mrl_prefix != 64 {
+            return Err("mrl_prefix must be 64 for PaxBlock64 layout".into());
+        }
+        if self.embed_dims < 192 {
+            return Err(format!(
+                "embed_dims ({}) must be >= tail_start (192)",
+                self.embed_dims
+            ));
+        }
         if self.shortlist_cand < self.final_top_k.max(1) {
             return Err(format!(
                 "shortlist_cand ({}) must be >= final_top_k ({})",
@@ -444,13 +487,6 @@ impl EngineConfig {
             return Err("ring_buffer_size must be >= 64".into());
         }
         Ok(())
-    }
-
-    /// Sketch geometry implied by `embed_dims` / `mrl_prefix`.
-    pub fn geometry(&self) -> SketchGeometry {
-        let mut g = SketchGeometry::for_embed_dims(self.embed_dims);
-        g.mrl_prefix = self.mrl_prefix;
-        g
     }
 
     /// Scan-kernel view of this config.

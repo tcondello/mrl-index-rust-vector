@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::block::MRL_PREFIX_DIMS;
 use crate::config::Stage2IoMode;
+pub use crate::config::Stage2QuantMode;
 
 pub const STAGE2_MAGIC: u32 = u32::from_le_bytes(*b"S2QR");
 /// On-disk version for residual quant modes (`quant_mode` in header bytes 28..32).
@@ -28,41 +29,7 @@ pub const STAGE2_VERSION: u32 = 2;
 pub const STAGE2_VERSION_LEGACY: u32 = 1;
 pub const STAGE2_HEADER_BYTES: usize = 64;
 
-/// Which dimensions Stage-2 quantizes (full 768 vs residual tail only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum Stage2QuantMode {
-    /// Existing layout: 4-bit (or 2-bit) on dims `0..dims`, header version 1 or 2 with mode 0.
-    #[default]
-    Full4Bit,
-    /// 4-bit on dims `64..dims` only (~354 B/vec @768).
-    Residual4Bit,
-    /// 2-bit on dims `64..dims` only (~178 B/vec @768).
-    Residual2Bit,
-}
-
 impl Stage2QuantMode {
-    pub fn as_u32(self) -> u32 {
-        match self {
-            Self::Full4Bit => 0,
-            Self::Residual4Bit => 1,
-            Self::Residual2Bit => 2,
-        }
-    }
-
-    pub fn from_u32(v: u32) -> Option<Self> {
-        match v {
-            0 => Some(Self::Full4Bit),
-            1 => Some(Self::Residual4Bit),
-            2 => Some(Self::Residual2Bit),
-            _ => None,
-        }
-    }
-
-    pub fn residual_encoding(self) -> bool {
-        matches!(self, Self::Residual4Bit | Self::Residual2Bit)
-    }
-
     pub fn bits(self) -> Stage2Bits {
         match self {
             Self::Full4Bit | Self::Residual4Bit => Stage2Bits::Bit4,
