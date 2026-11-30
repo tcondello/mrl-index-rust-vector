@@ -160,6 +160,9 @@ enum Cmd {
         /// Stage-2 codes path (default: `<ivf-index-dir>/stage2.bin`).
         #[arg(long)]
         stage2_path: Option<PathBuf>,
+        /// Stage-2 I/O residency: `auto` | `mmap` | `mmap_prefault` | `parallel_pread`.
+        #[arg(long, default_value = "auto")]
+        stage2_io_mode: String,
     },
     /// Compare fp32 / fp16 / int8 shortlist rerank parity (Step 4).
     BenchPrecisionRerank {
@@ -268,6 +271,18 @@ fn parse_prefix_codec(s: &str) -> Result<PrefixCodec> {
         "eden_prod" | "eden" | "EDEN_PROD" => PrefixCodec::EdenProd,
         "minmax4" | "minmax" | "MINMAX4" => PrefixCodec::MinMax4,
         other => bail!("unknown prefix codec: {other} (expected eden_prod|minmax4)"),
+    })
+}
+
+fn parse_stage2_io_mode(s: &str) -> Result<mrl_index::Stage2IoMode> {
+    Ok(match s.to_ascii_lowercase().as_str() {
+        "auto" => mrl_index::Stage2IoMode::Auto,
+        "mmap" => mrl_index::Stage2IoMode::Mmap,
+        "mmap_prefault" | "mmap-prefault" | "prefault" => mrl_index::Stage2IoMode::MmapPrefault,
+        "parallel_pread" | "parallel-pread" | "pread" => mrl_index::Stage2IoMode::ParallelPread,
+        other => bail!(
+            "unknown stage2_io_mode: {other} (expected auto|mmap|mmap_prefault|parallel_pread)"
+        ),
     })
 }
 
@@ -488,8 +503,10 @@ fn main() -> Result<()> {
             stage2_top_k,
             stage2_bits,
             stage2_path,
+            stage2_io_mode,
         } => {
             let strata = parse_strata(&strata)?;
+            let stage2_io_mode = parse_stage2_io_mode(&stage2_io_mode)?;
             let params = mrl_index::retrieval_bench::RetrievalBenchParams {
                 shortlist,
                 strata,
@@ -502,7 +519,7 @@ fn main() -> Result<()> {
                 stage2_rerank,
                 stage2_top_k,
                 stage2_bits,
-                stage2_io_mode: mrl_index::Stage2IoMode::Auto,
+                stage2_io_mode,
             };
             let report = mrl_index::retrieval_bench::run_retrieval_bench_params_ex(
                 &label,
