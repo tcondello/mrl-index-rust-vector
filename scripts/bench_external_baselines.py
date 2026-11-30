@@ -757,12 +757,12 @@ def run_mrl_cells(
     rows: list[dict[str, Any]] = []
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Index footprint
-    disk_mb_1st = dir_size_bytes(ivf_dir) / (1024 * 1024)
-    # Prefer Residual4Bit dir size when present for two-stage disk.
-    disk_mb_s2 = dir_size_bytes(stage2_dir) / (1024 * 1024) if stage2_dir.exists() else disk_mb_1st
-
     def invoke(label: str, nprobe: int, stage2: bool, io_mode: str | None) -> dict[str, Any]:
+        # Recompute per cell so Stage-2 encode finishing mid-run is reflected.
+        disk_mb_1st = dir_size_bytes(ivf_dir) / (1024 * 1024)
+        disk_mb_s2 = (
+            dir_size_bytes(stage2_dir) / (1024 * 1024) if stage2_dir.exists() else disk_mb_1st
+        )
         json_out = out_dir / f"{label}.json"
         cmd = [
             str(mrl_bin),
