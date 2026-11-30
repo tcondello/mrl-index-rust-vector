@@ -61,3 +61,4 @@ pub use scan::{
     avx2_prefix_fastscan_available, set_force_scalar_prefix_scan, QueryPlan, ScanStats, ScoredHit,
     Shortlist,
 };
+pub use stage2::{Stage2Bits, Stage2Meta, Stage2QuantMode, Stage2Store};

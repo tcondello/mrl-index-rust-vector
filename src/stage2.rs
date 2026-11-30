@@ -19,11 +19,89 @@ use memmap2::{Advice, Mmap, MmapOptions, UncheckedAdvice};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::block::MRL_PREFIX_DIMS;
 use crate::config::Stage2IoMode;
 
 pub const STAGE2_MAGIC: u32 = u32::from_le_bytes(*b"S2QR");
-pub const STAGE2_VERSION: u32 = 1;
+/// On-disk version for residual quant modes (`quant_mode` in header bytes 28..32).
+pub const STAGE2_VERSION: u32 = 2;
+pub const STAGE2_VERSION_LEGACY: u32 = 1;
 pub const STAGE2_HEADER_BYTES: usize = 64;
+
+/// Which dimensions Stage-2 quantizes (full 768 vs residual tail only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage2QuantMode {
+    /// Existing layout: 4-bit (or 2-bit) on dims `0..dims`, header version 1 or 2 with mode 0.
+    #[default]
+    Full4Bit,
+    /// 4-bit on dims `64..dims` only (~354 B/vec @768).
+    Residual4Bit,
+    /// 2-bit on dims `64..dims` only (~178 B/vec @768).
+    Residual2Bit,
+}
+
+impl Stage2QuantMode {
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Full4Bit => 0,
+            Self::Residual4Bit => 1,
+            Self::Residual2Bit => 2,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Full4Bit),
+            1 => Some(Self::Residual4Bit),
+            2 => Some(Self::Residual2Bit),
+            _ => None,
+        }
+    }
+
+    pub fn residual_encoding(self) -> bool {
+        matches!(self, Self::Residual4Bit | Self::Residual2Bit)
+    }
+
+    pub fn bits(self) -> Stage2Bits {
+        match self {
+            Self::Full4Bit | Self::Residual4Bit => Stage2Bits::Bit4,
+            Self::Residual2Bit => Stage2Bits::Bit2,
+        }
+    }
+
+    pub fn residual_dims(self, full_dims: usize) -> usize {
+        debug_assert!(full_dims >= MRL_PREFIX_DIMS);
+        if self.residual_encoding() {
+            full_dims - MRL_PREFIX_DIMS
+        } else {
+            full_dims
+        }
+    }
+
+    /// Bytes per vector when `bits` is the on-disk code width from the header.
+    pub fn bytes_per_vec(self, dims: usize, bits: Stage2Bits) -> usize {
+        if self.residual_encoding() {
+            2 + bits.code_bytes(self.residual_dims(dims))
+        } else {
+            bits.bytes_per_vec(dims)
+        }
+    }
+
+    /// Infer mode from legacy v1 header (`bits` + `bytes_per_vec`).
+    pub fn from_legacy_header(bits: Stage2Bits, dims: usize, bytes_per_vec: usize) -> Self {
+        let res4 = Self::Residual4Bit.bytes_per_vec(dims, Stage2Bits::Bit4);
+        let res2 = Self::Residual2Bit.bytes_per_vec(dims, Stage2Bits::Bit2);
+        if bytes_per_vec == res4 {
+            Self::Residual4Bit
+        } else if bytes_per_vec == res2 {
+            Self::Residual2Bit
+        } else {
+            let _ = bits;
+            Self::Full4Bit
+        }
+    }
+}
 
 /// Bits per dimension for Stage-2 codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,17 +158,39 @@ pub struct Stage2Meta {
     pub n: usize,
     pub dims: usize,
     pub bits: Stage2Bits,
+    pub quant_mode: Stage2QuantMode,
     pub bytes_per_vec: usize,
     /// Always corpus-row major for bench remapped ids.
     pub ordering: String,
 }
 
 impl Stage2Meta {
+    pub fn for_quant_mode(n: usize, dims: usize, quant_mode: Stage2QuantMode) -> Self {
+        Self::for_quant_mode_bits(n, dims, quant_mode, quant_mode.bits())
+    }
+
+    pub fn for_quant_mode_bits(
+        n: usize,
+        dims: usize,
+        quant_mode: Stage2QuantMode,
+        bits: Stage2Bits,
+    ) -> Self {
+        Self {
+            n,
+            dims,
+            bits,
+            quant_mode,
+            bytes_per_vec: quant_mode.bytes_per_vec(dims, bits),
+            ordering: "corpus_row".into(),
+        }
+    }
+
     pub fn for_bits(n: usize, dims: usize, bits: Stage2Bits) -> Self {
         Self {
             n,
             dims,
             bits,
+            quant_mode: Stage2QuantMode::Full4Bit,
             bytes_per_vec: bits.bytes_per_vec(dims),
             ordering: "corpus_row".into(),
         }
@@ -169,25 +269,63 @@ impl Stage2Store {
     where
         F: Fn(usize) -> &'a [f32],
     {
+        Self::build_from_f32_quant_bits(path, rows, n, dims, Stage2QuantMode::Full4Bit, bits)
+    }
+
+    /// Build contiguous Stage-2 file with an explicit quantization layout.
+    pub fn build_from_f32_quant<'a, F>(
+        path: impl AsRef<Path>,
+        rows: F,
+        n: usize,
+        dims: usize,
+        quant_mode: Stage2QuantMode,
+    ) -> std::io::Result<Self>
+    where
+        F: Fn(usize) -> &'a [f32],
+    {
+        Self::build_from_f32_quant_bits(path, rows, n, dims, quant_mode, quant_mode.bits())
+    }
+
+    pub fn build_from_f32_quant_bits<'a, F>(
+        path: impl AsRef<Path>,
+        rows: F,
+        n: usize,
+        dims: usize,
+        quant_mode: Stage2QuantMode,
+        bits: Stage2Bits,
+    ) -> std::io::Result<Self>
+    where
+        F: Fn(usize) -> &'a [f32],
+    {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let meta = Stage2Meta::for_bits(n, dims, bits);
+        let meta = Stage2Meta::for_quant_mode_bits(n, dims, quant_mode, bits);
         let mut file = File::create(path)?;
         let mut header = [0u8; STAGE2_HEADER_BYTES];
         header[0..4].copy_from_slice(&STAGE2_MAGIC.to_le_bytes());
-        header[4..8].copy_from_slice(&STAGE2_VERSION.to_le_bytes());
+        let version = if quant_mode.residual_encoding() {
+            STAGE2_VERSION
+        } else if bits == Stage2Bits::Bit4 {
+            STAGE2_VERSION_LEGACY
+        } else {
+            STAGE2_VERSION
+        };
+        header[4..8].copy_from_slice(&version.to_le_bytes());
         header[8..16].copy_from_slice(&(n as u64).to_le_bytes());
         header[16..20].copy_from_slice(&(dims as u32).to_le_bytes());
         header[20..24].copy_from_slice(&(bits.as_u8() as u32).to_le_bytes());
         header[24..28].copy_from_slice(&(meta.bytes_per_vec as u32).to_le_bytes());
+        if version >= STAGE2_VERSION {
+            header[28..32].copy_from_slice(&quant_mode.as_u32().to_le_bytes());
+        }
         file.write_all(&header)?;
 
         let mut buf = vec![0u8; meta.bytes_per_vec];
         let progress = (n / 20).max(1);
         for i in 0..n {
-            encode_row(rows(i), bits, dims, &mut buf);
+            encode_row(rows(i), quant_mode, bits, dims, &mut buf);
             file.write_all(&buf)?;
             if (i + 1) % progress == 0 || i + 1 == n {
                 eprintln!(
@@ -284,13 +422,21 @@ impl Stage2Store {
     }
 
     #[inline]
-    fn score_bytes(&self, query: &[f32], bytes: &[u8]) -> f32 {
+    fn score_bytes(&self, query: &[f32], bytes: &[u8], prefix_ip: f32) -> f32 {
         let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
         let codes = &bytes[2..];
         let half = self.meta.bits.half_levels();
-        match self.meta.bits {
-            Stage2Bits::Bit4 => score_bit4(query, codes, scale, half),
-            Stage2Bits::Bit2 => score_bit2(query, codes, scale, half),
+        match self.meta.quant_mode {
+            Stage2QuantMode::Full4Bit => match self.meta.bits {
+                Stage2Bits::Bit4 => score_bit4(query, codes, scale, half),
+                Stage2Bits::Bit2 => score_bit2(query, codes, scale, half),
+            },
+            Stage2QuantMode::Residual4Bit => {
+                prefix_ip + score_bit4(&query[MRL_PREFIX_DIMS..], codes, scale, half)
+            }
+            Stage2QuantMode::Residual2Bit => {
+                prefix_ip + score_bit2(&query[MRL_PREFIX_DIMS..], codes, scale, half)
+            }
         }
     }
 
@@ -307,14 +453,14 @@ impl Stage2Store {
         match &self.backing {
             Stage2Backing::Mmap(mmap) => {
                 let start = STAGE2_HEADER_BYTES + row * self.meta.bytes_per_vec;
-                self.score_bytes(query, &mmap[start..start + self.meta.bytes_per_vec])
+                self.score_bytes(query, &mmap[start..start + self.meta.bytes_per_vec], 0.0)
             }
             Stage2Backing::File(file) => {
                 use std::os::unix::fs::FileExt;
                 let mut buf = vec![0u8; self.meta.bytes_per_vec];
                 file.read_exact_at(&mut buf, self.row_offset(row))
                     .expect("stage2 pread");
-                self.score_bytes(query, &buf)
+                self.score_bytes(query, &buf, 0.0)
             }
         }
     }
@@ -331,12 +477,13 @@ impl Stage2Store {
             ));
         }
         let dims = self.meta.dims;
+        let quant_mode = self.meta.quant_mode;
         let bpv = self.meta.bytes_per_vec;
         let mode = self.io_mode;
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
         let mut buf = vec![0u8; bpv];
         for i in 0..n {
-            encode_row(rows(i), bits, dims, &mut buf);
+            encode_row(rows(i), quant_mode, bits, dims, &mut buf);
             file.write_all(&buf)?;
         }
         file.sync_all()?;
@@ -354,30 +501,47 @@ impl Stage2Store {
     }
 
     /// Score `ids` and keep the top-`k` by approx IP (desc).
+    ///
+    /// For residual quant modes use [`Self::rerank_top_k_with_prefix`] so
+    /// Stage-1 prefix IP is included in the score.
     pub fn rerank_top_k(&self, query: &[f32], ids: &[usize], k: usize) -> Vec<(usize, f32)> {
-        let k = k.min(ids.len()).max(1);
+        let pairs: Vec<(usize, f32)> = ids.iter().copied().map(|id| (id, 0.0)).collect();
+        self.rerank_top_k_with_prefix(query, &pairs, k)
+    }
+
+    /// Residual-aware rerank: `prefix_ips` come from Pax scan (dims `0..64`).
+    pub fn rerank_top_k_with_prefix(
+        &self,
+        query: &[f32],
+        pairs: &[(usize, f32)],
+        k: usize,
+    ) -> Vec<(usize, f32)> {
+        let k = k.min(pairs.len()).max(1);
         let scored = match &self.backing {
-            Stage2Backing::Mmap(_) => ids
+            Stage2Backing::Mmap(mmap) => pairs
                 .par_iter()
-                .copied()
-                .filter(|&id| id < self.meta.n)
-                .map(|id| (id, self.score_one(query, id)))
+                .filter(|&&(id, _)| id < self.meta.n)
+                .map(|&(id, prefix_ip)| {
+                    let start = STAGE2_HEADER_BYTES + id * self.meta.bytes_per_vec;
+                    let bpv = self.meta.bytes_per_vec;
+                    let score = self.score_bytes(query, &mmap[start..start + bpv], prefix_ip);
+                    (id, score)
+                })
                 .collect::<Vec<_>>(),
             Stage2Backing::File(file) => {
                 use std::os::unix::fs::FileExt;
                 let bpv = self.meta.bytes_per_vec;
                 let n = self.meta.n;
-                let mut order: Vec<usize> = ids.iter().copied().filter(|&id| id < n).collect();
-                // Sort by file offset / vector_id for disk queue locality.
-                order.sort_unstable();
+                let mut order: Vec<(usize, f32)> =
+                    pairs.iter().copied().filter(|&(id, _)| id < n).collect();
+                order.sort_unstable_by_key(|&(id, _)| id);
                 order
                     .par_iter()
-                    .copied()
-                    .map(|id| {
+                    .map(|&(id, prefix_ip)| {
                         let mut buf = vec![0u8; bpv];
                         file.read_exact_at(&mut buf, self.row_offset(id))
                             .expect("stage2 parallel pread");
-                        (id, self.score_bytes(query, &buf))
+                        (id, self.score_bytes(query, &buf, prefix_ip))
                     })
                     .collect::<Vec<_>>()
             }
@@ -413,7 +577,7 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
         ));
     }
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
-    if version != STAGE2_VERSION {
+    if version != STAGE2_VERSION && version != STAGE2_VERSION_LEGACY {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("unsupported stage2 version {version}"),
@@ -429,6 +593,22 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
         )
     })?;
     let bytes_per_vec = u32::from_le_bytes(header[24..28].try_into().unwrap()) as usize;
+    let quant_mode = if version >= STAGE2_VERSION {
+        let qm = u32::from_le_bytes(header[28..32].try_into().unwrap());
+        Stage2QuantMode::from_u32(qm)
+            .unwrap_or_else(|| Stage2QuantMode::from_legacy_header(bits, dims, bytes_per_vec))
+    } else {
+        Stage2QuantMode::from_legacy_header(bits, dims, bytes_per_vec)
+    };
+    let expected_bpv = quant_mode.bytes_per_vec(dims, bits);
+    if bytes_per_vec != expected_bpv {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "stage2 bytes_per_vec {bytes_per_vec} != expected {expected_bpv} for {quant_mode:?}"
+            ),
+        ));
+    }
     let expected = STAGE2_HEADER_BYTES as u64 + n as u64 * bytes_per_vec as u64;
     if file_bytes < expected {
         return Err(std::io::Error::new(
@@ -440,6 +620,7 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
         n,
         dims,
         bits,
+        quant_mode,
         bytes_per_vec,
         ordering: "corpus_row".into(),
     })
@@ -490,13 +671,26 @@ unsafe fn libc_posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32
     posix_fadvise(fd, offset as _, len as _, advice)
 }
 
-pub(crate) fn encode_row(v: &[f32], bits: Stage2Bits, dims: usize, out: &mut [u8]) {
+pub(crate) fn encode_row(
+    v: &[f32],
+    quant_mode: Stage2QuantMode,
+    bits: Stage2Bits,
+    dims: usize,
+    out: &mut [u8],
+) {
     debug_assert_eq!(v.len(), dims);
-    debug_assert_eq!(out.len(), bits.bytes_per_vec(dims));
+    debug_assert_eq!(out.len(), quant_mode.bytes_per_vec(dims, bits));
     let half = bits.half_levels();
     let max_code = bits.max_code();
+    let start = if quant_mode.residual_encoding() {
+        MRL_PREFIX_DIMS
+    } else {
+        0
+    };
+    let enc_dims = quant_mode.residual_dims(dims);
+    let tail = &v[start..start + enc_dims];
     let mut max_abs = 0.0f32;
-    for &x in &v[..dims] {
+    for &x in tail {
         max_abs = max_abs.max(x.abs());
     }
     let scale = if max_abs < 1e-12 { 0.0 } else { max_abs / half };
@@ -506,8 +700,8 @@ pub(crate) fn encode_row(v: &[f32], bits: Stage2Bits, dims: usize, out: &mut [u8
     codes.fill(0);
     match bits {
         Stage2Bits::Bit4 => {
-            for i in 0..dims {
-                let c = ((v[i] * inv) + half).round().clamp(0.0, max_code as f32) as u8;
+            for i in 0..enc_dims {
+                let c = ((tail[i] * inv) + half).round().clamp(0.0, max_code as f32) as u8;
                 let bi = i / 2;
                 if i % 2 == 0 {
                     codes[bi] = c & 0x0f;
@@ -517,8 +711,8 @@ pub(crate) fn encode_row(v: &[f32], bits: Stage2Bits, dims: usize, out: &mut [u8
             }
         }
         Stage2Bits::Bit2 => {
-            for i in 0..dims {
-                let c = ((v[i] * inv) + half).round().clamp(0.0, max_code as f32) as u8;
+            for i in 0..enc_dims {
+                let c = ((tail[i] * inv) + half).round().clamp(0.0, max_code as f32) as u8;
                 let bi = i / 4;
                 let shift = (i % 4) * 2;
                 codes[bi] |= (c & 0x03) << shift;
@@ -566,7 +760,13 @@ fn score_bit2(query: &[f32], codes: &[u8], scale: f32, half: f32) -> f32 {
 }
 
 /// Disk overhead helpers for reports.
-pub fn stage2_overhead_bytes(n: usize, bits: Stage2Bits, dims: usize) -> (usize, f64) {
+pub fn stage2_overhead_bytes(n: usize, quant_mode: Stage2QuantMode, dims: usize) -> (usize, f64) {
+    let bpv = quant_mode.bytes_per_vec(dims, quant_mode.bits());
+    let total = STAGE2_HEADER_BYTES + n * bpv;
+    (bpv, total as f64 / (1024.0 * 1024.0))
+}
+
+pub fn stage2_overhead_bytes_bits(n: usize, bits: Stage2Bits, dims: usize) -> (usize, f64) {
     let bpv = bits.bytes_per_vec(dims);
     let total = STAGE2_HEADER_BYTES + n * bpv;
     (bpv, total as f64 / (1024.0 * 1024.0))
@@ -680,5 +880,61 @@ mod tests {
             Stage2Store::resolve_mode(Stage2IoMode::Auto, (2 << 30) + 1, 2 << 30),
             Stage2IoMode::ParallelPread
         );
+    }
+
+    #[test]
+    fn residual_bytes_per_vec() {
+        assert_eq!(
+            Stage2QuantMode::Residual4Bit.bytes_per_vec(768, Stage2Bits::Bit4),
+            354
+        );
+        assert_eq!(
+            Stage2QuantMode::Residual2Bit.bytes_per_vec(768, Stage2Bits::Bit2),
+            178
+        );
+        assert!(Stage2QuantMode::Residual4Bit.bytes_per_vec(768, Stage2Bits::Bit4) <= 356);
+    }
+
+    #[test]
+    fn residual_bit_exact_across_io_modes() {
+        for mode_q in [Stage2QuantMode::Residual4Bit, Stage2QuantMode::Residual2Bit] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s2_res.bin");
+            let rows: Vec<Vec<f32>> = (0..64).map(unit_vec).collect();
+            Stage2Store::build_from_f32_quant(
+                &path,
+                |i| rows[i].as_slice(),
+                64,
+                EMBED_DIMS_768,
+                mode_q,
+            )
+            .unwrap();
+            let q = unit_vec(17);
+            let pairs: Vec<(usize, f32)> = (0..64).map(|i| (i, 0.123 * i as f32)).collect();
+            let io_modes = [
+                Stage2IoMode::Mmap,
+                Stage2IoMode::MmapPrefault,
+                Stage2IoMode::ParallelPread,
+            ];
+            let mut baselines: Option<Vec<(usize, f32)>> = None;
+            for io in io_modes {
+                let store = Stage2Store::open_with_mode(&path, io, 0).unwrap();
+                assert_eq!(store.meta().quant_mode, mode_q);
+                let top = store.rerank_top_k_with_prefix(&q, &pairs, 16);
+                if let Some(ref base) = baselines {
+                    assert_eq!(top.len(), base.len());
+                    for (a, b) in top.iter().zip(base.iter()) {
+                        assert_eq!(a.0, b.0, "id mismatch {mode_q:?}/{io:?}");
+                        assert_eq!(
+                            a.1.to_bits(),
+                            b.1.to_bits(),
+                            "score bits mismatch {mode_q:?}/{io:?}"
+                        );
+                    }
+                } else {
+                    baselines = Some(top);
+                }
+            }
+        }
     }
 }

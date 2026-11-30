@@ -22,7 +22,9 @@ use crate::ivf::{
 };
 use crate::live_ivf::LiveIvfIndex;
 use crate::scan::QueryPlan;
-use crate::stage2::{encode_row, Stage2Bits, Stage2Meta, Stage2Store, STAGE2_HEADER_BYTES};
+use crate::stage2::{
+    encode_row, Stage2Bits, Stage2Meta, Stage2QuantMode, Stage2Store, STAGE2_HEADER_BYTES,
+};
 use crate::usearchwiki::{
     hf_download_file, reservoir_update, try_remove, write_hub_catalog, F16BinBatchIter,
     F16BinReader, GroundTruthIbin, ShardCatalog, NOMIC_DIMS, VEC_BYTES,
@@ -652,6 +654,7 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
                         let voff = (chunk_start + r) * NOMIC_DIMS;
                         encode_row(
                             &f32buf[voff..voff + NOMIC_DIMS],
+                            Stage2QuantMode::Full4Bit,
                             *bits,
                             NOMIC_DIMS,
                             &mut code,

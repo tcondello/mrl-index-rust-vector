@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::stage2::Stage2QuantMode;
+
 use crate::geometry::SketchGeometry;
 
 /// How the leading MRL prefix (64-d, 4 bitplanes) is coded.
@@ -231,6 +233,9 @@ pub struct EngineConfig {
     /// Auto threshold: prefer `MmapPrefault` at or below this Stage-2 file size.
     #[serde(default = "default_stage2_auto_mmap_bytes")]
     pub stage2_auto_mmap_bytes: u64,
+    /// Stage-2 layout: full 768-d vs residual `64..768` (default [`Stage2QuantMode::Full4Bit`]).
+    #[serde(default)]
+    pub stage2_quant_mode: Stage2QuantMode,
     /// Opt-in `MADV_WILLNEED` on `.pax` slabs at open (default off).
     #[serde(default)]
     pub prefault_pax: bool,
@@ -311,6 +316,7 @@ impl Default for EngineConfig {
             ivf_auto_promote_threshold: default_ivf_auto_promote_threshold(),
             stage2_io_mode: Stage2IoMode::Auto,
             stage2_auto_mmap_bytes: default_stage2_auto_mmap_bytes(),
+            stage2_quant_mode: Stage2QuantMode::Full4Bit,
             prefault_pax: false,
             omeans_nlist_threshold: default_omeans_nlist_threshold(),
             omeans_probe_cells: default_omeans_probe_cells(),

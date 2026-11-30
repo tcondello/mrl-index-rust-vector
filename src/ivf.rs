@@ -307,6 +307,21 @@ impl IvfIndex {
             .collect()
     }
 
+    /// Like [`Self::remap_hits`], preserving Stage-1 `prefix_ip` for residual Stage-2.
+    pub fn remap_hits_with_prefix(&self, hits: &[ScoredHit]) -> Vec<(usize, f32)> {
+        hits.iter()
+            .filter(|h| h.id.block != u32::MAX)
+            .filter_map(|h| {
+                let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
+                self.row_perm
+                    .get(packed)
+                    .copied()
+                    .filter(|&r| r != u32::MAX)
+                    .map(|r| (r as usize, h.prefix_ip))
+            })
+            .collect()
+    }
+
     /// Per-cluster live vector counts (non-tombstone slots).
     pub fn cluster_vec_counts(&self) -> Vec<u32> {
         let mut counts = vec![0u32; self.nlist];

@@ -444,7 +444,10 @@ impl ScanStats {
 #[derive(Debug, Clone, Copy)]
 pub struct ScoredHit {
     pub id: VectorId,
+    /// Full sketch score (prefix + mid + optional S4) used for shortlist ranking.
     pub score: f32,
+    /// Stage-1 MRL prefix IP only (dims `0..64`) for residual Stage-2 fusion.
+    pub prefix_ip: f32,
 }
 
 /// Fixed-capacity top-K tracker as a binary min-heap (`heap[0]` = threshold).
@@ -584,6 +587,8 @@ const SWAR_M8: u64 = 0x0101_0101_0101_0101;
 #[derive(Clone, Debug)]
 pub struct BlockScanState {
     pub scores: [f32; VECTORS_PER_BLOCK],
+    /// Prefix-only IP captured after [`stage_prefix_ip_and_cs_split`].
+    pub prefix_ips: [f32; VECTORS_PER_BLOCK],
     pub survivors: u64,
     pub mid_n: [f32; VECTORS_PER_BLOCK],
     pub high_n: [f32; VECTORS_PER_BLOCK],
@@ -594,11 +599,18 @@ impl BlockScanState {
     pub fn new(active: u64) -> Self {
         Self {
             scores: [0.0; VECTORS_PER_BLOCK],
+            prefix_ips: [0.0; VECTORS_PER_BLOCK],
             survivors: 0,
             mid_n: [0.0; VECTORS_PER_BLOCK],
             high_n: [0.0; VECTORS_PER_BLOCK],
             active,
         }
+    }
+
+    /// Snapshot current `scores` into `prefix_ips` (call right after prefix stage).
+    #[inline]
+    pub fn capture_prefix_ips(&mut self) {
+        self.prefix_ips = self.scores;
     }
 }
 
@@ -1109,6 +1121,7 @@ fn finish_push(
     block_idx: u32,
     survivors: u64,
     scores: &[f32; VECTORS_PER_BLOCK],
+    prefix_ips: &[f32; VECTORS_PER_BLOCK],
     shortlist: &mut Shortlist,
 ) {
     let mut bits = survivors;
@@ -1117,6 +1130,7 @@ fn finish_push(
         shortlist.push(ScoredHit {
             id: VectorId::new(block_idx, v as u16),
             score: scores[v],
+            prefix_ip: prefix_ips[v],
         });
         bits &= bits - 1;
     }
@@ -1129,6 +1143,7 @@ fn run_default_scan_kernel(
     stats: &mut Option<&mut ScanStats>,
 ) {
     stage_prefix_ip_and_cs_split(ctx, state);
+    state.capture_prefix_ips();
     if let Some(s) = stats.as_deref_mut() {
         s.after_prefix += state.survivors.count_ones() as u64;
     }
@@ -1249,6 +1264,7 @@ pub fn scan_block_stats(
                 code_dot[v] * scale + offset * plan.prefix_sum
             };
             state.scores[v] = prefix_ip;
+            state.prefix_ips[v] = prefix_ip;
             let x_rest = block.meta[v].tail_norm_f32().max(0.0);
             let ub = prefix_ip + alpha * plan.q_after_prefix * x_rest;
             if ub >= tau {
@@ -1263,7 +1279,13 @@ pub fn scan_block_stats(
                 s.after_s4_budget += n;
                 s.pushed += n;
             }
-            finish_push(block_idx, survivors, &state.scores, shortlist);
+            finish_push(
+                block_idx,
+                survivors,
+                &state.scores,
+                &state.prefix_ips,
+                shortlist,
+            );
         }
         return;
     }
@@ -1273,7 +1295,13 @@ pub fn scan_block_stats(
         if let Some(s) = stats {
             s.pushed += state.survivors.count_ones() as u64;
         }
-        finish_push(block_idx, state.survivors, &state.scores, shortlist);
+        finish_push(
+            block_idx,
+            state.survivors,
+            &state.scores,
+            &state.prefix_ips,
+            shortlist,
+        );
     }
 }
 
