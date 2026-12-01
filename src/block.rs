@@ -127,6 +127,17 @@ pub struct RabitqPlane {
 
 const _: () = assert!(std::mem::size_of::<RabitqPlane>() == 1024);
 
+/// `BlockHeader::block_flags` bit 0: v2 pre-packed 4-bit nibble FastScan layout.
+///
+/// Preserves the exact 4,096-byte `PaxBlock64` footprint and field offsets:
+/// - Prefix (64 dims × 64 vecs × 4b = 2,048 B): 4 banks of 16 dims × 32 B/dim across
+///   `stratum0_sign` (`0..16`), `stratum2_msb1` (`16..32`), `stratum3_msb2` (`32..48`),
+///   `stratum5_lsb` (`48..64`). Byte `j` (`0..32`) packs vec `j` in low nibble and
+///   vec `j + 32` in high nibble.
+/// - RaBitQ (`stratum1_rabitq`, 1,024 B): 32 groups of 4 consecutive 1-bit dims, 32 B/group.
+/// - Tail-fold (`stratum4_mid`, 512 B): 16 groups of 4 consecutive 1-bit dims, 32 B/group.
+pub const BLOCK_FLAG_V2_FASTSCAN: u16 = 1 << 0;
+
 /// Full 4 KB PaxBlock64.
 #[repr(C, align(4096))]
 #[derive(Clone, Copy, Debug)]
@@ -155,6 +166,62 @@ impl Default for PaxBlock64 {
 impl PaxBlock64 {
     pub fn zeroed() -> Self {
         bytemuck::Zeroable::zeroed()
+    }
+
+    /// True when this block uses the v2 pre-packed 4-bit nibble FastScan layout.
+    #[inline]
+    pub fn is_v2_fastscan(&self) -> bool {
+        self.header.block_flags & BLOCK_FLAG_V2_FASTSCAN != 0
+    }
+
+    /// Read one 512-byte v2 prefix bank (`bank ∈ 0..4`, 16 dims × 32 B/dim).
+    #[inline]
+    pub fn v2_prefix_bank(&self, bank: usize) -> &[u8; 512] {
+        let plane = match bank {
+            0 => &self.stratum0_sign,
+            1 => &self.stratum2_msb1,
+            2 => &self.stratum3_msb2,
+            3 => &self.stratum5_lsb,
+            _ => panic!("prefix bank out of range: {bank}"),
+        };
+        bytemuck::cast_ref(plane)
+    }
+
+    /// Mutable access to one 512-byte v2 prefix bank (`bank ∈ 0..4`).
+    #[inline]
+    pub fn v2_prefix_bank_mut(&mut self, bank: usize) -> &mut [u8; 512] {
+        let plane = match bank {
+            0 => &mut self.stratum0_sign,
+            1 => &mut self.stratum2_msb1,
+            2 => &mut self.stratum3_msb2,
+            3 => &mut self.stratum5_lsb,
+            _ => panic!("prefix bank out of range: {bank}"),
+        };
+        bytemuck::cast_mut(plane)
+    }
+
+    /// Read the 1,024-byte v2 RaBitQ nibble region (32 groups × 32 B/group).
+    #[inline]
+    pub fn v2_rabitq_bytes(&self) -> &[u8; 1024] {
+        bytemuck::cast_ref(&self.stratum1_rabitq)
+    }
+
+    /// Mutable access to the 1,024-byte v2 RaBitQ nibble region.
+    #[inline]
+    pub fn v2_rabitq_bytes_mut(&mut self) -> &mut [u8; 1024] {
+        bytemuck::cast_mut(&mut self.stratum1_rabitq)
+    }
+
+    /// Read the 512-byte v2 folded-tail nibble region (16 groups × 32 B/group).
+    #[inline]
+    pub fn v2_tail_bytes(&self) -> &[u8; 512] {
+        bytemuck::cast_ref(&self.stratum4_mid)
+    }
+
+    /// Mutable access to the 512-byte v2 folded-tail nibble region.
+    #[inline]
+    pub fn v2_tail_bytes_mut(&mut self) -> &mut [u8; 512] {
+        bytemuck::cast_mut(&mut self.stratum4_mid)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
