@@ -167,6 +167,12 @@ fn file_mb(path: &Path) -> f64 {
 }
 
 fn disk_free_gb(path: &Path) -> f64 {
+    #[cfg(target_os = "macos")]
+    let out = std::process::Command::new("df")
+        .args(["-k", path.to_str().unwrap_or("/")])
+        .output()
+        .ok();
+    #[cfg(not(target_os = "macos"))]
     let out = std::process::Command::new("df")
         .args(["-BK", "--output=avail", path.to_str().unwrap_or("/")])
         .output()
@@ -176,6 +182,13 @@ fn disk_free_gb(path: &Path) -> f64 {
     };
     let s = String::from_utf8_lossy(&out.stdout);
     let line = s.lines().nth(1).unwrap_or("");
+    #[cfg(target_os = "macos")]
+    let kb: f64 = line
+        .split_whitespace()
+        .nth(3)
+        .and_then(|tok| tok.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    #[cfg(not(target_os = "macos"))]
     let kb: f64 = line.trim().trim_end_matches('K').parse().unwrap_or(0.0);
     kb / (1024.0 * 1024.0)
 }
