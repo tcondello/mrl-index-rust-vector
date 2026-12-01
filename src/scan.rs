@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rayon::prelude::*;
 
 use crate::block::{
-    PaxBlock64, VectorId, BLOCK_BYTES, MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_DIMS, TAIL_START,
+    PaxBlock64, VectorId, MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_DIMS, TAIL_START,
     VECTORS_PER_BLOCK,
 };
 use crate::config::{EngineConfig, MidCodec, PrefixCodec, ScanConfig};
@@ -1296,6 +1296,7 @@ fn run_default_scan_kernel(
 }
 
 /// Precomputed `sqrt(1 - (flags / 255)^2)` table so `mid_norm` avoids 64 scalar `sqrt()` per block.
+#[allow(dead_code)]
 fn rho_cos_table() -> &'static [f32; 256] {
     use std::sync::OnceLock;
     static TABLE: OnceLock<[f32; 256]> = OnceLock::new();

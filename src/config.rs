@@ -225,7 +225,7 @@ pub struct EngineConfig {
     /// Keep top-`stage2_top_k` after Stage-2 (typical 128). Ignored when disabled.
     #[serde(default = "default_stage2_top_k")]
     pub stage2_top_k: usize,
-    /// Stage-2 bits per dim (2 or 4). Ignored when disabled.
+    /// Stage-2 bits per dim (2, 4, or 8). Ignored when disabled.
     #[serde(default = "default_stage2_bits")]
     pub stage2_bits: u8,
     /// Opt-in Zstd-dictionary compression for `passages.bin` (default off).
@@ -411,8 +411,8 @@ impl EngineConfig {
                     self.stage2_top_k, self.final_top_k
                 ));
             }
-            if self.stage2_bits != 2 && self.stage2_bits != 4 {
-                return Err("stage2_bits must be 2 or 4".into());
+            if self.stage2_bits != 2 && self.stage2_bits != 4 && self.stage2_bits != 8 {
+                return Err("stage2_bits must be 2, 4, or 8".into());
             }
         }
         let passage_mode = self.effective_passage_compression();

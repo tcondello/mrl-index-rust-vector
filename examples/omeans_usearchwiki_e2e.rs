@@ -9,13 +9,14 @@
 use std::path::PathBuf;
 
 use mrl_index::usearchwiki_e2e::{
-    default_bench_cells, run_omeans_e2e_bench, run_omeans_e2e_build, run_omeans_e2e_ttfq,
-    write_json_report, OmeansE2eBuildParams, DEFAULT_DATA_DIR, DEFAULT_INDEX_DIR,
-    DEFAULT_LEGACY_QUERIES,
+    bench_cells_for_mode, encode_stage2_int8_from_corpus, run_omeans_e2e_bench_with_mode,
+    run_omeans_e2e_build, run_omeans_e2e_ttfq, write_json_report, OmeansE2eBuildParams,
+    Stage2BenchMode, DEFAULT_DATA_DIR, DEFAULT_INDEX_DIR, DEFAULT_LEGACY_QUERIES,
 };
 
 fn main() -> anyhow::Result<()> {
     let mut do_build = false;
+    let mut do_encode_int8 = false;
     let mut do_bench = false;
     let mut do_ttfq = false;
     let mut data_dir = PathBuf::from(DEFAULT_DATA_DIR);
@@ -27,6 +28,8 @@ fn main() -> anyhow::Result<()> {
     let mut resume_corpus = false;
     let mut force_nlist: Option<usize> = None;
     let mut ttfq_trials = 50usize;
+    let mut stage2_mode = Stage2BenchMode::Full4Bit;
+    let mut report_out: Option<PathBuf> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -36,6 +39,10 @@ fn main() -> anyhow::Result<()> {
                 do_build = true;
                 i += 1;
             }
+            "--encode-stage2-int8" => {
+                do_encode_int8 = true;
+                i += 1;
+            }
             "--bench" => {
                 do_bench = true;
                 i += 1;
@@ -43,6 +50,14 @@ fn main() -> anyhow::Result<()> {
             "--ttfq" => {
                 do_ttfq = true;
                 i += 1;
+            }
+            "--stage2-mode" => {
+                stage2_mode = Stage2BenchMode::parse(&args[i + 1]).map_err(anyhow::Error::msg)?;
+                i += 2;
+            }
+            "--report-out" => {
+                report_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
             }
             "--data-dir" => {
                 data_dir = PathBuf::from(&args[i + 1]);
@@ -92,9 +107,9 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    if !do_build && !do_bench && !do_ttfq {
+    if !do_build && !do_encode_int8 && !do_bench && !do_ttfq {
         print_help();
-        anyhow::bail!("specify at least one of --build, --bench, --ttfq");
+        anyhow::bail!("specify at least one of --build, --encode-stage2-int8, --bench, --ttfq");
     }
 
     if do_build {
@@ -123,15 +138,38 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    if do_encode_int8 {
+        let enc = encode_stage2_int8_from_corpus(&index_dir).map_err(anyhow::Error::msg)?;
+        println!(
+            "STAGE2_INT8_OK N={} bpv={} size={:.1}MiB wall={:.1}s peak_rss={:.2}GiB threads={}",
+            enc.n_vectors,
+            enc.bytes_per_vec,
+            enc.stage2_mib,
+            enc.encode_wall_s,
+            enc.peak_rss_gib,
+            enc.threads
+        );
+    }
+
     if do_bench {
-        let cells = default_bench_cells();
-        let report = run_omeans_e2e_bench(&index_dir, &cells).map_err(anyhow::Error::msg)?;
-        write_json_report(&index_dir.join("bench_report.json"), &report)
+        let cells = bench_cells_for_mode(stage2_mode);
+        let report = run_omeans_e2e_bench_with_mode(&index_dir, &cells, stage2_mode)
             .map_err(anyhow::Error::msg)?;
+        let out_path = report_out.unwrap_or_else(|| index_dir.join("bench_report.json"));
+        write_json_report(&out_path, &report).map_err(anyhow::Error::msg)?;
         for c in &report.cells {
             println!(
-                "BENCH\t{}\tnprobe={}\tsl={}\tfunnel={}\tR@10={:.4}\ttotal_ms={:.3}",
-                c.label, c.nprobe, c.shortlist, c.funnel, c.r_at_10, c.mean_total_ms
+                "BENCH\t{}\t{}\tnprobe={}\tsl={}\tfunnel={}\tR@10={:.4}\tR@100={:.4}\tsl_cov@10={:.4}\ttotal_ms={:.3}\tqps={:.1}",
+                c.stage2_mode,
+                c.label,
+                c.nprobe,
+                c.shortlist,
+                c.funnel,
+                c.r_at_10,
+                c.r_at_100,
+                c.shortlist_cov_at_10,
+                c.mean_total_ms,
+                c.qps
             );
         }
     }

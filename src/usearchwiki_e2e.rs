@@ -1,6 +1,6 @@
 //! USearchWiki end-to-end build + query bench harness (o-means / e-means APIs).
 
-#![allow(clippy::chunks_exact_to_as_chunks)]
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -21,9 +21,10 @@ use crate::ivf::{
     scan_ivf_blocks_with_clusters, IvfIndex, ASSIGN_BATCH, OMEANS_PROBE_CELLS,
 };
 use crate::live_ivf::LiveIvfIndex;
-use crate::scan::QueryPlan;
+use crate::scan::{avx2_prefix_fastscan_available, QueryPlan};
 use crate::stage2::{
-    encode_row, Stage2Bits, Stage2Meta, Stage2QuantMode, Stage2Store, STAGE2_HEADER_BYTES,
+    encode_row, Stage2Bits, Stage2Fp16Store, Stage2Meta, Stage2QuantMode, Stage2Store,
+    STAGE2_HEADER_BYTES,
 };
 use crate::usearchwiki::{
     hf_download_file, reservoir_update, try_remove, write_hub_catalog, F16BinBatchIter,
@@ -60,16 +61,112 @@ pub struct OmeansE2eBuildReport {
     pub uses_omeans: bool,
 }
 
+/// Stage-2 precision mode for USearchWiki e2e benchmarking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage2BenchMode {
+    /// 4-bit full-dim (`stage2.bin`, `386 B/vec`).
+    Full4Bit,
+    /// 8-bit per-row affine (`stage2_int8.bin`, `772 B/vec`).
+    Int8,
+    /// Exact raw `f16` (`corpus.f16`, `1,536 B/vec`, `ParallelPread`).
+    Fp16,
+}
+
+impl Stage2BenchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full4Bit => "full4bit",
+            Self::Int8 => "int8",
+            Self::Fp16 => "fp16",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "full4bit" | "4bit" | "bit4" => Ok(Self::Full4Bit),
+            "int8" | "8bit" | "bit8" => Ok(Self::Int8),
+            "fp16" | "f16" => Ok(Self::Fp16),
+            other => Err(format!(
+                "unknown --stage2-mode '{other}' (expected full4bit, int8, or fp16)"
+            )),
+        }
+    }
+
+    pub fn stage2_filename(self) -> &'static str {
+        match self {
+            Self::Full4Bit => "stage2.bin",
+            Self::Int8 => "stage2_int8.bin",
+            Self::Fp16 => "corpus.f16",
+        }
+    }
+}
+
+/// Hardware & reproducibility header per `benchmarking/SKILL.md` §7.1.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchReproMeta {
+    pub git_sha: String,
+    pub dataset: String,
+    pub n_vectors: u64,
+    pub dims: usize,
+    pub n_queries: usize,
+    pub self_hit_filtered: bool,
+    pub recall_def: String,
+    pub cpu_model: String,
+    pub vcpus: usize,
+    pub ram_gib: f64,
+    pub simd_kernel: String,
+    pub simd_flags: Vec<String>,
+    pub query_threads: usize,
+    pub parallel_mode: String,
+    pub stage2_mode: String,
+}
+
+/// Report produced when re-encoding `stage2_int8.bin` from `corpus.f16`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stage2EncodeReport {
+    pub n_vectors: u64,
+    pub dims: usize,
+    pub bits: u8,
+    pub bytes_per_vec: usize,
+    pub stage2_mib: f64,
+    pub encode_wall_s: f64,
+    pub peak_rss_gib: f64,
+    pub threads: usize,
+    pub out_path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmeansE2eBenchCell {
     pub label: String,
+    pub stage2_mode: String,
     pub nprobe: usize,
     pub shortlist: usize,
     pub funnel: usize,
     pub stage2_io: Option<String>,
     pub cold: bool,
+    #[serde(default)]
+    pub load_ms: f64,
+    #[serde(default)]
+    pub disk_mib: f64,
+    #[serde(default)]
+    pub disk_b_vec: f64,
+    #[serde(default)]
+    pub stage2_disk_mib: f64,
+    #[serde(default)]
+    pub stage2_b_vec: f64,
+    #[serde(default)]
+    pub query_ram_mib: f64,
+    #[serde(default)]
+    pub ram_b_vec: f64,
     pub r_at_10: f64,
     pub r_at_100: f64,
+    #[serde(default)]
+    pub shortlist_cov_at_10: f64,
+    #[serde(default)]
+    pub shortlist_cov_at_100: f64,
+    #[serde(default)]
+    pub exact_f16_rerank_r_at_10: Option<f64>,
     #[serde(default)]
     pub mean_plan_ms: f64,
     pub mean_centroid_ms: f64,
@@ -79,18 +176,29 @@ pub struct OmeansE2eBenchCell {
     #[serde(default)]
     pub p50_total_ms: f64,
     #[serde(default)]
+    pub p95_total_ms: f64,
+    #[serde(default)]
     pub p99_total_ms: f64,
     #[serde(default)]
     pub qps: f64,
+    #[serde(default)]
+    pub reads_per_query: Option<f64>,
+    #[serde(default)]
+    pub kb_read_per_query: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmeansE2eBenchReport {
+    pub meta: BenchReproMeta,
     pub n_vectors: u64,
     pub n_queries: usize,
     pub ivf_nlist: usize,
     pub cells: Vec<OmeansE2eBenchCell>,
     pub build: Option<OmeansE2eBuildReport>,
+    #[serde(default)]
+    pub stage2_encode: Option<Stage2EncodeReport>,
+    #[serde(default)]
+    pub ttfq: Option<OmeansTtfqReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,20 +246,267 @@ impl Default for OmeansE2eBuildParams {
 }
 
 pub fn rss_gb() -> f64 {
-    let Ok(s) = fs::read_to_string("/proc/self/status") else {
-        return 0.0;
-    };
-    for line in s.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: f64 = rest
-                .split_whitespace()
-                .next()
-                .and_then(|x| x.parse().ok())
-                .unwrap_or(0.0);
-            return kb / (1024.0 * 1024.0);
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok();
+        if let Some(out) = out {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if let Ok(kb) = s.trim().parse::<f64>() {
+                return kb / (1024.0 * 1024.0);
+            }
+        }
+        0.0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(s) = fs::read_to_string("/proc/self/status") else {
+            return 0.0;
+        };
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: f64 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|x| x.parse().ok())
+                    .unwrap_or(0.0);
+                return kb / (1024.0 * 1024.0);
+            }
+        }
+        0.0
+    }
+}
+
+fn detect_git_sha() -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+            } else {
+                None
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn detect_cpu_model() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = fs::read_to_string("/proc/cpuinfo") {
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("model name") {
+                    if let Some((_, val)) = rest.split_once(':') {
+                        let v = val.trim();
+                        if !v.is_empty() {
+                            return v.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::env::consts::ARCH.to_string()
+}
+
+fn detect_ram_gib() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if let Ok(bytes) = s.trim().parse::<f64>() {
+                return bytes / (1024.0 * 1024.0 * 1024.0);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = fs::read_to_string("/proc/meminfo") {
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb: f64 = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|x| x.parse().ok())
+                        .unwrap_or(0.0);
+                    return kb / (1024.0 * 1024.0);
+                }
+            }
         }
     }
     0.0
+}
+
+fn detect_simd_info() -> (String, Vec<String>) {
+    let avx2 = avx2_prefix_fastscan_available();
+    let kernel = if avx2 { "avx2" } else { "scalar" }.to_string();
+    let mut flags = Vec::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            flags.push("avx2".into());
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            flags.push("fma".into());
+        }
+        if std::arch::is_x86_feature_detected!("f16c") {
+            flags.push("f16c".into());
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            flags.push("avx512f".into());
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        flags.push("neon".into());
+    }
+    (kernel, flags)
+}
+
+fn build_repro_meta(n_vectors: u64, n_queries: usize, mode: Stage2BenchMode) -> BenchReproMeta {
+    let vcpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let query_threads = rayon::current_num_threads();
+    let parallel_mode = if query_threads == 1 {
+        "1T".to_string()
+    } else {
+        format!("{query_threads}T intra-query")
+    };
+    let (simd_kernel, simd_flags) = detect_simd_info();
+    BenchReproMeta {
+        git_sha: detect_git_sha(),
+        dataset: "usearchwiki-61.55m".into(),
+        n_vectors,
+        dims: NOMIC_DIMS,
+        n_queries,
+        self_hit_filtered: true,
+        recall_def: "k-recall@k (truth[:k], deduped, symmetric self_id filter)".into(),
+        cpu_model: detect_cpu_model(),
+        vcpus,
+        ram_gib: detect_ram_gib(),
+        simd_kernel,
+        simd_flags,
+        query_threads,
+        parallel_mode,
+        stage2_mode: mode.as_str().into(),
+    }
+}
+
+/// Re-encode `stage2_int8.bin` (`Stage2Bits::Bit8`, `772 B/vec` @ 768-d) directly from an
+/// existing `corpus.f16` in `index_dir` (zero re-download, zero Stage-1 rebuild).
+pub fn encode_stage2_int8_from_corpus(index_dir: &Path) -> Result<Stage2EncodeReport, String> {
+    use rayon::prelude::*;
+    let corpus_path = index_dir.join("corpus.f16");
+    if !corpus_path.is_file() {
+        return Err(format!("missing {}", corpus_path.display()));
+    }
+    let sz = fs::metadata(&corpus_path).map_err(|e| e.to_string())?.len();
+    if !sz.is_multiple_of(VEC_BYTES as u64) {
+        return Err(format!(
+            "corpus.f16 size {sz} is not a multiple of {VEC_BYTES}"
+        ));
+    }
+    let n_vectors = sz / VEC_BYTES as u64;
+    let out_path = index_dir.join("stage2_int8.bin");
+    let bits = Stage2Bits::Bit8;
+    let bpv = bits.bytes_per_vec(NOMIC_DIMS);
+    let t0 = Instant::now();
+    let mut peak_rss = rss_gb();
+
+    let mut reader = File::open(&corpus_path).map_err(|e| e.to_string())?;
+    let file = File::create(&out_path).map_err(|e| e.to_string())?;
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+
+    let mut header = [0u8; STAGE2_HEADER_BYTES];
+    header[0..4].copy_from_slice(&crate::stage2::STAGE2_MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&crate::stage2::STAGE2_VERSION.to_le_bytes());
+    header[8..16].copy_from_slice(&n_vectors.to_le_bytes());
+    header[16..20].copy_from_slice(&(NOMIC_DIMS as u32).to_le_bytes());
+    header[20..24].copy_from_slice(&(bits.as_u8() as u32).to_le_bytes());
+    header[24..28].copy_from_slice(&(bpv as u32).to_le_bytes());
+    header[28..32].copy_from_slice(&Stage2QuantMode::Full4Bit.as_u32().to_le_bytes());
+    writer.write_all(&header).map_err(|e| e.to_string())?;
+
+    const CHUNK_ROWS: usize = 8_192;
+    let mut in_buf = vec![0u8; CHUNK_ROWS * VEC_BYTES];
+    let mut out_buf = vec![0u8; CHUNK_ROWS * bpv];
+    let mut done = 0u64;
+    let progress_step = (n_vectors / 20).max(1);
+    let mut next_log = progress_step;
+
+    while done < n_vectors {
+        let take = ((n_vectors - done) as usize).min(CHUNK_ROWS);
+        let in_slice = &mut in_buf[..take * VEC_BYTES];
+        reader.read_exact(in_slice).map_err(|e| e.to_string())?;
+        let out_slice = &mut out_buf[..take * bpv];
+
+        out_slice
+            .par_chunks_mut(bpv)
+            .enumerate()
+            .for_each(|(row_idx, dst)| {
+                let src = &in_slice[row_idx * VEC_BYTES..(row_idx + 1) * VEC_BYTES];
+                let mut f32_row = [0.0f32; NOMIC_DIMS];
+                for d in 0..NOMIC_DIMS {
+                    let u = u16::from_le_bytes([src[d * 2], src[d * 2 + 1]]);
+                    f32_row[d] = f16::from_bits(u).to_f32();
+                }
+                encode_row(&f32_row, Stage2QuantMode::Full4Bit, bits, NOMIC_DIMS, dst);
+            });
+
+        writer.write_all(out_slice).map_err(|e| e.to_string())?;
+        done += take as u64;
+        if done >= next_log || done == n_vectors {
+            peak_rss = peak_rss.max(rss_gb());
+            let dt = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "  stage2_int8 encode {done}/{n_vectors} ({:.0}%)  {:.0} vecs/s  rss={peak_rss:.2} GiB",
+                100.0 * done as f64 / n_vectors as f64,
+                done as f64 / dt.max(1e-6),
+            );
+            next_log = done.saturating_add(progress_step);
+        }
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    let encode_wall_s = t0.elapsed().as_secs_f64();
+    peak_rss = peak_rss.max(rss_gb());
+    let stage2_mib = fs::metadata(&out_path)
+        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0);
+    let report = Stage2EncodeReport {
+        n_vectors,
+        dims: NOMIC_DIMS,
+        bits: bits.as_u8(),
+        bytes_per_vec: bpv,
+        stage2_mib,
+        encode_wall_s,
+        peak_rss_gib: peak_rss,
+        threads: rayon::current_num_threads(),
+        out_path: out_path.display().to_string(),
+    };
+    write_json_report(&index_dir.join("stage2_int8_encode_meta.json"), &report)?;
+    Ok(report)
 }
 
 fn file_gb(path: &Path) -> f64 {
@@ -167,6 +522,12 @@ fn file_mb(path: &Path) -> f64 {
 }
 
 fn disk_free_gb(path: &Path) -> f64 {
+    #[cfg(target_os = "macos")]
+    let out = std::process::Command::new("df")
+        .args(["-k", path.to_str().unwrap_or("/")])
+        .output()
+        .ok();
+    #[cfg(not(target_os = "macos"))]
     let out = std::process::Command::new("df")
         .args(["-BK", "--output=avail", path.to_str().unwrap_or("/")])
         .output()
@@ -176,6 +537,13 @@ fn disk_free_gb(path: &Path) -> f64 {
     };
     let s = String::from_utf8_lossy(&out.stdout);
     let line = s.lines().nth(1).unwrap_or("");
+    #[cfg(target_os = "macos")]
+    let kb: f64 = line
+        .split_whitespace()
+        .nth(3)
+        .and_then(|tok| tok.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    #[cfg(not(target_os = "macos"))]
     let kb: f64 = line.trim().trim_end_matches('K').parse().unwrap_or(0.0);
     kb / (1024.0 * 1024.0)
 }
@@ -928,6 +1296,62 @@ fn pack_ivf_sequential_from_corpus(
     ))
 }
 
+/// Fraction of canonical top-`k` ground-truth neighbors present anywhere in `shortlist`
+/// (before Stage-2 reranking).
+fn shortlist_coverage_at_k(shortlist: &[usize], truth: &[i32], self_id: i32, k: usize) -> f64 {
+    if k == 0 {
+        return 0.0;
+    }
+    let mut truths: Vec<i32> = Vec::with_capacity(k);
+    for &id in truth {
+        if id != self_id && id >= 0 && !truths.contains(&id) {
+            truths.push(id);
+            if truths.len() == k {
+                break;
+            }
+        }
+    }
+    if truths.is_empty() {
+        return 0.0;
+    }
+    let hits = truths
+        .iter()
+        .filter(|&&t| shortlist.iter().any(|&p| p as i32 == t))
+        .count();
+    hits as f64 / k.min(truths.len()) as f64
+}
+
+/// Exact f16 inner-product rerank of `shortlist` against `corpus.f16` (diagnostic only;
+/// runs outside the timed query section).
+fn exact_f16_rerank(corpus_f: &File, q: &[f32], shortlist: &[usize]) -> Vec<usize> {
+    use rayon::prelude::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    let mut scored: Vec<(usize, f32)> = shortlist
+        .par_iter()
+        .map(|&id| {
+            let mut rowbuf = [0u8; VEC_BYTES];
+            #[cfg(unix)]
+            let ok = corpus_f
+                .read_exact_at(&mut rowbuf, id as u64 * VEC_BYTES as u64)
+                .is_ok();
+            #[cfg(not(unix))]
+            let ok = false;
+            if !ok {
+                return (id, f32::NEG_INFINITY);
+            }
+            let mut dot = 0.0f32;
+            for d in 0..NOMIC_DIMS {
+                let bits = u16::from_le_bytes([rowbuf[d * 2], rowbuf[d * 2 + 1]]);
+                dot += q[d] * f16::from_bits(bits).to_f32();
+            }
+            (id, dot)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.into_iter().map(|(id, _)| id).collect()
+}
+
 /// Canonical `k-recall@k`: deduplicates and removes `self_id` (and negative sentinels)
 /// from both `truth` and `pred` before slicing `[:k]`.
 fn recall_at_k(pred: &[usize], truth: &[i32], self_id: i32, k: usize) -> f64 {
@@ -971,57 +1395,244 @@ pub struct BenchCellSpec {
 }
 
 pub fn default_bench_cells() -> Vec<BenchCellSpec> {
-    // Warm cells force MmapPrefault: Auto would pick ParallelPread for the 22 GiB
-    // Stage-2 file (above the 2 GiB Auto mmap threshold), which is not the Exp06
-    // warm-mmap comparison path.
-    vec![
-        BenchCellSpec {
-            label: "warm_np64_sl1024",
-            nprobe: 64,
-            shortlist: 1024,
-            funnel: 256,
-            stage2_io: Some(Stage2IoMode::MmapPrefault),
-            cold: false,
-        },
-        BenchCellSpec {
-            label: "warm_np64_sl2048",
-            nprobe: 64,
-            shortlist: 2048,
-            funnel: 256,
-            stage2_io: Some(Stage2IoMode::MmapPrefault),
-            cold: false,
-        },
-        BenchCellSpec {
-            label: "warm_np128_sl1024",
-            nprobe: 128,
-            shortlist: 1024,
-            funnel: 256,
-            stage2_io: Some(Stage2IoMode::MmapPrefault),
-            cold: false,
-        },
-        BenchCellSpec {
-            label: "cold_pread_np64_sl1024",
-            nprobe: 64,
-            shortlist: 1024,
-            funnel: 256,
-            stage2_io: Some(Stage2IoMode::ParallelPread),
-            cold: true,
-        },
-    ]
+    bench_cells_for_mode(Stage2BenchMode::Full4Bit)
 }
 
-/// Query bench on a built index (`queries.f32` + `queries_gt.i32`).
+/// Canonical `(nprobe, shortlist, IO mode)` cell grid for a given Stage-2 precision mode.
+pub fn bench_cells_for_mode(mode: Stage2BenchMode) -> Vec<BenchCellSpec> {
+    match mode {
+        Stage2BenchMode::Full4Bit => vec![
+            BenchCellSpec {
+                label: "warm_np64_sl1024",
+                nprobe: 64,
+                shortlist: 1024,
+                funnel: 256,
+                stage2_io: Some(Stage2IoMode::MmapPrefault),
+                cold: false,
+            },
+            BenchCellSpec {
+                label: "warm_np64_sl2048",
+                nprobe: 64,
+                shortlist: 2048,
+                funnel: 256,
+                stage2_io: Some(Stage2IoMode::MmapPrefault),
+                cold: false,
+            },
+            BenchCellSpec {
+                label: "warm_np128_sl1024",
+                nprobe: 128,
+                shortlist: 1024,
+                funnel: 256,
+                stage2_io: Some(Stage2IoMode::MmapPrefault),
+                cold: false,
+            },
+            BenchCellSpec {
+                label: "cold_pread_np64_sl1024",
+                nprobe: 64,
+                shortlist: 1024,
+                funnel: 256,
+                stage2_io: Some(Stage2IoMode::ParallelPread),
+                cold: true,
+            },
+            BenchCellSpec {
+                label: "cold_pread_np64_sl2048",
+                nprobe: 64,
+                shortlist: 2048,
+                funnel: 256,
+                stage2_io: Some(Stage2IoMode::ParallelPread),
+                cold: true,
+            },
+            BenchCellSpec {
+                label: "cold_pread_np128_sl1024",
+                nprobe: 128,
+                shortlist: 1024,
+                funnel: 256,
+                stage2_io: Some(Stage2IoMode::ParallelPread),
+                cold: true,
+            },
+        ],
+        Stage2BenchMode::Int8 => {
+            // Avoid prefaulting a 44.3 GiB mmap on hosts with < 56 GiB RAM (use OS-paged Mmap).
+            let warm_io = if detect_ram_gib() >= 56.0 {
+                Stage2IoMode::MmapPrefault
+            } else {
+                Stage2IoMode::Mmap
+            };
+            vec![
+                BenchCellSpec {
+                    label: "warm_np64_sl1024",
+                    nprobe: 64,
+                    shortlist: 1024,
+                    funnel: 256,
+                    stage2_io: Some(warm_io),
+                    cold: false,
+                },
+                BenchCellSpec {
+                    label: "warm_np64_sl2048",
+                    nprobe: 64,
+                    shortlist: 2048,
+                    funnel: 256,
+                    stage2_io: Some(warm_io),
+                    cold: false,
+                },
+                BenchCellSpec {
+                    label: "warm_np128_sl1024",
+                    nprobe: 128,
+                    shortlist: 1024,
+                    funnel: 256,
+                    stage2_io: Some(warm_io),
+                    cold: false,
+                },
+                BenchCellSpec {
+                    label: "cold_pread_np64_sl1024",
+                    nprobe: 64,
+                    shortlist: 1024,
+                    funnel: 256,
+                    stage2_io: Some(Stage2IoMode::ParallelPread),
+                    cold: true,
+                },
+                BenchCellSpec {
+                    label: "cold_pread_np64_sl2048",
+                    nprobe: 64,
+                    shortlist: 2048,
+                    funnel: 256,
+                    stage2_io: Some(Stage2IoMode::ParallelPread),
+                    cold: true,
+                },
+                BenchCellSpec {
+                    label: "cold_pread_np128_sl1024",
+                    nprobe: 128,
+                    shortlist: 1024,
+                    funnel: 256,
+                    stage2_io: Some(Stage2IoMode::ParallelPread),
+                    cold: true,
+                },
+            ]
+        }
+        Stage2BenchMode::Fp16 => vec![
+            BenchCellSpec {
+                label: "cold_pread_np64_sl1024",
+                nprobe: 64,
+                shortlist: 1024,
+                funnel: 256,
+                stage2_io: Some(Stage2IoMode::ParallelPread),
+                cold: true,
+            },
+            BenchCellSpec {
+                label: "cold_pread_np64_sl2048",
+                nprobe: 64,
+                shortlist: 2048,
+                funnel: 256,
+                stage2_io: Some(Stage2IoMode::ParallelPread),
+                cold: true,
+            },
+            BenchCellSpec {
+                label: "cold_pread_np128_sl1024",
+                nprobe: 128,
+                shortlist: 1024,
+                funnel: 256,
+                stage2_io: Some(Stage2IoMode::ParallelPread),
+                cold: true,
+            },
+        ],
+    }
+}
+
+enum Stage2Backend {
+    Quantized(Stage2Store),
+    RawFp16(Stage2Fp16Store),
+}
+
+impl Stage2Backend {
+    fn open(
+        mode: Stage2BenchMode,
+        path: &Path,
+        io_mode: Stage2IoMode,
+        auto_mmap_bytes: u64,
+    ) -> Result<Self, String> {
+        match mode {
+            Stage2BenchMode::Full4Bit | Stage2BenchMode::Int8 => {
+                let s = Stage2Store::open_with_mode(path, io_mode, auto_mmap_bytes)
+                    .map_err(|e| e.to_string())?;
+                Ok(Self::Quantized(s))
+            }
+            Stage2BenchMode::Fp16 => {
+                let s = Stage2Fp16Store::open(path, NOMIC_DIMS).map_err(|e| e.to_string())?;
+                Ok(Self::RawFp16(s))
+            }
+        }
+    }
+
+    fn drop_page_cache(&self) -> Result<(), String> {
+        match self {
+            Self::Quantized(s) => s.drop_page_cache().map_err(|e| e.to_string()),
+            Self::RawFp16(s) => s.drop_page_cache().map_err(|e| e.to_string()),
+        }
+    }
+
+    fn rerank_top_k(&self, q: &[f32], ids: &[usize], k: usize) -> Vec<(usize, f32)> {
+        match self {
+            Self::Quantized(s) => s.rerank_top_k(q, ids, k),
+            Self::RawFp16(s) => s.rerank_top_k(q, ids, k),
+        }
+    }
+
+    fn bytes_per_vec(&self) -> usize {
+        match self {
+            Self::Quantized(s) => s.bytes_per_vec(),
+            Self::RawFp16(s) => s.bytes_per_vec(),
+        }
+    }
+
+    fn is_parallel_pread(&self) -> bool {
+        match self {
+            Self::Quantized(s) => s.io_mode() == Stage2IoMode::ParallelPread,
+            Self::RawFp16(_) => true,
+        }
+    }
+
+    fn resolved_io_name(&self) -> String {
+        match self {
+            Self::Quantized(s) => format!("{:?}", s.io_mode()),
+            Self::RawFp16(_) => "ParallelPread".to_string(),
+        }
+    }
+}
+
+/// Query bench on a built index (`queries.f32` + `queries_gt.i32`) using default `Full4Bit` Stage-2.
 pub fn run_omeans_e2e_bench(
     index_dir: &Path,
     cells: &[BenchCellSpec],
 ) -> Result<OmeansE2eBenchReport, String> {
+    run_omeans_e2e_bench_with_mode(index_dir, cells, Stage2BenchMode::Full4Bit)
+}
+
+/// Query bench on a built index with an explicit [`Stage2BenchMode`] (`Full4Bit`, `Int8`, or `Fp16`).
+pub fn run_omeans_e2e_bench_with_mode(
+    index_dir: &Path,
+    cells: &[BenchCellSpec],
+    mode: Stage2BenchMode,
+) -> Result<OmeansE2eBenchReport, String> {
+    let rss_before_load_mib = rss_gb() * 1024.0;
+    let t_base_load = Instant::now();
     let (blocks, mut ivf) = load_ivf_index(index_dir).map_err(|e| e.to_string())?;
     ivf.ensure_mrl_prefix();
     let eden = EdenFit::load_json(index_dir.join("eden_prefix.json")).map_err(|e| e.to_string())?;
+    let base_load_ms = t_base_load.elapsed().as_secs_f64() * 1000.0;
+
     let build = fs::read_to_string(index_dir.join("build_meta.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<OmeansE2eBuildReport>(&s).ok());
-    let n_vectors = build.as_ref().map(|b| b.n_vectors).unwrap_or(0);
+    let stage2_encode = fs::read_to_string(index_dir.join("stage2_int8_encode_meta.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Stage2EncodeReport>(&s).ok());
+    let ttfq = fs::read_to_string(index_dir.join("ttfq_report.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<OmeansTtfqReport>(&s).ok());
+    let n_vectors = build
+        .as_ref()
+        .map(|b| b.n_vectors)
+        .unwrap_or((blocks.len() * VECTORS_PER_BLOCK) as u64);
 
     let qbytes = fs::read(index_dir.join("queries.f32")).map_err(|e| e.to_string())?;
     let gbytes = fs::read(index_dir.join("queries_gt.i32")).map_err(|e| e.to_string())?;
@@ -1033,10 +1644,37 @@ pub fn run_omeans_e2e_bench(
     assert_eq!(queries.len(), nq * NOMIC_DIMS);
     assert_eq!(gts.len(), nq * 100);
 
-    let stage2_path = index_dir.join("stage2.bin");
+    let stage2_path = index_dir.join(mode.stage2_filename());
     if !stage2_path.is_file() {
         return Err(format!("bench requires {}", stage2_path.display()));
     }
+    let corpus_f16_file = if mode == Stage2BenchMode::Fp16 {
+        None
+    } else {
+        File::open(index_dir.join("corpus.f16")).ok()
+    };
+
+    // Exact binary MiB disk accounting: blocks.bin + ivf.json + centroids.f32 + stage2_file
+    let base_disk_bytes: u64 = ["blocks.bin", "ivf.json", "centroids.f32"]
+        .iter()
+        .map(|f| {
+            fs::metadata(index_dir.join(f))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        })
+        .sum();
+    let stage2_disk_bytes = fs::metadata(&stage2_path).map(|m| m.len()).unwrap_or(0);
+    let total_disk_bytes = base_disk_bytes + stage2_disk_bytes;
+    let disk_mib = total_disk_bytes as f64 / (1024.0 * 1024.0);
+    let disk_b_vec = total_disk_bytes as f64 / n_vectors.max(1) as f64;
+    let stage2_disk_mib = stage2_disk_bytes as f64 / (1024.0 * 1024.0);
+    let stage2_b_vec = stage2_disk_bytes as f64 / n_vectors.max(1) as f64;
+
+    let stage2_bits_cfg = match mode {
+        Stage2BenchMode::Full4Bit => 4,
+        Stage2BenchMode::Int8 => 8,
+        Stage2BenchMode::Fp16 => 4,
+    };
 
     let mut out_cells = Vec::new();
     for spec in cells {
@@ -1047,7 +1685,7 @@ pub fn run_omeans_e2e_bench(
             temporal_filter_enable: false,
             stage2_rerank: true,
             stage2_top_k: spec.funnel,
-            stage2_bits: 4,
+            stage2_bits: stage2_bits_cfg,
             ivf_nlist: Some(ivf.nlist),
             ivf_nprobe: Some(spec.nprobe),
             stage2_io_mode: spec.stage2_io.unwrap_or(Stage2IoMode::Auto),
@@ -1058,16 +1696,19 @@ pub fn run_omeans_e2e_bench(
         if spec.cold {
             Stage2Store::drop_page_cache_path(&stage2_path).map_err(|e| e.to_string())?;
         }
-        let stage2 = Stage2Store::open_with_mode(
+        let t_s2_load = Instant::now();
+        let stage2 = Stage2Backend::open(
+            mode,
             &stage2_path,
             spec.stage2_io.unwrap_or(Stage2IoMode::Auto),
             cfg.stage2_auto_mmap_bytes,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
+        let load_ms = base_load_ms + t_s2_load.elapsed().as_secs_f64() * 1000.0;
         if spec.cold {
-            stage2.drop_page_cache().map_err(|e| e.to_string())?;
+            stage2.drop_page_cache()?;
         } else {
-            for i in 0..nq.min(32) {
+            // SKILL.md §2.2: run at least 50 unmeasured warmup queries before timers.
+            for i in 0..nq.min(50) {
                 let q = &queries[i * NOMIC_DIMS..(i + 1) * NOMIC_DIMS];
                 let plan = QueryPlan::from_query_eden(q, NOMIC_DIMS, &eden);
                 let clusters = ivf.select_clusters(q, spec.nprobe);
@@ -1076,6 +1717,8 @@ pub fn run_omeans_e2e_bench(
                 let _ = stage2.rerank_top_k(q, &ids, spec.funnel);
             }
         }
+        let query_ram_mib = (rss_gb() * 1024.0 - rss_before_load_mib).max(0.0);
+        let ram_b_vec = (query_ram_mib * 1024.0 * 1024.0) / n_vectors.max(1) as f64;
 
         let mut plan_ms = 0.0;
         let mut cent_ms = 0.0;
@@ -1084,6 +1727,13 @@ pub fn run_omeans_e2e_bench(
         let mut totals: Vec<f64> = Vec::with_capacity(nq);
         let mut r10 = 0.0;
         let mut r100 = 0.0;
+        let mut sl_cov10 = 0.0;
+        let mut sl_cov100 = 0.0;
+        let mut exact_f16_r10 = 0.0;
+        let mut total_s2_reads = 0usize;
+        let is_pread = stage2.is_parallel_pread();
+        let bpv = stage2.bytes_per_vec();
+
         for i in 0..nq {
             let q = &queries[i * NOMIC_DIMS..(i + 1) * NOMIC_DIMS];
             let self_id = qids[i] as i32;
@@ -1104,13 +1754,28 @@ pub fn run_omeans_e2e_bench(
             s2_ms += t2.elapsed().as_secs_f64() * 1000.0;
             let final_ids: Vec<usize> = reranked.into_iter().map(|(id, _)| id).collect();
             totals.push(t_total.elapsed().as_secs_f64() * 1000.0);
-            r10 += recall_at_k(&final_ids, truth, self_id, 10);
+
+            if is_pread {
+                total_s2_reads += ids.len();
+            }
+            let q_r10 = recall_at_k(&final_ids, truth, self_id, 10);
+            r10 += q_r10;
             r100 += recall_at_k(&final_ids, truth, self_id, 100);
+            sl_cov10 += shortlist_coverage_at_k(&ids, truth, self_id, 10);
+            sl_cov100 += shortlist_coverage_at_k(&ids, truth, self_id, 100);
+            if mode == Stage2BenchMode::Fp16 {
+                exact_f16_r10 += q_r10;
+            } else if let Some(ref cf) = corpus_f16_file {
+                let exact_ids = exact_f16_rerank(cf, q, &ids);
+                exact_f16_r10 += recall_at_k(&exact_ids, truth, self_id, 10);
+            }
         }
         let nqf = nq as f64;
         let mean_total_ms = totals.iter().sum::<f64>() / nqf;
         totals.sort_by(|a, b| a.total_cmp(b));
         let p50_total_ms = totals[nq / 2];
+        let p95_idx = ((nq as f64) * 0.95).floor() as usize;
+        let p95_total_ms = totals[p95_idx.min(nq.saturating_sub(1))];
         let p99_idx = ((nq as f64) * 0.99).floor() as usize;
         let p99_total_ms = totals[p99_idx.min(nq.saturating_sub(1))];
         let qps = if mean_total_ms > 0.0 {
@@ -1118,43 +1783,84 @@ pub fn run_omeans_e2e_bench(
         } else {
             0.0
         };
+        let shortlist_cov_at_10 = sl_cov10 / nqf;
+        let shortlist_cov_at_100 = sl_cov100 / nqf;
+        let exact_f16_rerank_r_at_10 = if mode == Stage2BenchMode::Fp16 || corpus_f16_file.is_some()
+        {
+            Some(exact_f16_r10 / nqf)
+        } else {
+            None
+        };
+        let (reads_per_query, kb_read_per_query) = if is_pread {
+            let rpq = total_s2_reads as f64 / nqf;
+            (Some(rpq), Some(rpq * bpv as f64 / 1024.0))
+        } else {
+            (None, None)
+        };
         out_cells.push(OmeansE2eBenchCell {
             label: spec.label.to_string(),
+            stage2_mode: mode.as_str().to_string(),
             nprobe: spec.nprobe,
             shortlist: spec.shortlist,
             funnel: spec.funnel,
-            stage2_io: spec.stage2_io.map(|m| format!("{m:?}")),
+            stage2_io: Some(stage2.resolved_io_name()),
             cold: spec.cold,
+            load_ms,
+            disk_mib,
+            disk_b_vec,
+            stage2_disk_mib,
+            stage2_b_vec,
+            query_ram_mib,
+            ram_b_vec,
             r_at_10: r10 / nqf,
             r_at_100: r100 / nqf,
+            shortlist_cov_at_10,
+            shortlist_cov_at_100,
+            exact_f16_rerank_r_at_10,
             mean_plan_ms: plan_ms / nqf,
             mean_centroid_ms: cent_ms / nqf,
             mean_scan_ms: scan_ms / nqf,
             mean_stage2_ms: Some(s2_ms / nqf),
             mean_total_ms,
             p50_total_ms,
+            p95_total_ms,
             p99_total_ms,
             qps,
+            reads_per_query,
+            kb_read_per_query,
         });
         eprintln!(
-            "{}  R@10={:.4} R@100={:.4} total_ms={:.3} (p50={:.3} p99={:.3} qps={:.1})",
+            "[{}] {}  R@10={:.4} R@100={:.4} sl_cov@10={:.4} sl_cov@100={:.4} f16_R@10={}  total={:.2}ms (p50={:.2} p95={:.2} p99={:.2} qps={:.1})  ram={:.0}MiB load={:.0}ms",
+            mode.as_str(),
             spec.label,
             r10 / nqf,
             r100 / nqf,
+            shortlist_cov_at_10,
+            shortlist_cov_at_100,
+            exact_f16_rerank_r_at_10
+                .map(|v| format!("{v:.4}"))
+                .unwrap_or_else(|| "n/a".into()),
             mean_total_ms,
             p50_total_ms,
+            p95_total_ms,
             p99_total_ms,
-            qps
+            qps,
+            query_ram_mib,
+            load_ms,
         );
         drop(stage2);
     }
 
+    let meta = build_repro_meta(n_vectors, nq, mode);
     Ok(OmeansE2eBenchReport {
+        meta,
         n_vectors,
         n_queries: nq,
         ivf_nlist: ivf.nlist,
         cells: out_cells,
         build,
+        stage2_encode,
+        ttfq,
     })
 }
 
