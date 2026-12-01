@@ -1,0 +1,31 @@
+{
+  "id": "mrl-default",
+  "description": "Headline configuration when benchmarking mrl-index against FAISS / other vector DBs. Distinct from EngineConfig::default() (product/runtime).",
+  "index": {
+    "layout": "PaxBlock64_v2_fastscan",
+    "prefix_codec": "eden_prod",
+    "strata": "full_64b",
+    "stage2": "residual_4bit",
+    "bytes_per_vec_stage1": 64,
+    "bytes_per_vec_stage2": 386
+  },
+  "query": {
+    "nprobe": 128,
+    "shortlist": 1024,
+    "funnel": 256,
+    "stage2_bits": 4,
+    "stage2_io": "mmap_prefault",
+    "threads": 1,
+    "metric": "canonical_k_recall_at_k"
+  },
+  "scales": {
+    "msmarco_1m": { "nlist": 1024, "clustering": "e-means", "dims": 768, "backbone": "embeddinggemma-2" },
+    "usearchwiki_61m": { "nlist": 16384, "clustering": "o-means", "dims": 768, "backbone": "nomic-embed-text-v1.5" }
+  },
+  "companions": [
+    { "id": "mrl-default-cold", "stage2_io": "parallel_pread", "note": "cold I/O companion; same recall knobs" },
+    { "id": "mrl-stage1", "stage2": false, "note": "ablation only — not the headline DB-compare claim" },
+    { "id": "mrl-default-np64", "nprobe": 64, "note": "sensitivity cell" }
+  ],
+  "rust_source": "src/bench_profile.rs::MRL_DEFAULT"
+}

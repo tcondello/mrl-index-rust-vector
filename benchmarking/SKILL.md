@@ -94,10 +94,42 @@ Use **binary units (`MiB` / `GiB`, `1 MiB = 1,048,576 B`)** consistently across 
 
 ## 4. Standard Engine Configurations
 
-### `mrl-index` (v2 Full-Block FastScan)
+### 4.0 Locked headline: `mrl-default` (pub-compare)
+
+mrl-index is highly configurable. **When comparing against FAISS / kANNolo / other vector DBs, the single default under test is `mrl-default`.** All other cells are ablations or sensitivity sweeps and must be labeled as such.
+
+| Knob | `mrl-default` value | Why |
+| :--- | :--- | :--- |
+| Index layout | PaxBlock64 **v2 FastScan** + **Residual4Bit** Stage-2 | Production two-stage path |
+| Prefix / strata | EDEN-prod @64-d / `full_64b` | Best Stage-1 quality in-tree |
+| `nprobe` | **128** | Best accuracy vs np64 on 61M with small latency cost |
+| `shortlist` | **1024** | Feed Stage-2 enough candidates |
+| `funnel` (`stage2_top_k`) | **256** | ≥100 so R@100 is valid; better R@100 than 128 |
+| Stage-2 bits | **4** | Residual4Bit |
+| I/O (headline) | **warm `MmapPrefault`** | Steady-state query path |
+| Threads | **1T** (`RAYON/OMP/…=1`) | Apples-to-apples latency |
+| Metric | Canonical `k-recall@k` (§2.1) | No `truth[:100]` inflation |
+
+**Scale only changes `nlist`:**
+
+| Dataset | `nlist` | Clustering |
+| :--- | ---: | :--- |
+| MS MARCO 1M | 1024 | e-means |
+| USearchWiki 61.55M | 16384 | o-means |
+
+**Source of truth:** `src/bench_profile.rs` (`MRL_DEFAULT`, `MRL_DEFAULT_1M`) and `benchmarking/default_profile.json`.  
+**Not the same as** `EngineConfig::default()` (product runtime: no IVF, Stage-2 off, `shortlist=256`).
+
+**Allowed companion rows in the same table (must keep `id`):**
+
+| id | Difference from `mrl-default` |
+| :--- | :--- |
+| `mrl-default-cold` | `ParallelPread` cold I/O |
+| `mrl-default-np64` | `nprobe=64` sensitivity |
+| `mrl-stage1` | Stage-2 off (ablation; **not** the DB-compare claim) |
+
+### 4.1 Index layout notes
 - **Layout:** `PaxBlock64` v2 (`4,096 B` / `64 B/vec`, `BLOCK_FLAG_V2_FASTSCAN`) + `Residual4Bit` Stage-2 (`386 B/vec`).
-- **MS MARCO 1M:** `nlist=1024`, `nprobe ∈ {64, 128}`, `sl=1024`, `stage2_top_k ∈ {128, 256}`, warm (`MmapPrefault`) and cold (`ParallelPread`).
-- **USearchWiki 61.55M:** `nlist=16384` (`o-means`), `nprobe ∈ {64, 128}`, `sl ∈ {1024, 2048}`, `funnel=256`, warm (`MmapPrefault`) and cold (`ParallelPread`).
 - **Architecture note:** `scan_block_v2_avx2` targets x86_64 (`AVX2 + FMA + F16C`). On ARM64 (Apple Silicon), it currently runs the portable `scan_block_v2_scalar` fallback — always note the active kernel (`avx2` vs `scalar`) in the report.
 
 ### External Baselines (`FAISS`, `kANNolo`)
@@ -134,8 +166,9 @@ Before quoting numbers from any runner (especially external scripts or older bra
 RUSTFLAGS="-C target-cpu=native" cargo build --release --bin mrl-index
 
 # 1T (full 6,980 queries or --queries 1000)
+# mrl-default @ 1M (see benchmarking/default_profile.json)
 RAYON_NUM_THREADS=1 ./target/release/mrl-index bench-retrieval \
-  --label v2-fastscan-1t \
+  --label mrl-default \
   --data bench_data/msmarco_gemma2_1m_bin \
   --queries 6980 \
   --shortlist 1024 \
@@ -144,13 +177,13 @@ RAYON_NUM_THREADS=1 ./target/release/mrl-index bench-retrieval \
   --ivf-nprobe 128 \
   --ivf-index-dir bench_indexes/ivf_768d_v2_fastscan \
   --stage2-rerank \
-  --stage2-top-k 128 \
+  --stage2-top-k 256 \
   --stage2-bits 4 \
-  --out bench_results/msmarco_1m_v2_1t.json
+  --out bench_results/msmarco_1m_mrl_default_1t.json
 
-# Multi-thread (all cores)
+# Multi-thread (all cores) — same knobs, label threads=MT
 ./target/release/mrl-index bench-retrieval \
-  --label v2-fastscan-mt \
+  --label mrl-default-mt \
   --data bench_data/msmarco_gemma2_1m_bin \
   --queries 6980 \
   --shortlist 1024 \
@@ -159,9 +192,9 @@ RAYON_NUM_THREADS=1 ./target/release/mrl-index bench-retrieval \
   --ivf-nprobe 128 \
   --ivf-index-dir bench_indexes/ivf_768d_v2_fastscan \
   --stage2-rerank \
-  --stage2-top-k 128 \
+  --stage2-top-k 256 \
   --stage2-bits 4 \
-  --out bench_results/msmarco_1m_v2_mt.json
+  --out bench_results/msmarco_1m_mrl_default_mt.json
 ```
 
 ### 6.2 USearchWiki 61.55M (`mrl-index`)

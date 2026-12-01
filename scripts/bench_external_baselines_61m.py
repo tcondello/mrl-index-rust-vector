@@ -6,6 +6,11 @@ Runs against a built `bench_indexes/usearchwiki_e2e_v2` tree:
   - queries.f32 / queries_gt.i32 / query_ids.u64
   - mrl bench_report.json (merged in)
 
+mrl-index headline row is **`mrl-default`** (see
+`benchmarking/default_profile.json` / `src/bench_profile.rs`):
+  Residual4Bit, nprobe=128, shortlist=1024, funnel=256, warm MmapPrefault, 1T.
+Other mrl cells are companions/ablations and must keep their profile id in `label`.
+
 On a ~16 GiB host, FAISS RefineFlat / HNSW32(f32) and kANNolo f16-rerank are
 marked N/A (need tens of GB). We stream f16→f32 batches into IVF-PQ64 /
 IVF-RaBitQ / IVF-PQ64x4fs only.
@@ -220,19 +225,26 @@ def merge_mrl_report(path: Path) -> list[dict[str, Any]]:
         build_s = float(b.get("build_wall_s") or 0) or None
     for c in rep.get("cells", []):
         label = c["label"]
-        if not c.get("mean_stage2_ms"):
-            cfg = f"PaxBlock64 v2 (1st-stage, np{c['nprobe']}, sl{c['shortlist']})"
+        is_default = label.startswith("mrl_default_warm_np128")
+        if not c.get("mean_stage2_ms") and not c.get("stage2_io"):
+            cfg = f"mrl-stage1 (np{c['nprobe']}, sl{c['shortlist']})"
         else:
-            io = c.get("stage2_io") or ""
             cold = "cold pread" if c.get("cold") else "warm"
+            pid = "mrl-default" if is_default else (
+                "mrl-default-cold" if c.get("cold") else "mrl-index"
+            )
+            if "np64" in label:
+                pid = "mrl-default-np64"
             cfg = (
-                f"PaxBlock64 + Residual4Bit (np{c['nprobe']}, sl{c['shortlist']}→{c['funnel']}, {cold})"
+                f"{pid} (np{c['nprobe']}, sl{c['shortlist']}→{c['funnel']}, {cold}, res4)"
             )
         rows.append(
             {
                 "system": "mrl-index",
                 "config": cfg,
-                "ram_mb": round(disk if "Residual" in cfg else disk - (index_dir / "stage2.bin").stat().st_size / (1024 * 1024) if (index_dir / "stage2.bin").exists() else disk, 1),
+                "profile_id": "mrl-default" if is_default else label,
+                "is_pub_compare_default": is_default,
+                "ram_mb": round(disk if "res4" in cfg or "Residual" in cfg else disk - (index_dir / "stage2.bin").stat().st_size / (1024 * 1024) if (index_dir / "stage2.bin").exists() else disk, 1),
                 "disk_mb": round(disk, 1),
                 "build_s": build_s,
                 "r_at_10": c["r_at_10"],

@@ -8,6 +8,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
+pub mod bench_profile;
 pub mod benchmark;
 pub mod block;
 pub mod config;
@@ -36,6 +37,10 @@ pub mod stage2;
 pub mod usearchwiki;
 pub mod usearchwiki_e2e;
 
+pub use bench_profile::{
+    usearchwiki_pub_compare_cells, PubCompareProfile, PubCompareScale, MRL_DEFAULT,
+    MRL_DEFAULT_1M, MRL_DEFAULT_COLD, MRL_STAGE1,
+};
 pub use block::{PaxBlock64, VectorId, BLOCK_BYTES, VECTORS_PER_BLOCK};
 pub use config::{
     EngineConfig, MidCodec, PassageCompression, PrefixCodec, ScanConfig, SlabResidency,

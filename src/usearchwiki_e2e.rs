@@ -973,47 +973,20 @@ pub struct BenchCellSpec {
 }
 
 pub fn default_bench_cells() -> Vec<BenchCellSpec> {
-    // Warm cells force MmapPrefault: Auto would pick ParallelPread for the 22 GiB
-    // Stage-2 file (above the 2 GiB Auto mmap threshold), which is not the Exp06
-    // warm-mmap comparison path.
-    vec![
-        BenchCellSpec {
-            label: "stage1_np128_sl1024",
-            nprobe: 128,
-            shortlist: 1024,
-            funnel: 1024,
-            stage2_io: None,
-            cold: false,
-            stage2: false,
-        },
-        BenchCellSpec {
-            label: "warm_res4_np64_sl1024",
-            nprobe: 64,
-            shortlist: 1024,
-            funnel: 128,
-            stage2_io: Some(Stage2IoMode::MmapPrefault),
-            cold: false,
-            stage2: true,
-        },
-        BenchCellSpec {
-            label: "warm_res4_np128_sl1024",
-            nprobe: 128,
-            shortlist: 1024,
-            funnel: 128,
-            stage2_io: Some(Stage2IoMode::MmapPrefault),
-            cold: false,
-            stage2: true,
-        },
-        BenchCellSpec {
-            label: "cold_pread_res4_np128_sl1024",
-            nprobe: 128,
-            shortlist: 1024,
-            funnel: 128,
-            stage2_io: Some(Stage2IoMode::ParallelPread),
-            cold: true,
-            stage2: true,
-        },
-    ]
+    // Locked pub-compare set from `crate::bench_profile` (see benchmarking/SKILL.md §4).
+    // Headline DB-compare cell: `mrl_default_warm_np128_sl1024` (funnel=256).
+    crate::bench_profile::usearchwiki_pub_compare_cells()
+        .into_iter()
+        .map(|(p, label)| BenchCellSpec {
+            label,
+            nprobe: p.nprobe,
+            shortlist: p.shortlist,
+            funnel: p.funnel,
+            stage2_io: p.stage2.then_some(p.stage2_io()),
+            cold: p.cold,
+            stage2: p.stage2,
+        })
+        .collect()
 }
 
 /// Query bench on a built index (`queries.f32` + `queries_gt.i32`).

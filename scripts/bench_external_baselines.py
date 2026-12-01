@@ -9,8 +9,9 @@ Protocol (apples-to-apples):
     (k_cand ∈ {256,1024}) over IVF-PQ64 and IVF-RaBitQ; HNSW32(f32) upper bound.
   - kANNolo: native RUSTFLAGS build; IVF-PQ64 / IVF-RaBitQ-1b; two-stage RaBitQ+Rerank(f16)
     and HNSW-RaBitQ+Rerank(f16) with k_cand ∈ {256,1024}.
-  - mrl-index: PaxBlock64 1st-stage (sl=1024) and Residual4Bit Stage-2 (sl=1024→128)
-    across nprobe ∈ {32,64,128}; warm MmapPrefault + cold ParallelPread for Stage-2.
+  - mrl-index headline = **mrl-default** (benchmarking/default_profile.json):
+    Residual4Bit, nprobe=128, sl=1024→256, warm MmapPrefault, 1T.
+    Companions: np64 sensitivity, cold pread, stage1 ablation.
 
 Never commits bench_data/ / bench_indexes/ / bench_results/.
 """
@@ -809,10 +810,11 @@ def run_mrl_cells(
             str(json_out),
         ]
         if stage2:
+            # mrl-default funnel=256 (benchmarking/default_profile.json)
             cmd += [
                 "--stage2-rerank",
                 "--stage2-top-k",
-                "128",
+                "256",
                 "--stage2-bits",
                 "4",
                 "--stage2-path",
