@@ -97,7 +97,13 @@ def load_neighbors(path: Path, nq: int, k: int = 100) -> list[list[int]]:
                 continue
             obj = json.loads(line)
             if isinstance(obj, dict):
-                ids = obj.get("neighbors") or obj.get("ids") or obj.get("nn") or []
+                ids = (
+                    obj.get("neighbor_row_ids")
+                    or obj.get("neighbors")
+                    or obj.get("ids")
+                    or obj.get("nn")
+                    or []
+                )
             else:
                 ids = obj
             out.append([int(x) for x in ids[:k]])
