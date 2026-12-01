@@ -362,30 +362,70 @@ pub fn scan_ivf_blocks_with_clusters(
     ivf: &IvfIndex,
     clusters: &[usize],
 ) -> Vec<ScoredHit> {
-    let mut idxs: Vec<usize> = Vec::new();
+    // Preserve closest-centroid-first order so `Shortlist::threshold()` rises
+    // within the first few clusters; deduplicate clusters without sorting blocks.
+    let mut seen = vec![false; ivf.cluster_ranges.len()];
+    let mut idxs: Vec<usize> = Vec::with_capacity(clusters.len() * 24);
     for &c in clusters {
+        if c >= seen.len() || seen[c] {
+            continue;
+        }
+        seen[c] = true;
         let (lo, hi) = ivf.cluster_ranges[c];
         if lo >= hi {
             continue;
         }
         let lo_i = lo as usize;
         let hi_i = (hi as usize).min(blocks.len());
-        for i in lo_i..hi_i {
-            idxs.push(i);
-        }
+        idxs.extend(lo_i..hi_i);
     }
-    idxs.sort_unstable();
-    idxs.dedup();
 
     let mut shortlist = Shortlist::new(cfg.shortlist_cand);
     if idxs.is_empty() {
         return shortlist.into_sorted();
     }
 
+    let n_threads = rayon::current_num_threads();
+    if n_threads <= 1 || idxs.len() <= 64 {
+        for (i, &bi) in idxs.iter().enumerate() {
+            if let Some(&next) = idxs.get(i + 1) {
+                crate::scan::prefetch_block(&blocks[next]);
+            }
+            scan_block(
+                &blocks[bi],
+                bi as u32,
+                plan,
+                cfg,
+                &mut shortlist,
+                (None, None),
+            );
+        }
+        return shortlist.into_sorted();
+    }
+
+    // Warm up `tau` on the closest-centroid blocks before sharding across threads.
+    let warmup = (cfg.shortlist_cand / 32).clamp(16, 64).min(idxs.len());
+    let (head, tail) = idxs.split_at(warmup);
+    for (i, &bi) in head.iter().enumerate() {
+        if let Some(&next) = head.get(i + 1) {
+            crate::scan::prefetch_block(&blocks[next]);
+        }
+        scan_block(
+            &blocks[bi],
+            bi as u32,
+            plan,
+            cfg,
+            &mut shortlist,
+            (None, None),
+        );
+    }
+    if tail.is_empty() {
+        return shortlist.into_sorted();
+    }
+
     let floor_tau = shortlist.threshold();
-    let shards = (rayon::current_num_threads() * 2).max(8);
-    let chunk = idxs.len().div_ceil(shards).max(1);
-    let partials: Vec<Shortlist> = idxs
+    let chunk = tail.len().div_ceil(n_threads).max(1);
+    let partials: Vec<Shortlist> = tail
         .par_chunks(chunk)
         .map(|chunk_idxs| {
             let mut local = Shortlist::with_floor(cfg.shortlist_cand, floor_tau);
@@ -1122,6 +1162,12 @@ pub fn load_ivf_index(dir: impl AsRef<Path>) -> std::io::Result<(Vec<PaxBlock64>
     {
         let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut blocks);
         File::open(dir.join("blocks.bin"))?.read_exact(dst)?;
+    }
+    if blocks.first().is_some_and(|b| !b.is_v2_fastscan()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "legacy v1 PaxBlock64 slab detected (missing BLOCK_FLAG_V2_FASTSCAN); rebuild index for v2 FastScan",
+        ));
     }
     let meta = fs::read_to_string(dir.join("ivf.json"))?;
     let mut ivf: IvfIndex = serde_json::from_str(&meta)

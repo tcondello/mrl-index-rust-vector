@@ -70,10 +70,18 @@ pub struct OmeansE2eBenchCell {
     pub cold: bool,
     pub r_at_10: f64,
     pub r_at_100: f64,
+    #[serde(default)]
+    pub mean_plan_ms: f64,
     pub mean_centroid_ms: f64,
     pub mean_scan_ms: f64,
     pub mean_stage2_ms: Option<f64>,
     pub mean_total_ms: f64,
+    #[serde(default)]
+    pub p50_total_ms: f64,
+    #[serde(default)]
+    pub p99_total_ms: f64,
+    #[serde(default)]
+    pub qps: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -920,21 +928,35 @@ fn pack_ivf_sequential_from_corpus(
     ))
 }
 
+/// Canonical `k-recall@k`: deduplicates and removes `self_id` (and negative sentinels)
+/// from both `truth` and `pred` before slicing `[:k]`.
 fn recall_at_k(pred: &[usize], truth: &[i32], self_id: i32, k: usize) -> f64 {
-    let truths: Vec<i32> = truth
-        .iter()
-        .copied()
-        .filter(|&id| id != self_id && id >= 0)
-        .take(100)
-        .collect();
+    if k == 0 {
+        return 0.0;
+    }
+    let mut truths: Vec<i32> = Vec::with_capacity(k);
+    for &id in truth {
+        if id != self_id && id >= 0 && !truths.contains(&id) {
+            truths.push(id);
+            if truths.len() == k {
+                break;
+            }
+        }
+    }
     if truths.is_empty() {
         return 0.0;
     }
-    let hits = pred
-        .iter()
-        .take(k)
-        .filter(|&&p| truths.contains(&(p as i32)))
-        .count();
+    let mut preds: Vec<i32> = Vec::with_capacity(k);
+    for &p in pred {
+        let pid = p as i32;
+        if pid != self_id && !preds.contains(&pid) {
+            preds.push(pid);
+            if preds.len() == k {
+                break;
+            }
+        }
+    }
+    let hits = preds.iter().filter(|p| truths.contains(p)).count();
     hits as f64 / k.min(truths.len()) as f64
 }
 
@@ -1055,18 +1077,23 @@ pub fn run_omeans_e2e_bench(
             }
         }
 
+        let mut plan_ms = 0.0;
         let mut cent_ms = 0.0;
         let mut scan_ms = 0.0;
         let mut s2_ms = 0.0;
+        let mut totals: Vec<f64> = Vec::with_capacity(nq);
         let mut r10 = 0.0;
         let mut r100 = 0.0;
         for i in 0..nq {
             let q = &queries[i * NOMIC_DIMS..(i + 1) * NOMIC_DIMS];
             let self_id = qids[i] as i32;
             let truth = &gts[i * 100..(i + 1) * 100];
+            let t_total = Instant::now();
             let (clusters, c_ms) = ivf.select_clusters_timed(q, spec.nprobe);
             cent_ms += c_ms;
+            let t_plan = Instant::now();
             let plan = QueryPlan::from_query_eden(q, NOMIC_DIMS, &eden);
+            plan_ms += t_plan.elapsed().as_secs_f64() * 1000.0;
             let t_scan = Instant::now();
             let hits = scan_ivf_blocks_with_clusters(&blocks, &plan, &cfg, &ivf, &clusters);
             scan_ms += t_scan.elapsed().as_secs_f64() * 1000.0;
@@ -1076,10 +1103,21 @@ pub fn run_omeans_e2e_bench(
             let reranked = stage2.rerank_top_k(q, &ids, spec.funnel);
             s2_ms += t2.elapsed().as_secs_f64() * 1000.0;
             let final_ids: Vec<usize> = reranked.into_iter().map(|(id, _)| id).collect();
+            totals.push(t_total.elapsed().as_secs_f64() * 1000.0);
             r10 += recall_at_k(&final_ids, truth, self_id, 10);
             r100 += recall_at_k(&final_ids, truth, self_id, 100);
         }
         let nqf = nq as f64;
+        let mean_total_ms = totals.iter().sum::<f64>() / nqf;
+        totals.sort_by(|a, b| a.total_cmp(b));
+        let p50_total_ms = totals[nq / 2];
+        let p99_idx = ((nq as f64) * 0.99).floor() as usize;
+        let p99_total_ms = totals[p99_idx.min(nq.saturating_sub(1))];
+        let qps = if mean_total_ms > 0.0 {
+            1000.0 / mean_total_ms
+        } else {
+            0.0
+        };
         out_cells.push(OmeansE2eBenchCell {
             label: spec.label.to_string(),
             nprobe: spec.nprobe,
@@ -1089,17 +1127,24 @@ pub fn run_omeans_e2e_bench(
             cold: spec.cold,
             r_at_10: r10 / nqf,
             r_at_100: r100 / nqf,
+            mean_plan_ms: plan_ms / nqf,
             mean_centroid_ms: cent_ms / nqf,
             mean_scan_ms: scan_ms / nqf,
             mean_stage2_ms: Some(s2_ms / nqf),
-            mean_total_ms: (cent_ms + scan_ms + s2_ms) / nqf,
+            mean_total_ms,
+            p50_total_ms,
+            p99_total_ms,
+            qps,
         });
         eprintln!(
-            "{}  R@10={:.4} R@100={:.4} total_ms={:.3}",
+            "{}  R@10={:.4} R@100={:.4} total_ms={:.3} (p50={:.3} p99={:.3} qps={:.1})",
             spec.label,
             r10 / nqf,
             r100 / nqf,
-            (cent_ms + scan_ms + s2_ms) / nqf
+            mean_total_ms,
+            p50_total_ms,
+            p99_total_ms,
+            qps
         );
         drop(stage2);
     }
@@ -1175,4 +1220,30 @@ pub fn write_json_report(path: &Path, report: impl Serialize) -> Result<(), Stri
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recall_at_k_uses_truth_top_k_and_filters_self_id_symmetrically() {
+        // Self-hit id=42 appears at rank 0 of both truth and pred, followed by 10 true neighbors
+        // (1..=10) and 10 lower-ranked neighbors (11..=20).
+        let mut truth: Vec<i32> = vec![42];
+        truth.extend(1..=20);
+
+        // Perfect prediction including self_id at rank 0 must score 1.0 (not 0.9).
+        let mut pred_perfect: Vec<usize> = vec![42];
+        pred_perfect.extend(1..=10);
+        assert!((recall_at_k(&pred_perfect, &truth, 42, 10) - 1.0).abs() < 1e-12);
+
+        // Predictions from truth[10..20] must NOT count toward R@10.
+        let pred_outside_top10: Vec<usize> = (11..=20).collect();
+        assert!((recall_at_k(&pred_outside_top10, &truth, 42, 10) - 0.0).abs() < 1e-12);
+
+        // Duplicate predictions must not inflate recall.
+        let pred_dups: Vec<usize> = vec![1, 1, 1, 2, 2, 99, 99, 99, 99, 99];
+        assert!((recall_at_k(&pred_dups, &truth, 42, 10) - 0.2).abs() < 1e-12);
+    }
 }

@@ -145,6 +145,16 @@ pub struct QueryPlan {
     /// How many dims the AVX2 kernel may accumulate in u8 before widening
     /// (`1..=16`, from `255 / max_lut_entry`).
     pub lut_flush_every: u8,
+    /// Quantized 16-entry LUT per 4-dim RaBitQ group (`32 × 16 = 512 B`, L1-resident).
+    pub rabitq_lut_u8: [[u8; 16]; RABITQ_DIMS / 4],
+    pub rabitq_lut_scale: f32,
+    pub rabitq_lut_bias: f32,
+    pub rabitq_lut_flush_every: u8,
+    /// Quantized 16-entry LUT per 4-dim folded-tail group (`16 × 16 = 256 B`, L1-resident).
+    pub tail_lut_u8: [[u8; 16]; TAIL_FOLD_DIMS / 4],
+    pub tail_lut_scale: f32,
+    pub tail_lut_bias: f32,
+    pub tail_lut_flush_every: u8,
 }
 
 impl QueryPlan {
@@ -336,6 +346,11 @@ impl QueryPlan {
             }
         }
 
+        let (rabitq_lut_u8, rabitq_lut_scale, rabitq_lut_bias, rabitq_lut_flush_every) =
+            build_4dim_quant_lut::<{ RABITQ_DIMS / 4 }>(&rabitq_weights2, 63);
+        let (tail_lut_u8, tail_lut_scale, tail_lut_bias, tail_lut_flush_every) =
+            build_4dim_quant_lut::<{ TAIL_FOLD_DIMS / 4 }>(&tail_fold_weights2, 63);
+
         Self {
             dims,
             prefix_codec,
@@ -367,20 +382,28 @@ impl QueryPlan {
             lut_bias,
             has_quant_lut,
             lut_flush_every,
+            rabitq_lut_u8,
+            rabitq_lut_scale,
+            rabitq_lut_bias,
+            rabitq_lut_flush_every,
+            tail_lut_u8,
+            tail_lut_scale,
+            tail_lut_bias,
+            tail_lut_flush_every,
         }
     }
 }
 
 /// Build a 1 KiB quantized LUT: `round((codebook[level]*weight − bias) / scale)`.
 ///
-/// Full `0..=255` range minimizes affine error. The AVX2 kernel widens u8→u16
-/// every dimension (and also flushes a ≤16-dim u8 partial when entries are small
-/// enough that `16 * max_entry ≤ 255`).
+/// Quantized to `0..=63` so 4 consecutive dims accumulate in `u8` (`4 * 63 = 252 ≤ 255`)
+/// before a single `u8 → u16` widen (4× fewer widenings, <0.1% dot-product RMSE over 64 dims).
 fn build_eden_quant_lut(
     eden_q_rot: &[f32; MRL_PREFIX_DIMS],
     inv_sqrt_d: f32,
     codebook: &[f32; 16],
 ) -> ([[u8; 16]; MRL_PREFIX_DIMS], f32, f32) {
+    const MAX_Q: f32 = 63.0;
     let mut vals = [[0.0f32; 16]; MRL_PREFIX_DIMS];
     let mut min_v = f32::INFINITY;
     let mut max_v = f32::NEG_INFINITY;
@@ -394,16 +417,72 @@ fn build_eden_quant_lut(
         }
     }
     let range = (max_v - min_v).max(1e-12);
-    let scale = range / 255.0;
+    let scale = range / MAX_Q;
     let bias = min_v;
     let mut lut = [[0u8; 16]; MRL_PREFIX_DIMS];
     for d in 0..MRL_PREFIX_DIMS {
         for level in 0..16 {
-            let q = ((vals[d][level] - bias) / scale).round().clamp(0.0, 255.0);
+            let q = ((vals[d][level] - bias) / scale).round().clamp(0.0, MAX_Q);
             lut[d][level] = q as u8;
         }
     }
     (lut, scale, bias)
+}
+
+/// Build `G` quantized 16-entry LUTs for `4 * G` 1-bit weights grouped 4 dims at a time.
+///
+/// Entry `p ∈ 0..16` encodes `Σ_{b=0..4} ((p >> b) & 1) * weights[4*g + b]`.
+fn build_4dim_quant_lut<const G: usize>(
+    weights: &[f32],
+    max_q: u8,
+) -> ([[u8; 16]; G], f32, f32, u8) {
+    debug_assert_eq!(weights.len(), G * 4);
+    let mut vals = [[0.0f32; 16]; G];
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for g in 0..G {
+        let w0 = weights[g * 4];
+        let w1 = weights[g * 4 + 1];
+        let w2 = weights[g * 4 + 2];
+        let w3 = weights[g * 4 + 3];
+        for p in 0..16usize {
+            let mut s = 0.0f32;
+            if p & 1 != 0 {
+                s += w0;
+            }
+            if p & 2 != 0 {
+                s += w1;
+            }
+            if p & 4 != 0 {
+                s += w2;
+            }
+            if p & 8 != 0 {
+                s += w3;
+            }
+            vals[g][p] = s;
+            min_v = min_v.min(s);
+            max_v = max_v.max(s);
+        }
+    }
+    let range = (max_v - min_v).max(1e-12);
+    let scale = range / (max_q as f32);
+    let bias = min_v;
+    let mut lut = [[0u8; 16]; G];
+    let mut actual_max = 0u8;
+    for g in 0..G {
+        for p in 0..16 {
+            let q = ((vals[g][p] - bias) / scale)
+                .round()
+                .clamp(0.0, max_q as f32) as u8;
+            lut[g][p] = q;
+            actual_max = actual_max.max(q);
+        }
+    }
+    let flush_every = match actual_max {
+        0 => 16,
+        m => (255u8 / m).clamp(1, 16),
+    };
+    (lut, scale, bias, flush_every)
 }
 
 /// Optional aggregate counters for diagnosing prune effectiveness.
@@ -457,34 +536,32 @@ pub struct ScoredHit {
 #[derive(Debug, Clone)]
 pub struct Shortlist {
     capacity: usize,
-    heap: Vec<ScoredHit>,
+    flush_at: usize,
+    buf: Vec<ScoredHit>,
+    min_top: f32,
     floor_tau: f32,
 }
 
 impl Shortlist {
     pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            heap: Vec::with_capacity(capacity),
-            floor_tau: f32::NEG_INFINITY,
-        }
+        Self::with_floor(capacity, f32::NEG_INFINITY)
     }
 
     pub fn with_floor(capacity: usize, floor_tau: f32) -> Self {
+        let cap = capacity.max(1);
+        let flush_at = cap.saturating_add(cap.clamp(64, 2048));
         Self {
-            capacity: capacity.max(1),
-            heap: Vec::with_capacity(capacity),
+            capacity: cap,
+            flush_at,
+            buf: Vec::with_capacity(flush_at),
+            min_top: f32::NEG_INFINITY,
             floor_tau,
         }
     }
 
     #[inline]
     pub fn threshold(&self) -> f32 {
-        if self.heap.len() < self.capacity {
-            self.floor_tau
-        } else {
-            self.heap[0].score.max(self.floor_tau)
-        }
+        self.min_top.max(self.floor_tau)
     }
 
     /// Raise the rejection floor (IVF multi-slice / shared-τ probing).
@@ -505,64 +582,49 @@ impl Shortlist {
         if hit.score < self.floor_tau {
             return;
         }
-        if self.heap.len() < self.capacity {
-            self.heap.push(hit);
-            let mut i = self.heap.len() - 1;
-            while i > 0 {
-                let parent = (i - 1) / 2;
-                if self.heap[i].score >= self.heap[parent].score {
-                    break;
-                }
-                self.heap.swap(i, parent);
-                i = parent;
-            }
+        if self.min_top > f32::NEG_INFINITY && hit.score <= self.min_top {
             return;
         }
-        if hit.score > self.heap[0].score {
-            self.heap[0] = hit;
-            self.sift_down(0);
+        self.buf.push(hit);
+        if self.buf.len() >= self.flush_at {
+            self.compact();
         }
     }
 
-    #[inline]
-    fn sift_down(&mut self, mut i: usize) {
-        let n = self.heap.len();
-        loop {
-            let left = 2 * i + 1;
-            let right = left + 1;
-            let mut smallest = i;
-            if left < n && self.heap[left].score < self.heap[smallest].score {
-                smallest = left;
-            }
-            if right < n && self.heap[right].score < self.heap[smallest].score {
-                smallest = right;
-            }
-            if smallest == i {
-                break;
-            }
-            self.heap.swap(i, smallest);
-            i = smallest;
+    #[cold]
+    #[inline(never)]
+    fn compact(&mut self) {
+        if self.buf.len() <= self.capacity {
+            return;
         }
+        let k = self.capacity - 1;
+        self.buf
+            .select_nth_unstable_by(k, |a, b| b.score.total_cmp(&a.score));
+        self.buf.truncate(self.capacity);
+        self.min_top = self.buf[k].score;
     }
 
     pub fn merge(&mut self, other: &Shortlist) {
-        for &hit in &other.heap {
+        for &hit in &other.buf {
             self.push(hit);
         }
     }
 
     pub fn into_sorted(mut self) -> Vec<ScoredHit> {
+        if self.buf.len() > self.capacity {
+            self.compact();
+        }
         // `total_cmp` is NaN-safe (unlike `partial_cmp(...).unwrap()`).
-        self.heap.sort_by(|a, b| b.score.total_cmp(&a.score));
-        self.heap
+        self.buf.sort_by(|a, b| b.score.total_cmp(&a.score));
+        self.buf
     }
 
     pub fn len(&self) -> usize {
-        self.heap.len()
+        self.buf.len().min(self.capacity)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.heap.is_empty()
+        self.buf.is_empty()
     }
 }
 
@@ -649,6 +711,38 @@ pub fn stage_prefix_ip_and_cs_split(ctx: &BlockScanCtx<'_>, state: &mut BlockSca
 /// Portable f32 SWAR Eden / MinMax4 prefix path (reference + non-AVX2 fallback).
 pub fn stage_prefix_ip_and_cs_split_scalar(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
     let use_eden = ctx.plan.prefix_codec == PrefixCodec::EdenProd;
+    if ctx.block.is_v2_fastscan() {
+        let mut acc = [0.0f32; VECTORS_PER_BLOCK];
+        for bank in 0..4 {
+            let bytes = ctx.block.v2_prefix_bank(bank);
+            for local_d in 0..16 {
+                let d = bank * 16 + local_d;
+                let weight = if use_eden {
+                    ctx.plan.eden_q_rot[d] * ctx.plan.eden_inv_sqrt_d
+                } else {
+                    ctx.plan.prefix[d]
+                };
+                if weight == 0.0 {
+                    continue;
+                }
+                let row = &bytes[local_d * 32..(local_d + 1) * 32];
+                for j in 0..32 {
+                    let b = row[j];
+                    let lo = (b & 0x0f) as usize;
+                    let hi = (b >> 4) as usize;
+                    if use_eden {
+                        acc[j] += ctx.plan.eden_codebook[lo] * weight;
+                        acc[j + 32] += ctx.plan.eden_codebook[hi] * weight;
+                    } else {
+                        acc[j] += (lo as f32) * weight;
+                        acc[j + 32] += (hi as f32) * weight;
+                    }
+                }
+            }
+        }
+        finish_prefix_cs_from_code_dots(ctx, state, use_eden, |v| acc[v]);
+        return;
+    }
     let mut acc = [[0.0f32; 8]; 8];
     for d in 0..MRL_PREFIX_DIMS {
         let weight = if use_eden {
@@ -693,18 +787,34 @@ pub fn eden_prefix_code_dots_from_quant_lut(
 ) -> [f32; VECTORS_PER_BLOCK] {
     debug_assert!(plan.has_quant_lut);
     let mut sums = [0u16; VECTORS_PER_BLOCK];
-    for d in 0..MRL_PREFIX_DIMS {
-        let lut = &plan.eden_lut_u8[d];
-        let b0 = block.stratum5_lsb.dim_bits[d];
-        let b1 = block.stratum3_msb2.dim_bits[d];
-        let b2 = block.stratum2_msb1.dim_bits[d];
-        let b3 = block.stratum0_sign.dim_bits[d];
-        for v in 0..VECTORS_PER_BLOCK {
-            let level = (((b0 >> v) & 1)
-                | (((b1 >> v) & 1) << 1)
-                | (((b2 >> v) & 1) << 2)
-                | (((b3 >> v) & 1) << 3)) as usize;
-            sums[v] = sums[v].wrapping_add(u16::from(lut[level]));
+    if block.is_v2_fastscan() {
+        for bank in 0..4 {
+            let bytes = block.v2_prefix_bank(bank);
+            for local_d in 0..16 {
+                let d = bank * 16 + local_d;
+                let lut = &plan.eden_lut_u8[d];
+                let row = &bytes[local_d * 32..(local_d + 1) * 32];
+                for j in 0..32 {
+                    let b = row[j];
+                    sums[j] = sums[j].wrapping_add(u16::from(lut[(b & 0x0f) as usize]));
+                    sums[j + 32] = sums[j + 32].wrapping_add(u16::from(lut[(b >> 4) as usize]));
+                }
+            }
+        }
+    } else {
+        for d in 0..MRL_PREFIX_DIMS {
+            let lut = &plan.eden_lut_u8[d];
+            let b0 = block.stratum5_lsb.dim_bits[d];
+            let b1 = block.stratum3_msb2.dim_bits[d];
+            let b2 = block.stratum2_msb1.dim_bits[d];
+            let b3 = block.stratum0_sign.dim_bits[d];
+            for v in 0..VECTORS_PER_BLOCK {
+                let level = (((b0 >> v) & 1)
+                    | (((b1 >> v) & 1) << 1)
+                    | (((b2 >> v) & 1) << 2)
+                    | (((b3 >> v) & 1) << 3)) as usize;
+                sums[v] = sums[v].wrapping_add(u16::from(lut[level]));
+            }
         }
     }
     let bias_term = plan.lut_bias * (MRL_PREFIX_DIMS as f32);
@@ -778,52 +888,72 @@ unsafe fn stage_prefix_ip_fastscan_avx2(ctx: &BlockScanCtx<'_>, state: &mut Bloc
     ];
     // u8 partials: flush to u16 every `lut_flush_every` dims (≤16).
     let flush_every = plan.lut_flush_every.max(1) as usize;
-    let mut partial = [_mm256_setzero_si256(); 2];
-    let mut dims_in_partial = 0usize;
+    if block.is_v2_fastscan() {
+        for bank in 0..4 {
+            let bank_bytes = block.v2_prefix_bank(bank);
+            let luts = &plan.eden_lut_u8[bank * 16..(bank + 1) * 16];
+            fastscan_nibble_rows_avx2(bank_bytes.as_ptr(), luts, flush_every, &mut acc);
+        }
+    } else {
+        let mut partial = [_mm256_setzero_si256(); 2];
+        let mut dims_in_partial = 0usize;
 
-    for d in 0..MRL_PREFIX_DIMS {
-        let lut128 = _mm_loadu_si128(plan.eden_lut_u8[d].as_ptr() as *const __m128i);
-        let lut256 = _mm256_broadcastsi128_si256(lut128);
+        for d in 0..MRL_PREFIX_DIMS {
+            let lut128 = _mm_loadu_si128(plan.eden_lut_u8[d].as_ptr() as *const __m128i);
+            let lut256 = _mm256_broadcastsi128_si256(lut128);
 
-        let b0 = block.stratum5_lsb.dim_bits[d];
-        let b1 = block.stratum3_msb2.dim_bits[d];
-        let b2 = block.stratum2_msb1.dim_bits[d];
-        let b3 = block.stratum0_sign.dim_bits[d];
+            let b0 = block.stratum5_lsb.dim_bits[d];
+            let b1 = block.stratum3_msb2.dim_bits[d];
+            let b2 = block.stratum2_msb1.dim_bits[d];
+            let b3 = block.stratum0_sign.dim_bits[d];
 
-        // Pack 32+32 codes with BMI2 into registers (no stack bounce), then `vpshufb`.
-        let pack32 = |base: u32| {
-            let c0 = pack_codes8_pdep(
-                (b0 >> base) & 0xff,
-                (b1 >> base) & 0xff,
-                (b2 >> base) & 0xff,
-                (b3 >> base) & 0xff,
-            );
-            let c1 = pack_codes8_pdep(
-                (b0 >> (base + 8)) & 0xff,
-                (b1 >> (base + 8)) & 0xff,
-                (b2 >> (base + 8)) & 0xff,
-                (b3 >> (base + 8)) & 0xff,
-            );
-            let c2 = pack_codes8_pdep(
-                (b0 >> (base + 16)) & 0xff,
-                (b1 >> (base + 16)) & 0xff,
-                (b2 >> (base + 16)) & 0xff,
-                (b3 >> (base + 16)) & 0xff,
-            );
-            let c3 = pack_codes8_pdep(
-                (b0 >> (base + 24)) & 0xff,
-                (b1 >> (base + 24)) & 0xff,
-                (b2 >> (base + 24)) & 0xff,
-                (b3 >> (base + 24)) & 0xff,
-            );
-            _mm256_set_epi64x(c3 as i64, c2 as i64, c1 as i64, c0 as i64)
-        };
-        let looked0 = _mm256_shuffle_epi8(lut256, pack32(0));
-        let looked1 = _mm256_shuffle_epi8(lut256, pack32(32));
-        partial[0] = _mm256_add_epi8(partial[0], looked0);
-        partial[1] = _mm256_add_epi8(partial[1], looked1);
-        dims_in_partial += 1;
-        if dims_in_partial >= flush_every {
+            // Pack 32+32 codes with BMI2 into registers (no stack bounce), then `vpshufb`.
+            let pack32 = |base: u32| {
+                let c0 = pack_codes8_pdep(
+                    (b0 >> base) & 0xff,
+                    (b1 >> base) & 0xff,
+                    (b2 >> base) & 0xff,
+                    (b3 >> base) & 0xff,
+                );
+                let c1 = pack_codes8_pdep(
+                    (b0 >> (base + 8)) & 0xff,
+                    (b1 >> (base + 8)) & 0xff,
+                    (b2 >> (base + 8)) & 0xff,
+                    (b3 >> (base + 8)) & 0xff,
+                );
+                let c2 = pack_codes8_pdep(
+                    (b0 >> (base + 16)) & 0xff,
+                    (b1 >> (base + 16)) & 0xff,
+                    (b2 >> (base + 16)) & 0xff,
+                    (b3 >> (base + 16)) & 0xff,
+                );
+                let c3 = pack_codes8_pdep(
+                    (b0 >> (base + 24)) & 0xff,
+                    (b1 >> (base + 24)) & 0xff,
+                    (b2 >> (base + 24)) & 0xff,
+                    (b3 >> (base + 24)) & 0xff,
+                );
+                _mm256_set_epi64x(c3 as i64, c2 as i64, c1 as i64, c0 as i64)
+            };
+            let looked0 = _mm256_shuffle_epi8(lut256, pack32(0));
+            let looked1 = _mm256_shuffle_epi8(lut256, pack32(32));
+            partial[0] = _mm256_add_epi8(partial[0], looked0);
+            partial[1] = _mm256_add_epi8(partial[1], looked1);
+            dims_in_partial += 1;
+            if dims_in_partial >= flush_every {
+                for half in 0..2 {
+                    let looked = partial[half];
+                    let lo128 = _mm256_castsi256_si128(looked);
+                    let hi128 = _mm256_extracti128_si256::<1>(looked);
+                    let g0 = half * 2;
+                    acc[g0] = _mm256_add_epi16(acc[g0], _mm256_cvtepu8_epi16(lo128));
+                    acc[g0 + 1] = _mm256_add_epi16(acc[g0 + 1], _mm256_cvtepu8_epi16(hi128));
+                    partial[half] = _mm256_setzero_si256();
+                }
+                dims_in_partial = 0;
+            }
+        }
+        if dims_in_partial > 0 {
             for half in 0..2 {
                 let looked = partial[half];
                 let lo128 = _mm256_castsi256_si128(looked);
@@ -831,19 +961,7 @@ unsafe fn stage_prefix_ip_fastscan_avx2(ctx: &BlockScanCtx<'_>, state: &mut Bloc
                 let g0 = half * 2;
                 acc[g0] = _mm256_add_epi16(acc[g0], _mm256_cvtepu8_epi16(lo128));
                 acc[g0 + 1] = _mm256_add_epi16(acc[g0 + 1], _mm256_cvtepu8_epi16(hi128));
-                partial[half] = _mm256_setzero_si256();
             }
-            dims_in_partial = 0;
-        }
-    }
-    if dims_in_partial > 0 {
-        for half in 0..2 {
-            let looked = partial[half];
-            let lo128 = _mm256_castsi256_si128(looked);
-            let hi128 = _mm256_extracti128_si256::<1>(looked);
-            let g0 = half * 2;
-            acc[g0] = _mm256_add_epi16(acc[g0], _mm256_cvtepu8_epi16(lo128));
-            acc[g0 + 1] = _mm256_add_epi16(acc[g0 + 1], _mm256_cvtepu8_epi16(hi128));
         }
     }
 
@@ -1177,6 +1295,415 @@ fn run_default_scan_kernel(
     }
 }
 
+/// Precomputed `sqrt(1 - (flags / 255)^2)` table so `mid_norm` avoids 64 scalar `sqrt()` per block.
+fn rho_cos_table() -> &'static [f32; 256] {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let r = (i as f32) / 255.0;
+            *slot = (1.0 - r * r).max(0.0).sqrt();
+        }
+        t
+    })
+}
+
+/// Score `luts.len()` contiguous 32-byte nibble rows (lo nibble = vecs `0..31`, hi = vecs `32..63`)
+/// via branchless unrolled-by-4 AVX2 `vpshufb` + `vpaddb`, widening to `u16` in-lane via
+/// `vpand`/`vpsrlw` (avoiding Port-5 `vextracti128`/`vpmovzxbw` contention with `vpshufb`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fastscan_nibble_rows_avx2(
+    rows: *const u8,
+    luts: &[[u8; 16]],
+    _flush_every: usize,
+    acc: &mut [std::arch::x86_64::__m256i; 4],
+) {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(luts.len() % 4, 0);
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let mask_00ff = _mm256_set1_epi16(0x00ff);
+    let n_chunks = luts.len() / 4;
+
+    let mut e0 = _mm256_setzero_si256();
+    let mut o0 = _mm256_setzero_si256();
+    let mut e1 = _mm256_setzero_si256();
+    let mut o1 = _mm256_setzero_si256();
+
+    for c in 0..n_chunks {
+        let g0 = c * 4;
+        let packed0 = _mm256_loadu_si256(rows.add(g0 * 32) as *const __m256i);
+        let lut0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+            luts.get_unchecked(g0).as_ptr() as *const __m128i
+        ));
+        let mut p0 = _mm256_shuffle_epi8(lut0, _mm256_and_si256(packed0, mask_0f));
+        let mut p1 = _mm256_shuffle_epi8(
+            lut0,
+            _mm256_and_si256(_mm256_srli_epi16::<4>(packed0), mask_0f),
+        );
+
+        for off in 1..4 {
+            let g = g0 + off;
+            let packed = _mm256_loadu_si256(rows.add(g * 32) as *const __m256i);
+            let lo = _mm256_and_si256(packed, mask_0f);
+            let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), mask_0f);
+            let lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                luts.get_unchecked(g).as_ptr() as *const __m128i,
+            ));
+            p0 = _mm256_add_epi8(p0, _mm256_shuffle_epi8(lut256, lo));
+            p1 = _mm256_add_epi8(p1, _mm256_shuffle_epi8(lut256, hi));
+        }
+
+        e0 = _mm256_add_epi16(e0, _mm256_and_si256(p0, mask_00ff));
+        o0 = _mm256_add_epi16(o0, _mm256_srli_epi16::<8>(p0));
+        e1 = _mm256_add_epi16(e1, _mm256_and_si256(p1, mask_00ff));
+        o1 = _mm256_add_epi16(o1, _mm256_srli_epi16::<8>(p1));
+    }
+
+    let u0_lo = _mm256_unpacklo_epi16(e0, o0);
+    let u0_hi = _mm256_unpackhi_epi16(e0, o0);
+    acc[0] = _mm256_add_epi16(acc[0], _mm256_permute2x128_si256::<0x20>(u0_lo, u0_hi));
+    acc[1] = _mm256_add_epi16(acc[1], _mm256_permute2x128_si256::<0x31>(u0_lo, u0_hi));
+
+    let u1_lo = _mm256_unpacklo_epi16(e1, o1);
+    let u1_hi = _mm256_unpackhi_epi16(e1, o1);
+    acc[2] = _mm256_add_epi16(acc[2], _mm256_permute2x128_si256::<0x20>(u1_lo, u1_hi));
+    acc[3] = _mm256_add_epi16(acc[3], _mm256_permute2x128_si256::<0x31>(u1_lo, u1_hi));
+}
+
+/// Fused v2 Full-Block AVX2 FastScan: Prefix (64 dims) + RaBitQ (32×4 dims) + Tail-fold (16×4 dims),
+/// followed by 8-wide AVX2 FMA + hardware F16C score combination and `movemask` threshold filtering.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+unsafe fn scan_block_v2_avx2(
+    block: &PaxBlock64,
+    block_idx: u32,
+    plan: &QueryPlan,
+    scan: ScanConfig,
+    active: u64,
+    shortlist: &mut Shortlist,
+    stats: Option<&mut ScanStats>,
+) {
+    use std::arch::x86_64::*;
+
+    // 1) Prefix: 4 banks × 16 dims = 64 dims
+    let mut pref_acc = [_mm256_setzero_si256(); 4];
+    for bank in 0..4 {
+        let bank_bytes = block.v2_prefix_bank(bank);
+        let luts = &plan.eden_lut_u8[bank * 16..(bank + 1) * 16];
+        fastscan_nibble_rows_avx2(bank_bytes.as_ptr(), luts, 4, &mut pref_acc);
+    }
+
+    // 2) RaBitQ: 32 groups × 4 dims = 128 dims
+    let include_rabitq = scan.strata_depth.includes_rabitq();
+    let mut rab_acc = [_mm256_setzero_si256(); 4];
+    if include_rabitq {
+        fastscan_nibble_rows_avx2(
+            block.v2_rabitq_bytes().as_ptr(),
+            &plan.rabitq_lut_u8,
+            4,
+            &mut rab_acc,
+        );
+    }
+
+    // 3) Tail-fold: 16 groups × 4 dims = 64 dims
+    let include_tail = scan.strata_depth.includes_tail_fold() && plan.has_tail_fold;
+    let mut tail_acc = [_mm256_setzero_si256(); 4];
+    if include_tail {
+        fastscan_nibble_rows_avx2(
+            block.v2_tail_bytes().as_ptr(),
+            &plan.tail_lut_u8,
+            4,
+            &mut tail_acc,
+        );
+    }
+
+    // 4) 8-wide AVX2 FMA + hardware F16C score combination + movemask threshold filter.
+    let v_eden_mean = _mm256_set1_ps(plan.eden_mean_ip);
+    let v_pref_scale = _mm256_set1_ps(plan.lut_scale);
+    let v_pref_bias = _mm256_set1_ps(plan.lut_bias * (MRL_PREFIX_DIMS as f32));
+    let v_rab_scale = _mm256_set1_ps(plan.rabitq_lut_scale);
+    let v_rab_bias =
+        _mm256_set1_ps(plan.rabitq_base + plan.rabitq_lut_bias * ((RABITQ_DIMS / 4) as f32));
+    let v_tail_scale = _mm256_set1_ps(plan.tail_lut_scale);
+    let v_tail_bias =
+        _mm256_set1_ps(plan.tail_fold_base + plan.tail_lut_bias * ((TAIL_FOLD_DIMS / 4) as f32));
+    let v_w_s4 = _mm256_set1_ps(scan.stratum4_weight);
+    let v_zero = _mm256_setzero_ps();
+    let v_eps = _mm256_set1_ps(1e-6);
+    let v_inv255 = _mm256_set1_ps(1.0 / 255.0);
+    let cos_tbl = rho_cos_table();
+
+    let mut tau = shortlist.threshold();
+    let mut v_tau = _mm256_set1_ps(tau);
+    let mut pushed = 0u64;
+
+    for g in 0..8usize {
+        let active_byte = ((active >> (g * 8)) & 0xff) as u32;
+        if active_byte == 0 {
+            continue;
+        }
+        let base = g * 8;
+        let acc_idx = g >> 1;
+        let hi_half = (g & 1) != 0;
+
+        let pref_128 = if hi_half {
+            _mm256_extracti128_si256::<1>(pref_acc[acc_idx])
+        } else {
+            _mm256_castsi256_si128(pref_acc[acc_idx])
+        };
+        let v_pref_sum = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(pref_128));
+
+        let mut sc_f16 = [0u16; 8];
+        let mut tn_f16 = [0u16; 8];
+        let mut rho_f = [0.0f32; 8];
+        let mut cos_f = [0.0f32; 8];
+        for lane in 0..8 {
+            let m = block.meta[base + lane];
+            sc_f16[lane] = m.scale;
+            tn_f16[lane] = m.tail_norm;
+            let f = m.flags;
+            rho_f[lane] = f as f32;
+            cos_f[lane] = *cos_tbl.get_unchecked(f as usize);
+        }
+
+        let v_scale = _mm256_cvtph_ps(_mm_loadu_si128(sc_f16.as_ptr() as *const __m128i));
+        let v_code_dot = _mm256_fmadd_ps(v_pref_scale, v_pref_sum, v_pref_bias);
+        let v_prefix_ip = _mm256_fmadd_ps(v_scale, v_code_dot, v_eden_mean);
+        let mut v_score = v_prefix_ip;
+
+        if include_rabitq || include_tail {
+            let v_tn = _mm256_max_ps(
+                _mm256_cvtph_ps(_mm_loadu_si128(tn_f16.as_ptr() as *const __m128i)),
+                v_zero,
+            );
+            if include_rabitq {
+                let rab_128 = if hi_half {
+                    _mm256_extracti128_si256::<1>(rab_acc[acc_idx])
+                } else {
+                    _mm256_castsi256_si128(rab_acc[acc_idx])
+                };
+                let v_rab_sum = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(rab_128));
+                let v_s1_dot = _mm256_fmadd_ps(v_rab_scale, v_rab_sum, v_rab_bias);
+                let v_mid_n =
+                    _mm256_max_ps(_mm256_mul_ps(v_tn, _mm256_loadu_ps(cos_f.as_ptr())), v_eps);
+                v_score = _mm256_fmadd_ps(v_s1_dot, v_mid_n, v_score);
+            }
+            if include_tail {
+                let tail_128 = if hi_half {
+                    _mm256_extracti128_si256::<1>(tail_acc[acc_idx])
+                } else {
+                    _mm256_castsi256_si128(tail_acc[acc_idx])
+                };
+                let v_tail_sum = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(tail_128));
+                let v_s4_dot = _mm256_fmadd_ps(v_tail_scale, v_tail_sum, v_tail_bias);
+                let v_rho = _mm256_mul_ps(_mm256_loadu_ps(rho_f.as_ptr()), v_inv255);
+                let v_high_n = _mm256_max_ps(_mm256_mul_ps(v_tn, v_rho), v_eps);
+                let v_tail_w = _mm256_mul_ps(v_high_n, v_w_s4);
+                v_score = _mm256_fmadd_ps(v_s4_dot, v_tail_w, v_score);
+            }
+        }
+
+        let cmp = _mm256_cmp_ps::<_CMP_GT_OQ>(v_score, v_tau);
+        let mut mask = (_mm256_movemask_ps(cmp) as u32) & active_byte;
+        if mask != 0 {
+            let mut scores_arr = [0.0f32; 8];
+            let mut pref_arr = [0.0f32; 8];
+            _mm256_storeu_ps(scores_arr.as_mut_ptr(), v_score);
+            _mm256_storeu_ps(pref_arr.as_mut_ptr(), v_prefix_ip);
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let sc = scores_arr[lane];
+                if sc > tau {
+                    shortlist.push(ScoredHit {
+                        id: VectorId::new(block_idx, (base + lane) as u16),
+                        score: sc,
+                        prefix_ip: pref_arr[lane],
+                    });
+                    tau = shortlist.threshold();
+                    v_tau = _mm256_set1_ps(tau);
+                    pushed += 1;
+                }
+            }
+        }
+    }
+
+    if let Some(s) = stats {
+        let n_active = active.count_ones() as u64;
+        s.after_prefix += n_active;
+        s.after_s1 += n_active;
+        s.after_s4_budget += n_active;
+        s.pushed += pushed;
+    }
+}
+
+/// Portable scalar v2 Full-Block FastScan (used on non-AVX2 targets, MinMax4, and ablation modes).
+fn scan_block_v2_scalar(
+    block: &PaxBlock64,
+    block_idx: u32,
+    plan: &QueryPlan,
+    scan: ScanConfig,
+    active: u64,
+    shortlist: &mut Shortlist,
+    stats: Option<&mut ScanStats>,
+) {
+    let use_eden = plan.prefix_codec == PrefixCodec::EdenProd;
+    let mut pref_code_dots = [0.0f32; VECTORS_PER_BLOCK];
+    if use_eden && plan.has_quant_lut {
+        pref_code_dots = eden_prefix_code_dots_from_quant_lut(block, plan);
+    } else {
+        for bank in 0..4 {
+            let bytes = block.v2_prefix_bank(bank);
+            for local_d in 0..16 {
+                let d = bank * 16 + local_d;
+                let w = if use_eden {
+                    plan.eden_q_rot[d] * plan.eden_inv_sqrt_d
+                } else {
+                    plan.prefix[d]
+                };
+                if w == 0.0 {
+                    continue;
+                }
+                let row = &bytes[local_d * 32..(local_d + 1) * 32];
+                for j in 0..32 {
+                    let b = row[j];
+                    let lo = (b & 0x0f) as usize;
+                    let hi = (b >> 4) as usize;
+                    if use_eden {
+                        pref_code_dots[j] += plan.eden_codebook[lo] * w;
+                        pref_code_dots[j + 32] += plan.eden_codebook[hi] * w;
+                    } else {
+                        pref_code_dots[j] += (lo as f32) * w;
+                        pref_code_dots[j + 32] += (hi as f32) * w;
+                    }
+                }
+            }
+        }
+    }
+
+    let include_rabitq = scan.strata_depth.includes_rabitq();
+    let mut rab_dots = [0.0f32; VECTORS_PER_BLOCK];
+    if include_rabitq {
+        #[cfg(feature = "ablation")]
+        let use_eden_mid = plan.mid_codec == MidCodec::EdenB1;
+        #[cfg(not(feature = "ablation"))]
+        let use_eden_mid = false;
+
+        let rbytes = block.v2_rabitq_bytes();
+        if use_eden_mid {
+            rab_dots.fill(plan.eden_mid_base);
+            for g in 0..(RABITQ_DIMS / 4) {
+                let row = &rbytes[g * 32..(g + 1) * 32];
+                let d0 = g * 4;
+                for j in 0..32 {
+                    let b = row[j];
+                    let lo = b & 0x0f;
+                    let hi = b >> 4;
+                    for bit in 0..4 {
+                        let w = plan.eden_mid_deltas[d0 + bit];
+                        if lo & (1 << bit) != 0 {
+                            rab_dots[j] += w;
+                        }
+                        if hi & (1 << bit) != 0 {
+                            rab_dots[j + 32] += w;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut sums = [0u16; VECTORS_PER_BLOCK];
+            for g in 0..(RABITQ_DIMS / 4) {
+                let lut = &plan.rabitq_lut_u8[g];
+                let row = &rbytes[g * 32..(g + 1) * 32];
+                for j in 0..32 {
+                    let b = row[j];
+                    sums[j] = sums[j].wrapping_add(u16::from(lut[(b & 0x0f) as usize]));
+                    sums[j + 32] = sums[j + 32].wrapping_add(u16::from(lut[(b >> 4) as usize]));
+                }
+            }
+            let bias = plan.rabitq_base + plan.rabitq_lut_bias * ((RABITQ_DIMS / 4) as f32);
+            for v in 0..VECTORS_PER_BLOCK {
+                rab_dots[v] = plan.rabitq_lut_scale * (sums[v] as f32) + bias;
+            }
+        }
+    }
+
+    let include_tail = scan.strata_depth.includes_tail_fold() && plan.has_tail_fold;
+    let mut tail_dots = [0.0f32; VECTORS_PER_BLOCK];
+    if include_tail {
+        let tbytes = block.v2_tail_bytes();
+        let mut sums = [0u16; VECTORS_PER_BLOCK];
+        for g in 0..(TAIL_FOLD_DIMS / 4) {
+            let lut = &plan.tail_lut_u8[g];
+            let row = &tbytes[g * 32..(g + 1) * 32];
+            for j in 0..32 {
+                let b = row[j];
+                sums[j] = sums[j].wrapping_add(u16::from(lut[(b & 0x0f) as usize]));
+                sums[j + 32] = sums[j + 32].wrapping_add(u16::from(lut[(b >> 4) as usize]));
+            }
+        }
+        let bias = plan.tail_fold_base + plan.tail_lut_bias * ((TAIL_FOLD_DIMS / 4) as f32);
+        for v in 0..VECTORS_PER_BLOCK {
+            tail_dots[v] = plan.tail_lut_scale * (sums[v] as f32) + bias;
+        }
+    }
+
+    #[cfg(feature = "ablation")]
+    let use_eden_mid = plan.mid_codec == MidCodec::EdenB1;
+    #[cfg(not(feature = "ablation"))]
+    let use_eden_mid = false;
+
+    let w_s4 = scan.stratum4_weight;
+    let mut tau = shortlist.threshold();
+    let mut pushed = 0u64;
+    let mut bits = active;
+    while bits != 0 {
+        let v = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+
+        let meta = block.meta[v];
+        let prefix_ip = if use_eden {
+            plan.eden_mean_ip + meta.scale_f32() * pref_code_dots[v]
+        } else {
+            pref_code_dots[v] * meta.scale_f32() + meta.offset_f32() * plan.prefix_sum
+        };
+        let mut score = prefix_ip;
+
+        if include_rabitq {
+            if use_eden_mid {
+                score += plan.eden_mid_mean_ip + meta.offset_f32() * rab_dots[v];
+            } else {
+                score += rab_dots[v] * meta.mid_norm_f32().max(1e-6);
+            }
+        }
+        if include_tail {
+            score += tail_dots[v] * meta.high_tail_norm_f32().max(1e-6) * w_s4;
+        }
+
+        if score > tau {
+            shortlist.push(ScoredHit {
+                id: VectorId::new(block_idx, v as u16),
+                score,
+                prefix_ip,
+            });
+            tau = shortlist.threshold();
+            pushed += 1;
+        }
+    }
+
+    if let Some(s) = stats {
+        let n_active = active.count_ones() as u64;
+        s.after_prefix += n_active;
+        s.after_s1 += n_active;
+        s.after_s4_budget += n_active;
+        s.pushed += pushed;
+    }
+}
+
 /// Scan one PaxBlock64; push survivors into `shortlist`.
 pub fn scan_block(
     block: &PaxBlock64,
@@ -1225,15 +1752,6 @@ pub fn scan_block_stats(
         s.active_vecs += active.count_ones() as u64;
     }
 
-    let mut state = BlockScanState::new(active);
-    let ctx = BlockScanCtx {
-        block,
-        plan,
-        scan,
-        tau,
-        alpha,
-    };
-
     if !scan.strata_depth.includes_prefix_4bit() {
         // L0 ablation: MSB/sign plane only. EdenProd must not use MinMax affine.
         let use_eden = plan.prefix_codec == PrefixCodec::EdenProd;
@@ -1242,14 +1760,39 @@ pub fn scan_block_stats(
         } else {
             [0.0f32; VECTORS_PER_BLOCK]
         };
-        for d in 0..MRL_PREFIX_DIMS {
-            let w = if use_eden {
-                plan.eden_l0_weights[d]
-            } else {
-                plan.bit_weight_msb[d]
-            };
-            accum_plane(block.stratum0_sign.dim_bits[d], active, w, &mut code_dot);
+        if block.is_v2_fastscan() {
+            for bank in 0..4 {
+                let bytes = block.v2_prefix_bank(bank);
+                for local_d in 0..16 {
+                    let d = bank * 16 + local_d;
+                    let w = if use_eden {
+                        plan.eden_l0_weights[d]
+                    } else {
+                        plan.bit_weight_msb[d]
+                    };
+                    let row = &bytes[local_d * 32..(local_d + 1) * 32];
+                    for j in 0..32 {
+                        let b = row[j];
+                        if (active & (1u64 << j)) != 0 && (b & 0x08) != 0 {
+                            code_dot[j] += w;
+                        }
+                        if (active & (1u64 << (j + 32))) != 0 && (b & 0x80) != 0 {
+                            code_dot[j + 32] += w;
+                        }
+                    }
+                }
+            }
+        } else {
+            for d in 0..MRL_PREFIX_DIMS {
+                let w = if use_eden {
+                    plan.eden_l0_weights[d]
+                } else {
+                    plan.bit_weight_msb[d]
+                };
+                accum_plane(block.stratum0_sign.dim_bits[d], active, w, &mut code_dot);
+            }
         }
+        let mut state = BlockScanState::new(active);
         let mut survivors = 0u64;
         for v in 0..VECTORS_PER_BLOCK {
             let bit = 1u64 << v;
@@ -1290,6 +1833,33 @@ pub fn scan_block_stats(
         return;
     }
 
+    if block.is_v2_fastscan() {
+        #[cfg(target_arch = "x86_64")]
+        if plan.prefix_codec == PrefixCodec::EdenProd
+            && plan.has_quant_lut
+            && plan.mid_codec == MidCodec::Rabitq
+            && !force_scalar_prefix()
+            && avx2_prefix_fastscan_available()
+            && is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: gated by `is_x86_feature_detected!("avx2")` + `f16c` + `fma`.
+            unsafe {
+                scan_block_v2_avx2(block, block_idx, plan, scan, active, shortlist, stats);
+            }
+            return;
+        }
+        scan_block_v2_scalar(block, block_idx, plan, scan, active, shortlist, stats);
+        return;
+    }
+
+    let mut state = BlockScanState::new(active);
+    let ctx = BlockScanCtx {
+        block,
+        plan,
+        scan,
+        tau,
+        alpha,
+    };
     run_default_scan_kernel(&ctx, &mut state, &mut stats);
     if state.survivors != 0 {
         if let Some(s) = stats {
@@ -1709,5 +2279,82 @@ mod tests {
             max_err <= tol,
             "max |lut−f32| code_dot err {max_err} exceeds tol {tol} (scale={max_lut_scale})"
         );
+    }
+
+    #[test]
+    fn v2_full_fastscan_avx2_matches_scalar() {
+        use crate::block::source;
+        use crate::eden::EdenFit;
+        use crate::quantize::encode_block_with_fit;
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+
+        let dims = 768usize;
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5632_FA57);
+        let mut corpus = Vec::new();
+        for _ in 0..128 {
+            let mut v: Vec<f32> = (0..dims)
+                .map(|d| rng.gen_range(-1.0f32..1.0) / (1.0 + 0.01 * d as f32).sqrt())
+                .collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+            for x in &mut v {
+                *x /= norm;
+            }
+            corpus.push(v);
+        }
+        let fit = EdenFit::fit_prefix(corpus.iter(), 4, 1);
+        let refs0: Vec<&[f32]> = corpus[..64].iter().map(Vec::as_slice).collect();
+        let refs1: Vec<&[f32]> = corpus[64..128].iter().map(Vec::as_slice).collect();
+        let ts = [1u32; 64];
+        let src = [source::DOC; 64];
+        let blocks = [
+            encode_block_with_fit(&refs0, &ts, &src, dims, Some(&fit)),
+            encode_block_with_fit(&refs1, &ts, &src, dims, Some(&fit)),
+        ];
+        assert!(blocks[0].is_v2_fastscan());
+
+        let cfg = EngineConfig {
+            embed_dims: dims,
+            shortlist_cand: 128,
+            strata_depth: StrataDepth::Full64b,
+            prefix_codec: PrefixCodec::EdenProd,
+            temporal_filter_enable: false,
+            ..EngineConfig::default()
+        };
+
+        for qi in 0..4 {
+            let plan = QueryPlan::from_query_eden(&corpus[qi], dims, &fit);
+
+            set_force_scalar_prefix_scan(true);
+            let mut sl_scalar = Shortlist::new(128);
+            for (bi, b) in blocks.iter().enumerate() {
+                scan_block(b, bi as u32, &plan, &cfg, &mut sl_scalar, (None, None));
+            }
+            set_force_scalar_prefix_scan(false);
+
+            let mut sl_avx = Shortlist::new(128);
+            for (bi, b) in blocks.iter().enumerate() {
+                scan_block(b, bi as u32, &plan, &cfg, &mut sl_avx, (None, None));
+            }
+
+            let hs = sl_scalar.into_sorted();
+            let ha = sl_avx.into_sorted();
+            assert_eq!(hs.len(), ha.len());
+            for (a, b) in ha.iter().zip(hs.iter()) {
+                assert_eq!(a.id, b.id, "qi={qi} id mismatch");
+                assert!(
+                    (a.score - b.score).abs() < 1e-5 * (1.0 + b.score.abs()),
+                    "qi={qi} score mismatch: avx={} scalar={}",
+                    a.score,
+                    b.score
+                );
+                assert!(
+                    (a.prefix_ip - b.prefix_ip).abs() < 1e-5 * (1.0 + b.prefix_ip.abs()),
+                    "qi={qi} prefix_ip mismatch: avx={} scalar={}",
+                    a.prefix_ip,
+                    b.prefix_ip
+                );
+            }
+        }
     }
 }

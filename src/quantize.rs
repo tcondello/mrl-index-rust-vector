@@ -3,7 +3,7 @@
 //! Optional EDEN-prod prefix via [`encode_block_with_fit`] / [`quantize_vector_eden`].
 
 use crate::block::{
-    Bitplane64, PaxBlock64, RabitqPlane, VectorMeta, MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_DIMS,
+    PaxBlock64, VectorMeta, BLOCK_FLAG_V2_FASTSCAN, MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_DIMS,
     TAIL_START, VECTORS_PER_BLOCK,
 };
 use crate::eden::{encode_slice, EdenFit};
@@ -75,9 +75,9 @@ pub fn encode_block_with_fits(
             None => quantize_vector(vec),
         };
         block.meta[i] = meta;
-        write_4bit_planes(&mut block, i, &bits4);
-        write_rabitq_plane(&mut block.stratum1_rabitq, i, &rabitq);
-        write_tail_fold_plane(&mut block.stratum4_mid, i, &fold_bits);
+        write_4bit_nibbles_v2(&mut block, i, &bits4);
+        write_rabitq_nibbles_v2(&mut block, i, &rabitq);
+        write_tail_fold_nibbles_v2(&mut block, i, &fold_bits);
     }
 
     // Unused slots are tombstoned so scans skip them.
@@ -90,6 +90,7 @@ pub fn encode_block_with_fits(
     block.header.min_timestamp = if n == 0 { 0 } else { min_ts };
     block.header.max_timestamp = max_ts;
     block.header.source_mask = source_mask;
+    block.header.block_flags |= BLOCK_FLAG_V2_FASTSCAN;
     block.header.tombstone_mask = tomb;
     block.recompute_crc();
     block
@@ -162,9 +163,9 @@ pub fn encode_block_from_augmented(
         let flags = VectorMeta::pack_rho_flags(high_norm, rest_norm);
 
         block.meta[i] = VectorMeta::from_f32(scale, offset, rest_norm, flags);
-        write_4bit_planes(&mut block, i, &bits4);
-        write_rabitq_plane(&mut block.stratum1_rabitq, i, &rabitq);
-        write_tail_fold_plane(&mut block.stratum4_mid, i, &fold_bits);
+        write_4bit_nibbles_v2(&mut block, i, &bits4);
+        write_rabitq_nibbles_v2(&mut block, i, &rabitq);
+        write_tail_fold_nibbles_v2(&mut block, i, &fold_bits);
     }
 
     let mut tomb = 0u64;
@@ -176,6 +177,7 @@ pub fn encode_block_from_augmented(
     block.header.min_timestamp = if n == 0 { 0 } else { min_ts };
     block.header.max_timestamp = max_ts;
     block.header.source_mask = source_mask;
+    block.header.block_flags |= BLOCK_FLAG_V2_FASTSCAN;
     block.header.tombstone_mask = tomb;
     block.recompute_crc();
     block
@@ -294,41 +296,41 @@ pub fn quantize_vector_eden_dual(
     (meta, bits4, rabitq, fold_bits)
 }
 
-fn write_4bit_planes(block: &mut PaxBlock64, slot: usize, bits4: &[u8; MRL_PREFIX_DIMS]) {
-    let mask = 1u64 << slot;
+fn write_4bit_nibbles_v2(block: &mut PaxBlock64, slot: usize, bits4: &[u8; MRL_PREFIX_DIMS]) {
+    let lane = slot & 31;
+    let shift = if slot < 32 { 0 } else { 4 };
     for d in 0..MRL_PREFIX_DIMS {
-        let q = bits4[d];
-        // bit3 = MSB / sign-analogue in unsigned 4-bit grid
-        if q & 0b1000 != 0 {
-            block.stratum0_sign.dim_bits[d] |= mask;
-        }
-        if q & 0b0100 != 0 {
-            block.stratum2_msb1.dim_bits[d] |= mask;
-        }
-        if q & 0b0010 != 0 {
-            block.stratum3_msb2.dim_bits[d] |= mask;
-        }
-        if q & 0b0001 != 0 {
-            block.stratum5_lsb.dim_bits[d] |= mask;
-        }
+        let bank = d >> 4;
+        let row_off = (d & 15) * 32;
+        block.v2_prefix_bank_mut(bank)[row_off + lane] |= (bits4[d] & 0x0f) << shift;
     }
 }
 
-fn write_rabitq_plane(plane: &mut RabitqPlane, slot: usize, bits: &[u8; RABITQ_DIMS]) {
-    let mask = 1u64 << slot;
-    for d in 0..RABITQ_DIMS {
-        if bits[d] != 0 {
-            plane.dim_bits[d] |= mask;
-        }
+fn write_rabitq_nibbles_v2(block: &mut PaxBlock64, slot: usize, bits: &[u8; RABITQ_DIMS]) {
+    let lane = slot & 31;
+    let shift = if slot < 32 { 0 } else { 4 };
+    let dst = block.v2_rabitq_bytes_mut();
+    for g in 0..(RABITQ_DIMS / 4) {
+        let base = g * 4;
+        let nib = (bits[base] & 1)
+            | ((bits[base + 1] & 1) << 1)
+            | ((bits[base + 2] & 1) << 2)
+            | ((bits[base + 3] & 1) << 3);
+        dst[g * 32 + lane] |= nib << shift;
     }
 }
 
-fn write_tail_fold_plane(plane: &mut Bitplane64, slot: usize, bits: &[u8; TAIL_FOLD_DIMS]) {
-    let mask = 1u64 << slot;
-    for d in 0..TAIL_FOLD_DIMS {
-        if bits[d] != 0 {
-            plane.dim_bits[d] |= mask;
-        }
+fn write_tail_fold_nibbles_v2(block: &mut PaxBlock64, slot: usize, bits: &[u8; TAIL_FOLD_DIMS]) {
+    let lane = slot & 31;
+    let shift = if slot < 32 { 0 } else { 4 };
+    let dst = block.v2_tail_bytes_mut();
+    for g in 0..(TAIL_FOLD_DIMS / 4) {
+        let base = g * 4;
+        let nib = (bits[base] & 1)
+            | ((bits[base + 1] & 1) << 1)
+            | ((bits[base + 2] & 1) << 2)
+            | ((bits[base + 3] & 1) << 3);
+        dst[g * 32 + lane] |= nib << shift;
     }
 }
 
@@ -343,10 +345,20 @@ pub fn dequantize_prefix(meta: VectorMeta, bits4: [u8; MRL_PREFIX_DIMS]) -> [f32
     out
 }
 
-/// Extract 4-bit codes for one slot from a block (test helper).
+/// Extract 4-bit codes for one slot from a block (supports both v2 nibbles and legacy v1).
 pub fn extract_bits4(block: &PaxBlock64, slot: usize) -> [u8; MRL_PREFIX_DIMS] {
-    let mask = 1u64 << slot;
     let mut bits4 = [0u8; MRL_PREFIX_DIMS];
+    if block.is_v2_fastscan() {
+        let lane = slot & 31;
+        let shift = if slot < 32 { 0 } else { 4 };
+        for d in 0..MRL_PREFIX_DIMS {
+            let bank = d >> 4;
+            let row_off = (d & 15) * 32;
+            bits4[d] = (block.v2_prefix_bank(bank)[row_off + lane] >> shift) & 0x0f;
+        }
+        return bits4;
+    }
+    let mask = 1u64 << slot;
     for d in 0..MRL_PREFIX_DIMS {
         let mut q = 0u8;
         if block.stratum0_sign.dim_bits[d] & mask != 0 {
@@ -417,11 +429,11 @@ mod tests {
         assert!((mid * mid + high * high - rest * rest).abs() < 1e-3);
 
         // stratum4 should have a mix of 0/1 bits (not all-zero for random-ish input).
+        let tail = block.v2_tail_bytes();
         let mut ones = 0u32;
-        for d in 0..TAIL_FOLD_DIMS {
-            if block.stratum4_mid.dim_bits[d] & 1 != 0 {
-                ones += 1;
-            }
+        for g in 0..(TAIL_FOLD_DIMS / 4) {
+            let nib = tail[g * 32] & 0x0f;
+            ones += nib.count_ones();
         }
         assert!(ones > 5 && ones < 60, "unexpected stratum4 popcount {ones}");
     }
