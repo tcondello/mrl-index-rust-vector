@@ -127,19 +127,20 @@ def iter_f16_batches(corpus: Path, n: int, batch: int):
 
 
 def train_sample(corpus: Path, n: int, sample_n: int, seed: int = 42) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    # Systematic stride sample for speed/IO locality.
-    stride = max(n // sample_n, 1)
+    """Prefix sample from the start of corpus.f16 (fast; one sequential read)."""
+    del seed  # kept for API stability with callers
+    sample_n = min(sample_n, n)
+    print(f"train sample prefix n={sample_n} …", flush=True)
     out = np.empty((sample_n, DIMS), dtype=np.float32)
     got = 0
     with corpus.open("rb") as f:
-        for i in range(sample_n):
-            row = min(i * stride, n - 1)
-            f.seek(row * VEC_BYTES)
-            raw = f.read(VEC_BYTES)
-            out[got] = np.frombuffer(raw, dtype="<f2").astype(np.float32)
-            got += 1
-    print(f"train sample {got} (stride={stride})", flush=True)
+        while got < sample_n:
+            take = min(8192, sample_n - got)
+            raw = f.read(take * VEC_BYTES)
+            xb = np.frombuffer(raw, dtype="<f2").reshape(take, DIMS).astype(np.float32)
+            out[got : got + take] = xb
+            got += take
+    print(f"train sample ready ({got})", flush=True)
     return out
 
 
