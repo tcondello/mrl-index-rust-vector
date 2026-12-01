@@ -645,7 +645,7 @@ fn prefault_mmap(mmap: &Mmap) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn fadvise_dontneed(file: &File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     // POSIX_FADV_DONTNEED = 4 on Linux.
@@ -657,7 +657,13 @@ fn fadvise_dontneed(file: &File) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
+fn fadvise_dontneed(_file: &File) -> std::io::Result<()> {
+    // macOS / BSD do not export posix_fadvise(2).
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 unsafe fn libc_posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32 {
     // Avoid adding a libc crate dep: declare the symbol we need.
     extern "C" {
