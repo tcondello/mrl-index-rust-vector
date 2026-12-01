@@ -110,14 +110,32 @@ def load_neighbors(path: Path, nq: int, k: int = 100) -> list[list[int]]:
     return out
 
 
-def recall_at(truth: list[int], pred: list[int], k: int) -> float:
-    if not truth:
-        return 1.0
-    t = set(truth[:k])
-    if not t:
-        return 1.0
-    hit = sum(1 for p in pred[:k] if p in t)
-    return hit / min(len(t), k)
+def recall_at(truth: list[int], pred: list[int], k: int, self_id: int | None = None) -> float:
+    """Canonical k-recall@k: truth[:k] + optional symmetric self_id filter + dedup."""
+    if k <= 0:
+        return 0.0
+    truths: list[int] = []
+    for x in truth:
+        xid = int(x)
+        if self_id is not None and xid == self_id:
+            continue
+        if xid >= 0 and xid not in truths:
+            truths.append(xid)
+            if len(truths) == k:
+                break
+    if not truths:
+        return 0.0
+    preds: list[int] = []
+    for x in pred:
+        xid = int(x)
+        if self_id is not None and xid == self_id:
+            continue
+        if xid >= 0 and xid not in preds:
+            preds.append(xid)
+            if len(preds) == k:
+                break
+    hit = sum(1 for p in preds if p in truths)
+    return hit / min(len(truths), k)
 
 
 def percentile(xs: list[float], p: float) -> float:

@@ -72,13 +72,27 @@ def load_queries(index_dir: Path, nq: int) -> tuple[np.ndarray, np.ndarray, np.n
 
 
 def recall_at(pred: np.ndarray, truth: np.ndarray, self_id: int, k: int) -> float:
-    """truth may include self; skip self_id like the Rust harness."""
-    t = [int(x) for x in truth.tolist() if int(x) != self_id][:k]
-    if not t:
-        return 1.0
-    pset = set(int(x) for x in pred[:k].tolist() if int(x) >= 0)
-    hit = sum(1 for x in t if x in pset)
-    return hit / min(len(t), k)
+    """Canonical k-recall@k (benchmarking/SKILL.md): truth[:k] + symmetric self_id filter."""
+    if k <= 0:
+        return 0.0
+    truths: list[int] = []
+    for x in truth.tolist():
+        xid = int(x)
+        if xid != self_id and xid >= 0 and xid not in truths:
+            truths.append(xid)
+            if len(truths) == k:
+                break
+    if not truths:
+        return 0.0
+    preds: list[int] = []
+    for x in pred.tolist():
+        xid = int(x)
+        if xid != self_id and xid >= 0 and xid not in preds:
+            preds.append(xid)
+            if len(preds) == k:
+                break
+    hit = sum(1 for p in preds if p in truths)
+    return hit / min(len(truths), k)
 
 
 def measure(index, xq, gt, qids, topk: int, nprobe: int | None = None, ef: int | None = None):

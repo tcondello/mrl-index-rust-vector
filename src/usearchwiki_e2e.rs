@@ -928,21 +928,35 @@ fn pack_ivf_sequential_from_corpus(
     ))
 }
 
+/// Canonical `k-recall@k`: deduplicates and removes `self_id` (and negative sentinels)
+/// from both `truth` and `pred` before slicing `[:k]`.
 fn recall_at_k(pred: &[usize], truth: &[i32], self_id: i32, k: usize) -> f64 {
-    let truths: Vec<i32> = truth
-        .iter()
-        .copied()
-        .filter(|&id| id != self_id && id >= 0)
-        .take(100)
-        .collect();
+    if k == 0 {
+        return 0.0;
+    }
+    let mut truths: Vec<i32> = Vec::with_capacity(k);
+    for &id in truth {
+        if id != self_id && id >= 0 && !truths.contains(&id) {
+            truths.push(id);
+            if truths.len() == k {
+                break;
+            }
+        }
+    }
     if truths.is_empty() {
         return 0.0;
     }
-    let hits = pred
-        .iter()
-        .take(k)
-        .filter(|&&p| truths.contains(&(p as i32)))
-        .count();
+    let mut preds: Vec<i32> = Vec::with_capacity(k);
+    for &p in pred {
+        let pid = p as i32;
+        if pid != self_id && !preds.contains(&pid) {
+            preds.push(pid);
+            if preds.len() == k {
+                break;
+            }
+        }
+    }
+    let hits = preds.iter().filter(|p| truths.contains(p)).count();
     hits as f64 / k.min(truths.len()) as f64
 }
 
@@ -1209,4 +1223,30 @@ pub fn write_json_report(path: &Path, report: impl Serialize) -> Result<(), Stri
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recall_at_k_uses_truth_top_k_and_filters_self_id_symmetrically() {
+        // Self-hit id=42 appears at rank 0 of both truth and pred, followed by 10 true neighbors
+        // (1..=10) and 10 lower-ranked neighbors (11..=20).
+        let mut truth: Vec<i32> = vec![42];
+        truth.extend(1..=20);
+
+        // Perfect prediction including self_id at rank 0 must score 1.0 (not 0.9).
+        let mut pred_perfect: Vec<usize> = vec![42];
+        pred_perfect.extend(1..=10);
+        assert!((recall_at_k(&pred_perfect, &truth, 42, 10) - 1.0).abs() < 1e-12);
+
+        // Predictions from truth[10..20] must NOT count toward R@10.
+        let pred_outside_top10: Vec<usize> = (11..=20).collect();
+        assert!((recall_at_k(&pred_outside_top10, &truth, 42, 10) - 0.0).abs() < 1e-12);
+
+        // Duplicate predictions must not inflate recall.
+        let pred_dups: Vec<usize> = vec![1, 1, 1, 2, 2, 99, 99, 99, 99, 99];
+        assert!((recall_at_k(&pred_dups, &truth, 42, 10) - 0.2).abs() < 1e-12);
+    }
 }
