@@ -1400,57 +1400,56 @@ pub fn default_bench_cells() -> Vec<BenchCellSpec> {
 
 /// Canonical `(nprobe, shortlist, IO mode)` cell grid for a given Stage-2 precision mode.
 pub fn bench_cells_for_mode(mode: Stage2BenchMode) -> Vec<BenchCellSpec> {
+    // On ≤32 GiB hosts (this Xeon VM class), skip warm mmap/prefault cells that can OOM
+    // under zero-swap; keep ParallelPread cold_pread only (directive-safe scorecard).
+    let cold_only = detect_ram_gib() < 32.0;
+    let cold = |label: &'static str, nprobe: usize, shortlist: usize| BenchCellSpec {
+        label,
+        nprobe,
+        shortlist,
+        funnel: 256,
+        stage2_io: Some(Stage2IoMode::ParallelPread),
+        cold: true,
+    };
+    let cold_grid = vec![
+        cold("cold_pread_np64_sl1024", 64, 1024),
+        cold("cold_pread_np64_sl2048", 64, 2048),
+        cold("cold_pread_np128_sl1024", 128, 1024),
+    ];
+    if cold_only {
+        return cold_grid;
+    }
     match mode {
-        Stage2BenchMode::Full4Bit => vec![
-            BenchCellSpec {
-                label: "warm_np64_sl1024",
-                nprobe: 64,
-                shortlist: 1024,
-                funnel: 256,
-                stage2_io: Some(Stage2IoMode::MmapPrefault),
-                cold: false,
-            },
-            BenchCellSpec {
-                label: "warm_np64_sl2048",
-                nprobe: 64,
-                shortlist: 2048,
-                funnel: 256,
-                stage2_io: Some(Stage2IoMode::MmapPrefault),
-                cold: false,
-            },
-            BenchCellSpec {
-                label: "warm_np128_sl1024",
-                nprobe: 128,
-                shortlist: 1024,
-                funnel: 256,
-                stage2_io: Some(Stage2IoMode::MmapPrefault),
-                cold: false,
-            },
-            BenchCellSpec {
-                label: "cold_pread_np64_sl1024",
-                nprobe: 64,
-                shortlist: 1024,
-                funnel: 256,
-                stage2_io: Some(Stage2IoMode::ParallelPread),
-                cold: true,
-            },
-            BenchCellSpec {
-                label: "cold_pread_np64_sl2048",
-                nprobe: 64,
-                shortlist: 2048,
-                funnel: 256,
-                stage2_io: Some(Stage2IoMode::ParallelPread),
-                cold: true,
-            },
-            BenchCellSpec {
-                label: "cold_pread_np128_sl1024",
-                nprobe: 128,
-                shortlist: 1024,
-                funnel: 256,
-                stage2_io: Some(Stage2IoMode::ParallelPread),
-                cold: true,
-            },
-        ],
+        Stage2BenchMode::Full4Bit => {
+            let mut v = vec![
+                BenchCellSpec {
+                    label: "warm_np64_sl1024",
+                    nprobe: 64,
+                    shortlist: 1024,
+                    funnel: 256,
+                    stage2_io: Some(Stage2IoMode::MmapPrefault),
+                    cold: false,
+                },
+                BenchCellSpec {
+                    label: "warm_np64_sl2048",
+                    nprobe: 64,
+                    shortlist: 2048,
+                    funnel: 256,
+                    stage2_io: Some(Stage2IoMode::MmapPrefault),
+                    cold: false,
+                },
+                BenchCellSpec {
+                    label: "warm_np128_sl1024",
+                    nprobe: 128,
+                    shortlist: 1024,
+                    funnel: 256,
+                    stage2_io: Some(Stage2IoMode::MmapPrefault),
+                    cold: false,
+                },
+            ];
+            v.extend(cold_grid);
+            v
+        }
         Stage2BenchMode::Int8 => {
             // Avoid prefaulting a 44.3 GiB mmap on hosts with < 56 GiB RAM (use OS-paged Mmap).
             let warm_io = if detect_ram_gib() >= 56.0 {
@@ -1458,7 +1457,7 @@ pub fn bench_cells_for_mode(mode: Stage2BenchMode) -> Vec<BenchCellSpec> {
             } else {
                 Stage2IoMode::Mmap
             };
-            vec![
+            let mut v = vec![
                 BenchCellSpec {
                     label: "warm_np64_sl1024",
                     nprobe: 64,
@@ -1483,58 +1482,11 @@ pub fn bench_cells_for_mode(mode: Stage2BenchMode) -> Vec<BenchCellSpec> {
                     stage2_io: Some(warm_io),
                     cold: false,
                 },
-                BenchCellSpec {
-                    label: "cold_pread_np64_sl1024",
-                    nprobe: 64,
-                    shortlist: 1024,
-                    funnel: 256,
-                    stage2_io: Some(Stage2IoMode::ParallelPread),
-                    cold: true,
-                },
-                BenchCellSpec {
-                    label: "cold_pread_np64_sl2048",
-                    nprobe: 64,
-                    shortlist: 2048,
-                    funnel: 256,
-                    stage2_io: Some(Stage2IoMode::ParallelPread),
-                    cold: true,
-                },
-                BenchCellSpec {
-                    label: "cold_pread_np128_sl1024",
-                    nprobe: 128,
-                    shortlist: 1024,
-                    funnel: 256,
-                    stage2_io: Some(Stage2IoMode::ParallelPread),
-                    cold: true,
-                },
-            ]
+            ];
+            v.extend(cold_grid);
+            v
         }
-        Stage2BenchMode::Fp16 => vec![
-            BenchCellSpec {
-                label: "cold_pread_np64_sl1024",
-                nprobe: 64,
-                shortlist: 1024,
-                funnel: 256,
-                stage2_io: Some(Stage2IoMode::ParallelPread),
-                cold: true,
-            },
-            BenchCellSpec {
-                label: "cold_pread_np64_sl2048",
-                nprobe: 64,
-                shortlist: 2048,
-                funnel: 256,
-                stage2_io: Some(Stage2IoMode::ParallelPread),
-                cold: true,
-            },
-            BenchCellSpec {
-                label: "cold_pread_np128_sl1024",
-                nprobe: 128,
-                shortlist: 1024,
-                funnel: 256,
-                stage2_io: Some(Stage2IoMode::ParallelPread),
-                cold: true,
-            },
-        ],
+        Stage2BenchMode::Fp16 => cold_grid,
     }
 }
 
