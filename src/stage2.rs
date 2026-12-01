@@ -82,7 +82,7 @@ impl Stage2QuantMode {
     /// Bytes per vector when `bits` is the on-disk code width from the header.
     pub fn bytes_per_vec(self, dims: usize, bits: Stage2Bits) -> usize {
         if self.residual_encoding() {
-            2 + bits.code_bytes(self.residual_dims(dims))
+            bits.header_bytes() + bits.code_bytes(self.residual_dims(dims))
         } else {
             bits.bytes_per_vec(dims)
         }
@@ -109,6 +109,8 @@ impl Stage2QuantMode {
 pub enum Stage2Bits {
     Bit2 = 2,
     Bit4 = 4,
+    /// 8-bit per-row affine quantization: `f16(min) + f16(scale) + dims × u8` (`dims + 4` B/vec).
+    Bit8 = 8,
 }
 
 impl Stage2Bits {
@@ -116,6 +118,7 @@ impl Stage2Bits {
         match v {
             2 => Some(Self::Bit2),
             4 => Some(Self::Bit4),
+            8 => Some(Self::Bit8),
             _ => None,
         }
     }
@@ -124,24 +127,34 @@ impl Stage2Bits {
         self as u8
     }
 
-    /// Packed code bytes (excluding f16 scale).
+    /// Per-row scale/offset header bytes (`2` for symmetric Bit2/Bit4, `4` for affine Bit8).
+    pub fn header_bytes(self) -> usize {
+        match self {
+            Self::Bit2 | Self::Bit4 => 2,
+            Self::Bit8 => 4,
+        }
+    }
+
+    /// Packed code bytes (excluding per-row header).
     pub fn code_bytes(self, dims: usize) -> usize {
         match self {
             Self::Bit2 => (dims * 2).div_ceil(8),
             Self::Bit4 => (dims * 4).div_ceil(8),
+            Self::Bit8 => dims,
         }
     }
 
-    /// Total on-disk bytes per vector (f16 scale + packed codes).
+    /// Total on-disk bytes per vector (header + packed codes).
     pub fn bytes_per_vec(self, dims: usize) -> usize {
-        2 + self.code_bytes(dims)
+        self.header_bytes() + self.code_bytes(dims)
     }
 
     /// Symmetric abs-max level count half-range (codes centered around mid).
     fn half_levels(self) -> f32 {
         match self {
-            Self::Bit2 => 1.5, // codes 0..3 → -1.5..1.5
-            Self::Bit4 => 7.5, // codes 0..15 → -7.5..7.5
+            Self::Bit2 => 1.5,   // codes 0..3 → -1.5..1.5
+            Self::Bit4 => 7.5,   // codes 0..15 → -7.5..7.5
+            Self::Bit8 => 127.5, // unused by affine Bit8; kept for completeness
         }
     }
 
@@ -149,6 +162,7 @@ impl Stage2Bits {
         match self {
             Self::Bit2 => 3,
             Self::Bit4 => 15,
+            Self::Bit8 => 255,
         }
     }
 }
@@ -423,6 +437,16 @@ impl Stage2Store {
 
     #[inline]
     fn score_bytes(&self, query: &[f32], bytes: &[u8], prefix_ip: f32) -> f32 {
+        if self.meta.bits == Stage2Bits::Bit8 {
+            let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+            let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
+            let codes = &bytes[4..];
+            return if self.meta.quant_mode.residual_encoding() {
+                prefix_ip + score_bit8(&query[MRL_PREFIX_DIMS..], codes, min_val, scale)
+            } else {
+                score_bit8(query, codes, min_val, scale)
+            };
+        }
         let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
         let codes = &bytes[2..];
         let half = self.meta.bits.half_levels();
@@ -430,6 +454,7 @@ impl Stage2Store {
             Stage2QuantMode::Full4Bit => match self.meta.bits {
                 Stage2Bits::Bit4 => score_bit4(query, codes, scale, half),
                 Stage2Bits::Bit2 => score_bit2(query, codes, scale, half),
+                Stage2Bits::Bit8 => unreachable!(),
             },
             Stage2QuantMode::Residual4Bit => {
                 prefix_ip + score_bit4(&query[MRL_PREFIX_DIMS..], codes, scale, half)
@@ -686,8 +711,6 @@ pub(crate) fn encode_row(
 ) {
     debug_assert_eq!(v.len(), dims);
     debug_assert_eq!(out.len(), quant_mode.bytes_per_vec(dims, bits));
-    let half = bits.half_levels();
-    let max_code = bits.max_code();
     let start = if quant_mode.residual_encoding() {
         MRL_PREFIX_DIMS
     } else {
@@ -695,6 +718,34 @@ pub(crate) fn encode_row(
     };
     let enc_dims = quant_mode.residual_dims(dims);
     let tail = &v[start..start + enc_dims];
+    if bits == Stage2Bits::Bit8 {
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for &x in tail {
+            min_v = min_v.min(x);
+            max_v = max_v.max(x);
+        }
+        if !min_v.is_finite() || !max_v.is_finite() {
+            min_v = 0.0;
+            max_v = 0.0;
+        }
+        let range = (max_v - min_v).max(0.0);
+        let scale = if range < 1e-12 { 0.0 } else { range / 255.0 };
+        let min_f16 = f16::from_f32(min_v);
+        let scale_f16 = f16::from_f32(scale);
+        let min_q = min_f16.to_f32();
+        let scale_q = scale_f16.to_f32();
+        let inv = if scale_q > 0.0 { 1.0 / scale_q } else { 0.0 };
+        out[0..2].copy_from_slice(&min_f16.to_le_bytes());
+        out[2..4].copy_from_slice(&scale_f16.to_le_bytes());
+        let codes = &mut out[4..4 + enc_dims];
+        for (dst, &x) in codes.iter_mut().zip(tail.iter()) {
+            *dst = ((x - min_q) * inv).round().clamp(0.0, 255.0) as u8;
+        }
+        return;
+    }
+    let half = bits.half_levels();
+    let max_code = bits.max_code();
     let mut max_abs = 0.0f32;
     for &x in tail {
         max_abs = max_abs.max(x.abs());
@@ -724,7 +775,43 @@ pub(crate) fn encode_row(
                 codes[bi] |= (c & 0x03) << shift;
             }
         }
+        Stage2Bits::Bit8 => unreachable!(),
     }
+}
+
+#[inline]
+fn score_bit8(query: &[f32], codes: &[u8], min_val: f32, scale: f32) -> f32 {
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    let mut qsum0 = 0.0f32;
+    let mut qsum1 = 0.0f32;
+    let mut qsum2 = 0.0f32;
+    let mut qsum3 = 0.0f32;
+    let chunks = query.len() / 4;
+    for i in 0..chunks {
+        let j = i * 4;
+        let q0 = query[j];
+        let q1 = query[j + 1];
+        let q2 = query[j + 2];
+        let q3 = query[j + 3];
+        acc0 += q0 * (codes[j] as f32);
+        acc1 += q1 * (codes[j + 1] as f32);
+        acc2 += q2 * (codes[j + 2] as f32);
+        acc3 += q3 * (codes[j + 3] as f32);
+        qsum0 += q0;
+        qsum1 += q1;
+        qsum2 += q2;
+        qsum3 += q3;
+    }
+    let mut acc = (acc0 + acc1) + (acc2 + acc3);
+    let mut qsum = (qsum0 + qsum1) + (qsum2 + qsum3);
+    for j in (chunks * 4)..query.len() {
+        acc += query[j] * (codes[j] as f32);
+        qsum += query[j];
+    }
+    min_val * qsum + scale * acc
 }
 
 #[inline]
@@ -763,6 +850,96 @@ fn score_bit2(query: &[f32], codes: &[u8], scale: f32, half: f32) -> f32 {
         qsum += query[i];
     }
     scale * (acc - half * qsum)
+}
+
+/// Direct raw-`f16` Stage-2 reranker backed by a headerless corpus file
+/// (`n × dims × 2` bytes of little-endian `f16`, e.g. `corpus.f16`).
+///
+/// Uses `ParallelPread` (sorted-ID `pread` via `rayon`) for `0 GiB` extra RAM.
+pub struct Stage2Fp16Store {
+    file: File,
+    n: usize,
+    dims: usize,
+    bytes_per_vec: usize,
+    file_bytes: u64,
+}
+
+impl Stage2Fp16Store {
+    pub fn open(path: impl AsRef<Path>, dims: usize) -> std::io::Result<Self> {
+        let file = File::open(path.as_ref())?;
+        let file_bytes = file.metadata()?.len();
+        let bytes_per_vec = dims * 2;
+        if bytes_per_vec == 0 || !file_bytes.is_multiple_of(bytes_per_vec as u64) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("raw f16 size {file_bytes} not a multiple of {bytes_per_vec}"),
+            ));
+        }
+        let n = (file_bytes / bytes_per_vec as u64) as usize;
+        Ok(Self {
+            file,
+            n,
+            dims,
+            bytes_per_vec,
+            file_bytes,
+        })
+    }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    pub fn dims(&self) -> usize {
+        self.dims
+    }
+
+    pub fn bytes_per_vec(&self) -> usize {
+        self.bytes_per_vec
+    }
+
+    pub fn file_bytes(&self) -> u64 {
+        self.file_bytes
+    }
+
+    pub fn drop_page_cache(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            fadvise_dontneed(&self.file)?;
+        }
+        Ok(())
+    }
+
+    /// Score `ids` via sorted-ID parallel `pread` against raw `f16` rows and return top-`k`.
+    pub fn rerank_top_k(&self, query: &[f32], ids: &[usize], k: usize) -> Vec<(usize, f32)> {
+        use std::os::unix::fs::FileExt;
+        let k = k.min(ids.len()).max(1);
+        let bpv = self.bytes_per_vec;
+        let dims = self.dims;
+        let n = self.n;
+        let mut order: Vec<usize> = ids.iter().copied().filter(|&id| id < n).collect();
+        order.sort_unstable();
+        let mut scored: Vec<(usize, f32)> = order
+            .par_iter()
+            .map(|&id| {
+                let mut buf = vec![0u8; bpv];
+                self.file
+                    .read_exact_at(&mut buf, id as u64 * bpv as u64)
+                    .expect("stage2 fp16 parallel pread");
+                let mut dot = 0.0f32;
+                for d in 0..dims {
+                    let bits = u16::from_le_bytes([buf[d * 2], buf[d * 2 + 1]]);
+                    dot += query[d] * f16::from_bits(bits).to_f32();
+                }
+                (id, dot)
+            })
+            .collect();
+        if scored.len() > k {
+            scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+            scored.truncate(k);
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+    }
 }
 
 /// Disk overhead helpers for reports.
@@ -812,6 +989,92 @@ mod tests {
     fn bit2_bytes_per_vec() {
         assert_eq!(Stage2Bits::Bit2.bytes_per_vec(768), 2 + 192);
         assert_eq!(Stage2Bits::Bit4.bytes_per_vec(768), 2 + 384);
+        assert_eq!(Stage2Bits::Bit8.bytes_per_vec(768), 4 + 768);
+    }
+
+    #[test]
+    fn bit8_roundtrip_and_bit_exact_across_io_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s2_int8.bin");
+        let rows: Vec<Vec<f32>> = (0..64)
+            .map(|r| {
+                (0..EMBED_DIMS_768)
+                    .map(|d| (((r * 31 + d * 17) % 1000) as f32 / 500.0) - 1.0)
+                    .collect()
+            })
+            .collect();
+        Stage2Store::build_from_f32(
+            &path,
+            |i| rows[i].as_slice(),
+            64,
+            EMBED_DIMS_768,
+            Stage2Bits::Bit8,
+        )
+        .unwrap();
+        let q = &rows[19];
+        let ids: Vec<usize> = (0..64).collect();
+        let modes = [
+            Stage2IoMode::Mmap,
+            Stage2IoMode::MmapPrefault,
+            Stage2IoMode::ParallelPread,
+        ];
+        let mut baselines: Option<Vec<(usize, f32)>> = None;
+        for mode in modes {
+            let store = Stage2Store::open_with_mode(&path, mode, 0).unwrap();
+            assert_eq!(store.io_mode(), mode);
+            assert_eq!(store.meta().bits, Stage2Bits::Bit8);
+            assert_eq!(store.bytes_per_vec(), 772);
+            let top = store.rerank_top_k(q, &ids, 16);
+            assert_eq!(top[0].0, 19, "self-match must rank #1 under {mode:?}");
+            let exact_self: f32 = q.iter().map(|x| x * x).sum();
+            assert!(
+                (top[0].1 - exact_self).abs() / exact_self < 0.01,
+                "bit8 score {} too far from exact {}",
+                top[0].1,
+                exact_self
+            );
+            if let Some(ref base) = baselines {
+                assert_eq!(top.len(), base.len());
+                for (a, b) in top.iter().zip(base.iter()) {
+                    assert_eq!(a.0, b.0, "id mismatch under {mode:?}");
+                    assert_eq!(
+                        a.1.to_bits(),
+                        b.1.to_bits(),
+                        "score bits mismatch under {mode:?}: {} vs {}",
+                        a.1,
+                        b.1
+                    );
+                }
+            } else {
+                baselines = Some(top);
+            }
+        }
+    }
+
+    #[test]
+    fn fp16_store_roundtrip_prefers_matching_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corpus.f16");
+        let rows: Vec<Vec<f32>> = (0..16)
+            .map(|r| {
+                (0..EMBED_DIMS_768)
+                    .map(|d| (((r * 23 + d * 13) % 500) as f32 / 250.0) - 1.0)
+                    .collect()
+            })
+            .collect();
+        let mut raw = Vec::with_capacity(16 * EMBED_DIMS_768 * 2);
+        for row in &rows {
+            for &x in row {
+                raw.extend_from_slice(&f16::from_f32(x).to_le_bytes());
+            }
+        }
+        std::fs::write(&path, &raw).unwrap();
+        let store = Stage2Fp16Store::open(&path, EMBED_DIMS_768).unwrap();
+        assert_eq!(store.n(), 16);
+        assert_eq!(store.bytes_per_vec(), 1536);
+        let ids: Vec<usize> = (0..16).collect();
+        let top = store.rerank_top_k(&rows[7], &ids, 5);
+        assert_eq!(top[0].0, 7);
     }
 
     #[test]

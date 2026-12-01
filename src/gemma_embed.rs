@@ -94,7 +94,7 @@ pub fn gemm_nt_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: u
         ensure_blas_single_threaded();
         if m >= 128 && m * n * k >= 4_000_000 {
             let num_threads = rayon::current_num_threads().max(1);
-            let chunk_m = ((m + num_threads - 1) / num_threads).max(32);
+            let chunk_m = m.div_ceil(num_threads).max(32);
             a.par_chunks(chunk_m * k)
                 .zip(c.par_chunks_mut(chunk_m * n))
                 .for_each(|(a_sub, c_sub)| {
