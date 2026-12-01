@@ -23,7 +23,7 @@ use crate::ivf::{
 use crate::live_ivf::LiveIvfIndex;
 use crate::scan::QueryPlan;
 use crate::stage2::{
-    encode_row, Stage2Bits, Stage2Meta, Stage2QuantMode, Stage2Store, STAGE2_HEADER_BYTES,
+    encode_row, Stage2Meta, Stage2QuantMode, Stage2Store, STAGE2_HEADER_BYTES,
 };
 use crate::usearchwiki::{
     hf_download_file, reservoir_update, try_remove, write_hub_catalog, F16BinBatchIter,
@@ -565,14 +565,17 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
 
     let assign_path = params.index_dir.join("assign.u16");
     let stage2_path = params.index_dir.join("stage2.bin");
-    let stage2_expect =
-        STAGE2_HEADER_BYTES as u64 + n_vectors * Stage2Bits::Bit4.bytes_per_vec(NOMIC_DIMS) as u64;
+    // Residual4Bit @768 ≈ 354 B/vec (matches 1M external-baselines protocol).
+    let stage2_mode = Stage2QuantMode::Residual4Bit;
+    let stage2_bits = stage2_mode.bits();
+    let stage2_bpv = stage2_mode.bytes_per_vec(NOMIC_DIMS, stage2_bits);
+    let stage2_expect = STAGE2_HEADER_BYTES as u64 + n_vectors * stage2_bpv as u64;
     let assign_ready = assign_path.is_file()
         && fs::metadata(&assign_path).map(|m| m.len()).unwrap_or(0) == n_vectors * 2;
     let stage2_ready = stage2_path.is_file()
         && fs::metadata(&stage2_path).map(|m| m.len()).unwrap_or(0) == stage2_expect;
 
-    let stage2_need_gb = (n_vectors as f64 * 386.0) / (1024.0 * 1024.0 * 1024.0) * 1.10;
+    let stage2_need_gb = (n_vectors as f64 * stage2_bpv as f64) / (1024.0 * 1024.0 * 1024.0) * 1.10;
     let pax_need_gb = (n_vectors as f64 * 64.0) / (1024.0 * 1024.0 * 1024.0) * 1.10;
     let free = disk_free_gb(&params.index_dir);
     let mut stage2_skipped = false;
@@ -604,18 +607,23 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
         let mut corpus_f = File::open(&corpus_path).map_err(|e| e.to_string())?;
         let mut out = BufWriter::new(File::create(&assign_path).map_err(|e| e.to_string())?);
         let mut stage2_file = if do_stage2 && !stage2_ready {
-            let bits = Stage2Bits::Bit4;
-            let meta = Stage2Meta::for_bits(n_vectors as usize, NOMIC_DIMS, bits);
+            let meta = Stage2Meta::for_quant_mode_bits(
+                n_vectors as usize,
+                NOMIC_DIMS,
+                stage2_mode,
+                stage2_bits,
+            );
             let mut file = File::create(&stage2_path).map_err(|e| e.to_string())?;
             let mut header = [0u8; STAGE2_HEADER_BYTES];
             header[0..4].copy_from_slice(&crate::stage2::STAGE2_MAGIC.to_le_bytes());
             header[4..8].copy_from_slice(&crate::stage2::STAGE2_VERSION.to_le_bytes());
             header[8..16].copy_from_slice(&n_vectors.to_le_bytes());
             header[16..20].copy_from_slice(&(NOMIC_DIMS as u32).to_le_bytes());
-            header[20..24].copy_from_slice(&(bits.as_u8() as u32).to_le_bytes());
+            header[20..24].copy_from_slice(&(stage2_bits.as_u8() as u32).to_le_bytes());
             header[24..28].copy_from_slice(&(meta.bytes_per_vec as u32).to_le_bytes());
+            header[28..32].copy_from_slice(&stage2_mode.as_u32().to_le_bytes());
             file.write_all(&header).map_err(|e| e.to_string())?;
-            Some((BufWriter::new(file), bits))
+            Some(BufWriter::new(file))
         } else {
             None
         };
@@ -623,7 +631,7 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
         let batch = params.batch;
         let mut f16buf = vec![0u8; batch * VEC_BYTES];
         let mut f32buf = vec![0.0f32; batch * NOMIC_DIMS];
-        let mut code = vec![0u8; Stage2Bits::Bit4.bytes_per_vec(NOMIC_DIMS)];
+        let mut code = vec![0u8; stage2_bpv];
         let mut left = n_vectors as usize;
         let mut row_done = 0usize;
         while left > 0 {
@@ -650,12 +658,12 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
                 );
                 for (r, &a) in assigns.iter().enumerate() {
                     out.write_all(&a.to_le_bytes()).map_err(|e| e.to_string())?;
-                    if let Some((sf, bits)) = stage2_file.as_mut() {
+                    if let Some(sf) = stage2_file.as_mut() {
                         let voff = (chunk_start + r) * NOMIC_DIMS;
                         encode_row(
                             &f32buf[voff..voff + NOMIC_DIMS],
-                            Stage2QuantMode::Full4Bit,
-                            *bits,
+                            stage2_mode,
+                            stage2_bits,
                             NOMIC_DIMS,
                             &mut code,
                         );
@@ -675,7 +683,7 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
             }
         }
         out.flush().map_err(|e| e.to_string())?;
-        if let Some((sf, _)) = stage2_file.as_mut() {
+        if let Some(sf) = stage2_file.as_mut() {
             sf.flush().map_err(|e| e.to_string())?;
         }
         pass2_wall_s = t2.elapsed().as_secs_f64();
@@ -946,6 +954,8 @@ pub struct BenchCellSpec {
     pub funnel: usize,
     pub stage2_io: Option<Stage2IoMode>,
     pub cold: bool,
+    /// When false, score with Stage-1 shortlist only (no Stage-2 refine).
+    pub stage2: bool,
 }
 
 pub fn default_bench_cells() -> Vec<BenchCellSpec> {
@@ -954,36 +964,40 @@ pub fn default_bench_cells() -> Vec<BenchCellSpec> {
     // warm-mmap comparison path.
     vec![
         BenchCellSpec {
-            label: "warm_np64_sl1024",
-            nprobe: 64,
-            shortlist: 1024,
-            funnel: 256,
-            stage2_io: Some(Stage2IoMode::MmapPrefault),
-            cold: false,
-        },
-        BenchCellSpec {
-            label: "warm_np64_sl2048",
-            nprobe: 64,
-            shortlist: 2048,
-            funnel: 256,
-            stage2_io: Some(Stage2IoMode::MmapPrefault),
-            cold: false,
-        },
-        BenchCellSpec {
-            label: "warm_np128_sl1024",
+            label: "stage1_np128_sl1024",
             nprobe: 128,
             shortlist: 1024,
-            funnel: 256,
-            stage2_io: Some(Stage2IoMode::MmapPrefault),
+            funnel: 1024,
+            stage2_io: None,
             cold: false,
+            stage2: false,
         },
         BenchCellSpec {
-            label: "cold_pread_np64_sl1024",
+            label: "warm_res4_np64_sl1024",
             nprobe: 64,
             shortlist: 1024,
-            funnel: 256,
+            funnel: 128,
+            stage2_io: Some(Stage2IoMode::MmapPrefault),
+            cold: false,
+            stage2: true,
+        },
+        BenchCellSpec {
+            label: "warm_res4_np128_sl1024",
+            nprobe: 128,
+            shortlist: 1024,
+            funnel: 128,
+            stage2_io: Some(Stage2IoMode::MmapPrefault),
+            cold: false,
+            stage2: true,
+        },
+        BenchCellSpec {
+            label: "cold_pread_res4_np128_sl1024",
+            nprobe: 128,
+            shortlist: 1024,
+            funnel: 128,
             stage2_io: Some(Stage2IoMode::ParallelPread),
             cold: true,
+            stage2: true,
         },
     ]
 }
@@ -1012,7 +1026,8 @@ pub fn run_omeans_e2e_bench(
     assert_eq!(gts.len(), nq * 100);
 
     let stage2_path = index_dir.join("stage2.bin");
-    if !stage2_path.is_file() {
+    let any_stage2 = cells.iter().any(|c| c.stage2);
+    if any_stage2 && !stage2_path.is_file() {
         return Err(format!("bench requires {}", stage2_path.display()));
     }
 
@@ -1023,7 +1038,7 @@ pub fn run_omeans_e2e_bench(
             shortlist_cand: spec.shortlist,
             strata_depth: StrataDepth::Full64b,
             temporal_filter_enable: false,
-            stage2_rerank: true,
+            stage2_rerank: spec.stage2,
             stage2_top_k: spec.funnel,
             stage2_bits: 4,
             ivf_nlist: Some(ivf.nlist),
@@ -1033,27 +1048,38 @@ pub fn run_omeans_e2e_bench(
         };
         cfg.validate().map_err(|e| e.to_string())?;
 
-        if spec.cold {
-            Stage2Store::drop_page_cache_path(&stage2_path).map_err(|e| e.to_string())?;
-        }
-        let stage2 = Stage2Store::open_with_mode(
-            &stage2_path,
-            spec.stage2_io.unwrap_or(Stage2IoMode::Auto),
-            cfg.stage2_auto_mmap_bytes,
-        )
-        .map_err(|e| e.to_string())?;
-        if spec.cold {
-            stage2.drop_page_cache().map_err(|e| e.to_string())?;
+        let stage2 = if spec.stage2 {
+            if spec.cold {
+                Stage2Store::drop_page_cache_path(&stage2_path).map_err(|e| e.to_string())?;
+            }
+            let s2 = Stage2Store::open_with_mode(
+                &stage2_path,
+                spec.stage2_io.unwrap_or(Stage2IoMode::Auto),
+                cfg.stage2_auto_mmap_bytes,
+            )
+            .map_err(|e| e.to_string())?;
+            if spec.cold {
+                s2.drop_page_cache().map_err(|e| e.to_string())?;
+            } else {
+                for i in 0..nq.min(32) {
+                    let q = &queries[i * NOMIC_DIMS..(i + 1) * NOMIC_DIMS];
+                    let plan = QueryPlan::from_query_eden(q, NOMIC_DIMS, &eden);
+                    let clusters = ivf.select_clusters(q, spec.nprobe);
+                    let hits = scan_ivf_blocks_with_clusters(&blocks, &plan, &cfg, &ivf, &clusters);
+                    let ids = ivf.remap_hits(&hits);
+                    let _ = s2.rerank_top_k(q, &ids, spec.funnel);
+                }
+            }
+            Some(s2)
         } else {
             for i in 0..nq.min(32) {
                 let q = &queries[i * NOMIC_DIMS..(i + 1) * NOMIC_DIMS];
                 let plan = QueryPlan::from_query_eden(q, NOMIC_DIMS, &eden);
                 let clusters = ivf.select_clusters(q, spec.nprobe);
-                let hits = scan_ivf_blocks_with_clusters(&blocks, &plan, &cfg, &ivf, &clusters);
-                let ids = ivf.remap_hits(&hits);
-                let _ = stage2.rerank_top_k(q, &ids, spec.funnel);
+                let _ = scan_ivf_blocks_with_clusters(&blocks, &plan, &cfg, &ivf, &clusters);
             }
-        }
+            None
+        };
 
         let mut cent_ms = 0.0;
         let mut scan_ms = 0.0;
@@ -1072,10 +1098,14 @@ pub fn run_omeans_e2e_bench(
             scan_ms += t_scan.elapsed().as_secs_f64() * 1000.0;
             let mut ids = ivf.remap_hits(&hits);
             ids.truncate(spec.shortlist);
-            let t2 = Instant::now();
-            let reranked = stage2.rerank_top_k(q, &ids, spec.funnel);
-            s2_ms += t2.elapsed().as_secs_f64() * 1000.0;
-            let final_ids: Vec<usize> = reranked.into_iter().map(|(id, _)| id).collect();
+            let final_ids: Vec<usize> = if let Some(ref s2) = stage2 {
+                let t2 = Instant::now();
+                let reranked = s2.rerank_top_k(q, &ids, spec.funnel);
+                s2_ms += t2.elapsed().as_secs_f64() * 1000.0;
+                reranked.into_iter().map(|(id, _)| id).collect()
+            } else {
+                ids
+            };
             r10 += recall_at_k(&final_ids, truth, self_id, 10);
             r100 += recall_at_k(&final_ids, truth, self_id, 100);
         }
@@ -1091,7 +1121,11 @@ pub fn run_omeans_e2e_bench(
             r_at_100: r100 / nqf,
             mean_centroid_ms: cent_ms / nqf,
             mean_scan_ms: scan_ms / nqf,
-            mean_stage2_ms: Some(s2_ms / nqf),
+            mean_stage2_ms: if spec.stage2 {
+                Some(s2_ms / nqf)
+            } else {
+                None
+            },
             mean_total_ms: (cent_ms + scan_ms + s2_ms) / nqf,
         });
         eprintln!(
