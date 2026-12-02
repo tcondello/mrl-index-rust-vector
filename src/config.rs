@@ -210,7 +210,7 @@ pub struct EngineConfig {
     /// Mid-band codebook. `EdenB1` is experimental and expects EDEN prefix packing.
     #[serde(default)]
     pub mid_codec: MidCodec,
-    /// Allow [`StrataDepth::L0Only`] through validate (ablation benches only).
+    /// Allow `StrataDepth::L0Only` through validate (ablation benches only).
     #[serde(default)]
     pub allow_l0_ablation: bool,
     /// IVF coarse lists (`None` = flat scan). Typical 1024–4096 at 1M–8.8M.
