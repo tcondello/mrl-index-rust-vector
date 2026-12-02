@@ -17,6 +17,7 @@ use crate::ivf::{
 };
 use crate::pipeline::QueryPipeline;
 use crate::quantize::encode_block_with_fit;
+use crate::rotation::OrthogonalRotation;
 use crate::scan::{scan_blocks_into, ScoredHit, Shortlist};
 use crate::stage2::{Stage2Bits, Stage2Store};
 
@@ -40,6 +41,8 @@ pub struct LiveIvfIndex {
     pub stage2: Option<Stage2Store>,
     pub delta: DeltaBuffer,
     pub eden: EdenFit,
+    /// Optional orthogonal rotation applied at insert and query time (`None` = identity).
+    pub rotation: Option<OrthogonalRotation>,
     /// Next corpus-row id for inserts.
     pub next_id: u64,
 }
@@ -81,6 +84,7 @@ impl LiveIvfIndex {
             None
         };
         let delta = DeltaBuffer::open_or_create(dir.join("delta"), dims, Some(eden.clone()))?;
+        let rotation = OrthogonalRotation::load_dir(&dir)?;
         let next_id = ivf
             .row_perm
             .iter()
@@ -99,6 +103,7 @@ impl LiveIvfIndex {
             stage2,
             delta,
             eden,
+            rotation,
             next_id,
         })
     }
@@ -124,8 +129,23 @@ impl LiveIvfIndex {
             stage2: None,
             delta,
             eden,
+            rotation: None,
             next_id: 0,
         })
+    }
+
+    /// Attach and persist an [`OrthogonalRotation`] (`rotation.f32`) to this index directory.
+    pub fn with_rotation(mut self, rot: OrthogonalRotation) -> Result<Self, LiveIvfError> {
+        if rot.rows() != self.dims {
+            return Err(LiveIvfError::Msg(format!(
+                "rotation rows {} != index dims {}",
+                rot.rows(),
+                self.dims
+            )));
+        }
+        rot.save_dir(&self.dir)?;
+        self.rotation = Some(rot);
+        Ok(self)
     }
 
     pub fn delta_len(&self) -> usize {
@@ -144,13 +164,19 @@ impl LiveIvfIndex {
         timestamp: u32,
         source_mask: u32,
     ) -> Result<u64, LiveIvfError> {
-        if emb.len() != self.dims {
+        let expected_in_dims = self
+            .rotation
+            .as_ref()
+            .map(|r| r.cols())
+            .unwrap_or(self.dims);
+        if emb.len() != expected_in_dims {
             return Err(LiveIvfError::Msg(format!(
                 "emb len {} != {}",
                 emb.len(),
-                self.dims
+                expected_in_dims
             )));
         }
+        let emb_rot = OrthogonalRotation::rotate_if_some(self.rotation.as_ref(), emb);
         let id = self.next_id;
         self.next_id += 1;
         let src = if source_mask == 0 {
@@ -158,7 +184,7 @@ impl LiveIvfIndex {
         } else {
             source_mask
         };
-        self.delta.append(id, emb, timestamp, src)?;
+        self.delta.append(id, &emb_rot, timestamp, src)?;
         // Keep Stage-2 contiguous for ids that continue from `meta.n`.
         if self.config.stage2_rerank {
             if let Some(s2) = self.stage2.as_mut() {
@@ -166,7 +192,7 @@ impl LiveIvfIndex {
                     let bits = Stage2Bits::from_u8(self.config.stage2_bits).ok_or_else(|| {
                         LiveIvfError::Msg(format!("bad stage2 bits {}", self.config.stage2_bits))
                     })?;
-                    let emb_owned = emb.to_vec();
+                    let emb_owned = emb_rot.into_owned();
                     s2.append_rows(|_| emb_owned.as_slice(), 1, bits)?;
                 }
             }
@@ -214,6 +240,8 @@ impl LiveIvfIndex {
         nprobe: usize,
         shortlist_cand: usize,
     ) -> Result<QueryVectorResult, LiveIvfError> {
+        let q_rot = OrthogonalRotation::rotate_if_some(self.rotation.as_ref(), query);
+        let query: &[f32] = &q_rot;
         let mut cfg = self.config.clone();
         cfg.shortlist_cand = shortlist_cand;
         let pipe = QueryPipeline::with_eden(&cfg, &self.eden);
@@ -689,5 +717,30 @@ mod tests {
             "post-compact missing {id} in {:?}",
             res.ids
         );
+    }
+
+    #[test]
+    fn rotation_persists_across_reopen_and_preserves_search() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        // Reversed-identity permutation matrix (exact orthogonal, non-trivial)
+        let mut mat = vec![0.0f32; dims * dims];
+        for i in 0..dims {
+            mat[i * dims + (dims - 1 - i)] = 1.0;
+        }
+        let rot = OrthogonalRotation::from_row_major(dims, dims, mat).unwrap();
+        let emb = rand_emb(dims, 77);
+        let id = {
+            let mut live = LiveIvfIndex::create_bootstrap(dir.path(), unit_cfg(dims), eden.clone())
+                .unwrap()
+                .with_rotation(rot)
+                .unwrap();
+            live.insert_vector(&emb, 0, 0).unwrap()
+        };
+        let reopened = LiveIvfIndex::open(dir.path(), unit_cfg(dims), eden).unwrap();
+        assert!(reopened.rotation.is_some());
+        let res = reopened.query_vector(&emb, 1, 64).unwrap();
+        assert!(res.ids.contains(&(id as usize)));
     }
 }
