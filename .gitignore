@@ -1,6 +1,10 @@
 /target
 benchmarks/target/
 benchmarks/Cargo.lock
+python/target/
+python/Cargo.lock
+python/mrl_index/*.so
+.pytest_cache/
 .DS_Store
 .agents/
 .cursor/
