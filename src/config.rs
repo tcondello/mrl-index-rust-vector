@@ -228,6 +228,10 @@ pub struct EngineConfig {
     /// Stage-2 bits per dim (2, 4, or 8). Ignored when disabled.
     #[serde(default = "default_stage2_bits")]
     pub stage2_bits: u8,
+    /// Optional leading rotated dims encoded/scored by Stage-2 (`None` → full `embed_dims`).
+    /// Must satisfy `64 <= stage2_dims <= embed_dims` when `stage2_rerank` is enabled.
+    #[serde(default)]
+    pub stage2_dims: Option<usize>,
     /// Opt-in Zstd-dictionary compression for `passages.bin` (default off).
     /// Prefer [`Self::passage_compression`]; kept for serde backward compatibility.
     #[serde(default)]
@@ -328,6 +332,7 @@ impl Default for EngineConfig {
             stage2_rerank: false,
             stage2_top_k: default_stage2_top_k(),
             stage2_bits: default_stage2_bits(),
+            stage2_dims: None,
             passages_zstd: false,
             passages_zstd_dict_bytes: default_passages_zstd_dict_bytes(),
             passage_compression: PassageCompression::None,
@@ -344,6 +349,28 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
+    /// Production profile for `google/embeddinggemma-2` (`768-d`, effective rank `512`):
+    /// locks `PaxBlock64` v2 (`Full64b`) + `Int8` Stage-2 (`stage2_dims = Some(512)`, `516 B/vec`,
+    /// `-33%` disk) + `ParallelPread` (`0 GiB` extra Stage-2 RAM) + `FSST` passage compression.
+    pub fn embedding_gemma2_profile() -> Self {
+        Self {
+            embed_dims: 768,
+            use_gemma2: true,
+            strata_depth: StrataDepth::Full64b,
+            shortlist_cand: 1024,
+            ivf_nlist: Some(1024),
+            ivf_nprobe: Some(128),
+            stage2_rerank: true,
+            stage2_top_k: 256,
+            stage2_bits: 8,
+            stage2_dims: Some(512),
+            stage2_io_mode: Stage2IoMode::ParallelPread,
+            stage2_quant_mode: Stage2QuantMode::Full4Bit,
+            passage_compression: PassageCompression::Fsst,
+            ..Self::default()
+        }
+    }
+
     /// Resolve passage codec, honoring legacy `passages_zstd`.
     #[inline]
     pub fn effective_passage_compression(&self) -> PassageCompression {
@@ -413,6 +440,14 @@ impl EngineConfig {
             }
             if self.stage2_bits != 2 && self.stage2_bits != 4 && self.stage2_bits != 8 {
                 return Err("stage2_bits must be 2, 4, or 8".into());
+            }
+            if let Some(sd) = self.stage2_dims {
+                if sd < 64 || sd > self.embed_dims {
+                    return Err(format!(
+                        "stage2_dims ({sd}) must be in [64, embed_dims ({})]",
+                        self.embed_dims
+                    ));
+                }
             }
         }
         let passage_mode = self.effective_passage_compression();
@@ -509,5 +544,24 @@ mod tests {
         let j = r#"{"strata_depth":"full64b","slab_residency":"mmap_willneed","numa_sharding":true,"shortlist_cand":256,"cs_tolerance":1.0,"stratum4_weight":0.2,"jit_batch_size":64,"io_read_workers":4,"ring_buffer_size":1024,"temporal_filter_enable":true,"embed_dims":768,"mrl_prefix":64,"final_top_k":10}"#;
         let cfg: EngineConfig = serde_json::from_str(j).unwrap();
         assert_eq!(cfg.prefix_codec, PrefixCodec::EdenProd);
+        assert_eq!(cfg.stage2_dims, None);
+    }
+
+    #[test]
+    fn embedding_gemma2_profile_and_stage2_dims_validation() {
+        let mut cfg = EngineConfig::embedding_gemma2_profile();
+        assert_eq!(cfg.embed_dims, 768);
+        assert_eq!(cfg.stage2_bits, 8);
+        assert_eq!(cfg.stage2_dims, Some(512));
+        assert_eq!(cfg.stage2_io_mode, Stage2IoMode::ParallelPread);
+        assert_eq!(cfg.passage_compression, PassageCompression::Fsst);
+        assert!(cfg.validate().is_ok());
+
+        cfg.stage2_dims = Some(32);
+        assert!(cfg.validate().unwrap_err().contains("stage2_dims"));
+        cfg.stage2_dims = Some(1024);
+        assert!(cfg.validate().unwrap_err().contains("stage2_dims"));
+        cfg.stage2_dims = None;
+        assert!(cfg.validate().is_ok());
     }
 }

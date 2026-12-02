@@ -170,7 +170,11 @@ impl Stage2Bits {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stage2Meta {
     pub n: usize,
+    /// Encoded/scored dimensions (equals `stage2_dims`; may be `< embed_dims` when truncated).
     pub dims: usize,
+    /// Explicit Stage-2 dimensions persisted in header bytes `32..36` (same as `dims`).
+    #[serde(default)]
+    pub stage2_dims: usize,
     pub bits: Stage2Bits,
     pub quant_mode: Stage2QuantMode,
     pub bytes_per_vec: usize,
@@ -192,6 +196,7 @@ impl Stage2Meta {
         Self {
             n,
             dims,
+            stage2_dims: dims,
             bits,
             quant_mode,
             bytes_per_vec: quant_mode.bytes_per_vec(dims, bits),
@@ -203,6 +208,7 @@ impl Stage2Meta {
         Self {
             n,
             dims,
+            stage2_dims: dims,
             bits,
             quant_mode: Stage2QuantMode::Full4Bit,
             bytes_per_vec: bits.bytes_per_vec(dims),
@@ -238,6 +244,11 @@ impl Stage2Store {
 
     pub fn bytes_per_vec(&self) -> usize {
         self.meta.bytes_per_vec
+    }
+
+    /// Number of leading dimensions encoded and scored by this Stage-2 store.
+    pub fn stage2_dims(&self) -> usize {
+        self.meta.stage2_dims
     }
 
     pub fn io_mode(&self) -> Stage2IoMode {
@@ -300,6 +311,38 @@ impl Stage2Store {
         Self::build_from_f32_quant_bits(path, rows, n, dims, quant_mode, quant_mode.bits())
     }
 
+    /// Build contiguous Stage-2 file encoding only the leading `stage2_dims` (`None` → `full_dims`).
+    ///
+    /// Validates `64 <= eff_dims <= full_dims` and persists `eff_dims` in header bytes `32..36`.
+    pub fn build_from_f32_with_dims<'a, F>(
+        path: impl AsRef<Path>,
+        rows: F,
+        n: usize,
+        full_dims: usize,
+        stage2_dims: Option<usize>,
+        quant_mode: Stage2QuantMode,
+        bits: Stage2Bits,
+    ) -> std::io::Result<Self>
+    where
+        F: Fn(usize) -> &'a [f32],
+    {
+        let eff_dims = stage2_dims.unwrap_or(full_dims);
+        if eff_dims < 64 || eff_dims > full_dims {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("stage2_dims ({eff_dims}) must be in [64, full_dims ({full_dims})]"),
+            ));
+        }
+        Self::build_from_f32_quant_bits(
+            path,
+            |i| &rows(i)[..eff_dims],
+            n,
+            eff_dims,
+            quant_mode,
+            bits,
+        )
+    }
+
     pub fn build_from_f32_quant_bits<'a, F>(
         path: impl AsRef<Path>,
         rows: F,
@@ -333,6 +376,7 @@ impl Stage2Store {
         header[24..28].copy_from_slice(&(meta.bytes_per_vec as u32).to_le_bytes());
         if version >= STAGE2_VERSION {
             header[28..32].copy_from_slice(&quant_mode.as_u32().to_le_bytes());
+            header[32..36].copy_from_slice(&(dims as u32).to_le_bytes());
         }
         file.write_all(&header)?;
 
@@ -437,14 +481,16 @@ impl Stage2Store {
 
     #[inline]
     fn score_bytes(&self, query: &[f32], bytes: &[u8], prefix_ip: f32) -> f32 {
+        debug_assert!(query.len() >= self.meta.dims);
+        let q = &query[..self.meta.dims];
         if self.meta.bits == Stage2Bits::Bit8 {
             let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
             let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
             let codes = &bytes[4..];
             return if self.meta.quant_mode.residual_encoding() {
-                prefix_ip + score_bit8(&query[MRL_PREFIX_DIMS..], codes, min_val, scale)
+                prefix_ip + score_bit8(&q[MRL_PREFIX_DIMS..], codes, min_val, scale)
             } else {
-                score_bit8(query, codes, min_val, scale)
+                score_bit8(q, codes, min_val, scale)
             };
         }
         let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
@@ -452,15 +498,15 @@ impl Stage2Store {
         let half = self.meta.bits.half_levels();
         match self.meta.quant_mode {
             Stage2QuantMode::Full4Bit => match self.meta.bits {
-                Stage2Bits::Bit4 => score_bit4(query, codes, scale, half),
-                Stage2Bits::Bit2 => score_bit2(query, codes, scale, half),
+                Stage2Bits::Bit4 => score_bit4(q, codes, scale, half),
+                Stage2Bits::Bit2 => score_bit2(q, codes, scale, half),
                 Stage2Bits::Bit8 => unreachable!(),
             },
             Stage2QuantMode::Residual4Bit => {
-                prefix_ip + score_bit4(&query[MRL_PREFIX_DIMS..], codes, scale, half)
+                prefix_ip + score_bit4(&q[MRL_PREFIX_DIMS..], codes, scale, half)
             }
             Stage2QuantMode::Residual2Bit => {
-                prefix_ip + score_bit2(&query[MRL_PREFIX_DIMS..], codes, scale, half)
+                prefix_ip + score_bit2(&q[MRL_PREFIX_DIMS..], codes, scale, half)
             }
         }
     }
@@ -471,9 +517,10 @@ impl Stage2Store {
     }
 
     /// Asymmetric IP: fp32 query × quantized corpus row.
+    /// Accepts `query.len() >= self.meta.dims` (auto-slices `&query[..self.meta.dims]`).
     #[inline]
     pub fn score_one(&self, query: &[f32], row: usize) -> f32 {
-        debug_assert_eq!(query.len(), self.meta.dims);
+        debug_assert!(query.len() >= self.meta.dims);
         debug_assert!(row < self.meta.n);
         match &self.backing {
             Stage2Backing::Mmap(mmap) => {
@@ -508,7 +555,7 @@ impl Stage2Store {
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
         let mut buf = vec![0u8; bpv];
         for i in 0..n {
-            encode_row(rows(i), quant_mode, bits, dims, &mut buf);
+            encode_row(&rows(i)[..dims], quant_mode, bits, dims, &mut buf);
             file.write_all(&buf)?;
         }
         file.sync_all()?;
@@ -625,6 +672,16 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
     } else {
         Stage2QuantMode::from_legacy_header(bits, dims, bytes_per_vec)
     };
+    let stage2_dims = if version >= STAGE2_VERSION {
+        let sd = u32::from_le_bytes(header[32..36].try_into().unwrap()) as usize;
+        if sd > 0 {
+            sd
+        } else {
+            dims
+        }
+    } else {
+        dims
+    };
     let expected_bpv = quant_mode.bytes_per_vec(dims, bits);
     if bytes_per_vec != expected_bpv {
         return Err(std::io::Error::new(
@@ -644,6 +701,7 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
     Ok(Stage2Meta {
         n,
         dims,
+        stage2_dims,
         bits,
         quant_mode,
         bytes_per_vec,
@@ -1049,6 +1107,66 @@ mod tests {
                 baselines = Some(top);
             }
         }
+    }
+
+    #[test]
+    fn stage2_dims_512_int8_roundtrip_and_full_query_scoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s2_int8_512.bin");
+        let rows: Vec<Vec<f32>> = (0..32)
+            .map(|r| {
+                (0..EMBED_DIMS_768)
+                    .map(|d| {
+                        if d < 512 {
+                            (((r * 29 + d * 13) % 700) as f32 / 350.0) - 1.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Stage2Store::build_from_f32_with_dims(
+            &path,
+            |i| rows[i].as_slice(),
+            32,
+            EMBED_DIMS_768,
+            Some(512),
+            Stage2QuantMode::Full4Bit,
+            Stage2Bits::Bit8,
+        )
+        .unwrap();
+
+        let store = Stage2Store::open_with_mode(&path, Stage2IoMode::ParallelPread, 0).unwrap();
+        assert_eq!(store.stage2_dims(), 512);
+        assert_eq!(store.meta().stage2_dims, 512);
+        assert_eq!(store.bytes_per_vec(), 516);
+        let ids: Vec<usize> = (0..32).collect();
+        // Pass full 768-d query; Stage2Store auto-slices &query[..512]
+        let top = store.rerank_top_k(&rows[11], &ids, 5);
+        assert_eq!(top[0].0, 11);
+
+        // Out-of-range stage2_dims must be rejected
+        assert!(Stage2Store::build_from_f32_with_dims(
+            dir.path().join("bad_lo.bin"),
+            |i| rows[i].as_slice(),
+            32,
+            EMBED_DIMS_768,
+            Some(32),
+            Stage2QuantMode::Full4Bit,
+            Stage2Bits::Bit8,
+        )
+        .is_err());
+        assert!(Stage2Store::build_from_f32_with_dims(
+            dir.path().join("bad_hi.bin"),
+            |i| rows[i].as_slice(),
+            32,
+            EMBED_DIMS_768,
+            Some(1024),
+            Stage2QuantMode::Full4Bit,
+            Stage2Bits::Bit8,
+        )
+        .is_err());
     }
 
     #[test]
