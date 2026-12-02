@@ -64,7 +64,7 @@ impl VectorMeta {
     pub fn offset_f32(self) -> f32 {
         f16::from_bits(self.offset).to_f32()
     }
-    /// ‖x[64:]‖₂ (mid + high-dim tail residual after the 4-bit MRL prefix).
+    /// `‖x[64:]‖₂` (mid + high-dim tail residual after the 4-bit MRL prefix).
     pub fn tail_norm_f32(self) -> f32 {
         f16::from_bits(self.tail_norm).to_f32()
     }
@@ -75,7 +75,7 @@ impl VectorMeta {
         self.flags as f32 / 255.0
     }
 
-    /// ‖x[64..192]‖₂ recovered from `tail_norm` and `flags`.
+    /// `‖x[64..192]‖₂` recovered from `tail_norm` and `flags`.
     #[inline]
     pub fn mid_norm_f32(self) -> f32 {
         let t = self.tail_norm_f32().max(0.0);
@@ -83,7 +83,7 @@ impl VectorMeta {
         ((1.0 - r * r).max(0.0).sqrt()) * t
     }
 
-    /// ‖x[192:]‖₂ recovered from `tail_norm` and `flags`.
+    /// `‖x[192:]‖₂` recovered from `tail_norm` and `flags`.
     #[inline]
     pub fn high_tail_norm_f32(self) -> f32 {
         self.rho_ratio() * self.tail_norm_f32().max(0.0)

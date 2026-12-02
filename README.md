@@ -39,26 +39,38 @@ Query (f32[768])
 `EngineConfig::default()` locks `embed_dims = 768`, `Stage2Bits::Bit8` (`Int8`), `Stage2IoMode::ParallelPread`, `PassageCompression::Fsst`, `shortlist_cand >= 256`, and auto-rank `stage2_dims`.
 
 ```rust
-use mrl_index::{EdenFit, EngineConfig, LiveIvfIndex, OrthogonalRotation};
+use mrl_index::eden::EdenFit;
+use mrl_index::{EngineConfig, LiveIvfIndex, OrthogonalRotation};
 
-// 1. Zero-config production defaults (768-d, Int8 ParallelPread, FSST, auto-rank Stage-2)
-let mut cfg = EngineConfig::default();
-cfg.stage2_rerank = true;
-cfg.shortlist_cand = 1024;
-cfg.stage2_top_k = 256;
-cfg.ivf_nlist = Some(1024);
-cfg.ivf_nprobe = Some(128);
-cfg.validate().unwrap();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Zero-config production defaults (768-d, Int8 ParallelPread, FSST, auto-rank Stage-2)
+    let mut cfg = EngineConfig::default();
+    cfg.stage2_rerank = true;
+    cfg.shortlist_cand = 1024;
+    cfg.stage2_top_k = 256;
+    cfg.ivf_nlist = Some(1024);
+    cfg.ivf_nprobe = Some(128);
+    cfg.validate()?;
 
-// 2. Fit mandatory covariance SVD rotation from Pass-1 sample (auto-selects stage2_dims=512 on Gemma-2)
-let rotation = OrthogonalRotation::fit_svd_from_sample(&sample_f32, n_sample, cfg.embed_dims).unwrap();
-let stage2_dims = cfg.resolve_stage2_dims(&rotation); // 512 on Gemma-2 (516 B/vec), 768 on full-rank models
+    // 2. Fit mandatory covariance SVD rotation from a Pass-1 sample
+    let (n_sample, dims) = (64, cfg.embed_dims);
+    let sample: Vec<f32> = (0..n_sample * dims)
+        .map(|i| (((i * 2654435761) % 1000) as f32 / 500.0) - 1.0)
+        .collect();
+    let rotation = OrthogonalRotation::fit_svd_from_sample(&sample, n_sample, dims)?;
+    let _stage2_dims = cfg.resolve_stage2_dims(&rotation); // 512 on Gemma-2, 768 on full-rank
 
-// 3. Create / open live IVF index (rotates inserts & queries automatically, persists rotation.f32)
-let eden = EdenFit::default_prefix(cfg.eden_seed);
-let mut index = LiveIvfIndex::create_bootstrap("./my-index", cfg, eden, rotation).unwrap();
-let id = index.insert_vector(&doc_emb, 0, 0).unwrap();
-let hits = index.query_vector(&query_emb, 128, 1024).unwrap();
+    // 3. Create live IVF index (rotates inserts & queries automatically, persists rotation.f32)
+    let eden = EdenFit::default_prefix(cfg.eden_seed);
+    let mut index = LiveIvfIndex::create_bootstrap("./my-index", cfg, eden, rotation)?;
+    let doc_emb = &sample[..dims];
+    let _id = index.insert_vector(doc_emb, 0, 0)?;
+
+    // 4. Query and inspect top hits (`QueryVectorResult`)
+    let hits = index.query_vector(doc_emb, 128, 1024)?;
+    println!("top_ids={:?} scan_ms={:.3}", &hits.ids[..hits.ids.len().min(5)], hits.scan_ms);
+    Ok(())
+}
 ```
 
 ### Python Quickstart

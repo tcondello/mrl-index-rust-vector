@@ -1,6 +1,6 @@
 //! Shared query orchestration: plan → scan → exact-IP rerank.
 //!
-//! [`IndexEngine`] and external benchmark harnesses both drive the same scan kernel
+//! [`crate::engine::IndexEngine`] and external benchmark harnesses both drive the same scan kernel
 //! through [`QueryPipeline`] so timing / shortlist identity stay aligned.
 
 use std::time::Instant;

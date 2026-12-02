@@ -1,4 +1,4 @@
-//! IVF coarse centroid routing over [`BlockHeader::coarse_cluster_id`].
+//! IVF coarse centroid routing over [`crate::block::BlockHeader::coarse_cluster_id`].
 //!
 //! **Mandatory MRL layout:** every IVF build requires `cluster_dims >= 64` and
 //! maintains a contiguous `nlist × 64` centroid-prefix table beside the full

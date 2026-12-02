@@ -48,9 +48,9 @@ huggingface-cli download astr010/msmarco-gemma2-smoke --repo-type dataset \
   --local-dir data/msmarco_gemma2/smoke
 huggingface-cli download astr010/msmarco-gemma2-1m --repo-type dataset \
   --local-dir data/msmarco_gemma2/1m
-python3 scripts/parquet_to_bench_bin.py data/msmarco_gemma2/smoke data/msmarco_gemma2/smoke_bin
-python3 scripts/parquet_to_bench_bin.py data/msmarco_gemma2/1m data/msmarco_gemma2/1m_bin
-cargo build --release --bin mrl-index
+python3 benchmarks/scripts/parquet_to_bench_bin.py data/msmarco_gemma2/smoke data/msmarco_gemma2/smoke_bin
+python3 benchmarks/scripts/parquet_to_bench_bin.py data/msmarco_gemma2/1m data/msmarco_gemma2/1m_bin
+cargo build --release --features cli --bin mrl-index
 
 ./target/release/mrl-index bench-retrieval \
   --label primitives-1m --data data/msmarco_gemma2/1m_bin \

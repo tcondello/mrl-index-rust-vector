@@ -8,6 +8,17 @@ repository = "https://github.com/tcondello/mrl-index-rust-vector"
 readme = "README.md"
 keywords = ["vector-search", "rag", "bitplane", "ann", "retrieval"]
 categories = ["database-implementations", "science"]
+exclude = [
+    "hf_jobs/",
+    "modal/",
+    "reports/",
+    "data/",
+    "docs/",
+    "benchmarks/",
+    "python/",
+    ".github/",
+    "AGENTS.md",
+]
 
 [lib]
 name = "mrl_index"

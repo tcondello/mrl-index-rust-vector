@@ -13,8 +13,8 @@ crate-type = ["cdylib"]
 [dependencies]
 half = "2"
 mrl_index = { path = ".." }
-numpy = { version = "0.24", features = ["half"] }
-pyo3 = { version = "0.24", features = ["extension-module"] }
+numpy = { version = "0.30", features = ["half"] }
+pyo3 = { version = "0.30", features = ["extension-module"] }
 rayon = "1"
 serde_json = "1"
 

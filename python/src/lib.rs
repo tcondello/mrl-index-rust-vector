@@ -183,100 +183,98 @@ impl PyMrlIndex {
         }
 
         let dir = PathBuf::from(&path);
-        let result: Result<(LiveIvfIndex, Option<PassageStore>), String> =
-            py.allow_threads(move || {
-                fs::create_dir_all(&dir).map_err(|e| format!("create dir failed: {e}"))?;
+        let result: Result<(LiveIvfIndex, Option<PassageStore>), String> = py.detach(move || {
+            fs::create_dir_all(&dir).map_err(|e| format!("create dir failed: {e}"))?;
 
-                // 1. Mandatory orthogonal SVD rotation + auto-rank stage2_dims.
-                let (raw_sample, sample_n) = build_sample(&vecs, n, dims, DEFAULT_SVD_SAMPLE);
-                let rot = OrthogonalRotation::fit_svd_from_sample(&raw_sample, sample_n, dims)
-                    .map_err(|e| format!("SVD rotation fit failed: {e}"))?;
-                let stage2_dims = rot.recommended_stage2_dims();
-                rot.save_dir(&dir)
-                    .map_err(|e| format!("save rotation.f32 failed: {e}"))?;
+            // 1. Mandatory orthogonal SVD rotation + auto-rank stage2_dims.
+            let (raw_sample, sample_n) = build_sample(&vecs, n, dims, DEFAULT_SVD_SAMPLE);
+            let rot = OrthogonalRotation::fit_svd_from_sample(&raw_sample, sample_n, dims)
+                .map_err(|e| format!("SVD rotation fit failed: {e}"))?;
+            let stage2_dims = rot.recommended_stage2_dims();
+            rot.save_dir(&dir)
+                .map_err(|e| format!("save rotation.f32 failed: {e}"))?;
 
-                // 2. Rotate all corpus vectors via SGEMM.
-                let rotated = rot.rotate_batch(&vecs, n);
+            // 2. Rotate all corpus vectors via SGEMM.
+            let rotated = rot.rotate_batch(&vecs, n);
 
-                // 3. Fit EDEN-prod 4-bit prefix quantizer on rotated sample.
-                let (rot_sample, rot_sample_n) =
-                    build_sample(&rotated, n, dims, DEFAULT_SVD_SAMPLE);
-                let eden = EdenFit::fit_prefix(
-                    (0..rot_sample_n).map(|i| &rot_sample[i * dims..(i + 1) * dims]),
-                    4,
-                    DEFAULT_SEED,
-                );
-                eden.save_json(dir.join("eden_prefix.json"))
-                    .map_err(|e| format!("save eden_prefix.json failed: {e}"))?;
+            // 3. Fit EDEN-prod 4-bit prefix quantizer on rotated sample.
+            let (rot_sample, rot_sample_n) = build_sample(&rotated, n, dims, DEFAULT_SVD_SAMPLE);
+            let eden = EdenFit::fit_prefix(
+                (0..rot_sample_n).map(|i| &rot_sample[i * dims..(i + 1) * dims]),
+                4,
+                DEFAULT_SEED,
+            );
+            eden.save_json(dir.join("eden_prefix.json"))
+                .map_err(|e| format!("save eden_prefix.json failed: {e}"))?;
 
-                // 4. Build IVF + PaxBlock64 v2 slab.
-                let resolved_nlist = nlist
-                    .unwrap_or_else(|| ((n as f64).sqrt().round() as usize).clamp(16, 16_384))
-                    .min(n)
-                    .max(1);
-                let encoder = EdenPrefixEncoder::new(dims, eden.clone());
-                let (blocks, ivf) = encode_ivf_packed(
-                    &encoder,
-                    |i| &rotated[i * dims..(i + 1) * dims],
-                    n,
-                    resolved_nlist,
-                    dims,
-                    DEFAULT_SEED,
-                    source::DOC,
-                );
-                save_ivf_index(&dir, &blocks, &ivf)
-                    .map_err(|e| format!("save IVF index failed: {e}"))?;
+            // 4. Build IVF + PaxBlock64 v2 slab.
+            let resolved_nlist = nlist
+                .unwrap_or_else(|| ((n as f64).sqrt().round() as usize).clamp(16, 16_384))
+                .min(n)
+                .max(1);
+            let encoder = EdenPrefixEncoder::new(dims, eden.clone());
+            let (blocks, ivf) = encode_ivf_packed(
+                &encoder,
+                |i| &rotated[i * dims..(i + 1) * dims],
+                n,
+                resolved_nlist,
+                dims,
+                DEFAULT_SEED,
+                source::DOC,
+            );
+            save_ivf_index(&dir, &blocks, &ivf)
+                .map_err(|e| format!("save IVF index failed: {e}"))?;
 
-                // 5. Build Int8 Stage-2 store at auto-ranked stage2_dims.
-                Stage2Store::build_from_f32_with_dims(
-                    dir.join("stage2.bin"),
-                    |i| &rotated[i * dims..(i + 1) * dims],
-                    n,
-                    dims,
-                    Some(stage2_dims),
-                    Stage2QuantMode::Full4Bit,
-                    Stage2Bits::Bit8,
+            // 5. Build Int8 Stage-2 store at auto-ranked stage2_dims.
+            Stage2Store::build_from_f32_with_dims(
+                dir.join("stage2.bin"),
+                |i| &rotated[i * dims..(i + 1) * dims],
+                n,
+                dims,
+                Some(stage2_dims),
+                Stage2QuantMode::Full4Bit,
+                Stage2Bits::Bit8,
+            )
+            .map_err(|e| format!("build stage2.bin failed: {e}"))?;
+
+            // 6. Save EngineConfig so MrlIndex.open(path) is zero-config.
+            let cfg = EngineConfig {
+                embed_dims: dims,
+                ivf_nlist: Some(resolved_nlist),
+                ivf_nprobe: Some(64.min(resolved_nlist)),
+                stage2_rerank: true,
+                stage2_bits: 8,
+                stage2_dims: Some(stage2_dims),
+                stage2_top_k: 256,
+                stage2_io_mode: Stage2IoMode::Auto,
+                passage_compression: PassageCompression::Fsst,
+                temporal_filter_enable: false,
+                ..EngineConfig::default()
+            };
+            cfg.validate()
+                .map_err(|e| format!("invalid engine config: {e}"))?;
+            let cfg_json = serde_json::to_string_pretty(&cfg)
+                .map_err(|e| format!("serialize config.json failed: {e}"))?;
+            fs::write(dir.join("config.json"), cfg_json)
+                .map_err(|e| format!("write config.json failed: {e}"))?;
+
+            // 7. Optional per-passage FSST text store.
+            let passages = if let Some(ts) = texts {
+                let (ps, _build_ms) = PassageStore::build_fsst_texts(
+                    dir.join("passages"),
+                    &ts,
+                    DEFAULT_FSST_SAMPLE_N,
                 )
-                .map_err(|e| format!("build stage2.bin failed: {e}"))?;
+                .map_err(|e| format!("build FSST passages failed: {e}"))?;
+                Some(ps)
+            } else {
+                None
+            };
 
-                // 6. Save EngineConfig so MrlIndex.open(path) is zero-config.
-                let cfg = EngineConfig {
-                    embed_dims: dims,
-                    ivf_nlist: Some(resolved_nlist),
-                    ivf_nprobe: Some(64.min(resolved_nlist)),
-                    stage2_rerank: true,
-                    stage2_bits: 8,
-                    stage2_dims: Some(stage2_dims),
-                    stage2_top_k: 256,
-                    stage2_io_mode: Stage2IoMode::Auto,
-                    passage_compression: PassageCompression::Fsst,
-                    temporal_filter_enable: false,
-                    ..EngineConfig::default()
-                };
-                cfg.validate()
-                    .map_err(|e| format!("invalid engine config: {e}"))?;
-                let cfg_json = serde_json::to_string_pretty(&cfg)
-                    .map_err(|e| format!("serialize config.json failed: {e}"))?;
-                fs::write(dir.join("config.json"), cfg_json)
-                    .map_err(|e| format!("write config.json failed: {e}"))?;
-
-                // 7. Optional per-passage FSST text store.
-                let passages = if let Some(ts) = texts {
-                    let (ps, _build_ms) = PassageStore::build_fsst_texts(
-                        dir.join("passages"),
-                        &ts,
-                        DEFAULT_FSST_SAMPLE_N,
-                    )
-                    .map_err(|e| format!("build FSST passages failed: {e}"))?;
-                    Some(ps)
-                } else {
-                    None
-                };
-
-                let live = LiveIvfIndex::open(&dir, cfg, eden)
-                    .map_err(|e| format!("open built index failed: {e}"))?;
-                Ok((live, passages))
-            });
+            let live = LiveIvfIndex::open(&dir, cfg, eden)
+                .map_err(|e| format!("open built index failed: {e}"))?;
+            Ok((live, passages))
+        });
 
         let (live, passages) = result.map_err(PyRuntimeError::new_err)?;
         Ok(Self { live, passages })
@@ -286,24 +284,23 @@ impl PyMrlIndex {
     #[classmethod]
     fn open(_cls: &Bound<'_, pyo3::types::PyType>, py: Python<'_>, path: String) -> PyResult<Self> {
         let dir = PathBuf::from(&path);
-        let result: Result<(LiveIvfIndex, Option<PassageStore>), String> =
-            py.allow_threads(move || {
-                let cfg_bytes = fs::read_to_string(dir.join("config.json"))
-                    .map_err(|e| format!("read config.json in {}: {e}", dir.display()))?;
-                let cfg: EngineConfig = serde_json::from_str(&cfg_bytes)
-                    .map_err(|e| format!("parse config.json: {e}"))?;
-                let eden = EdenFit::load_json(dir.join("eden_prefix.json"))
-                    .map_err(|e| format!("load eden_prefix.json: {e}"))?;
-                let live = LiveIvfIndex::open(&dir, cfg, eden)
-                    .map_err(|e| format!("open LiveIvfIndex: {e}"))?;
-                let pdir = dir.join("passages");
-                let passages = if pdir.join("passages.idx").is_file() {
-                    Some(PassageStore::open(&pdir).map_err(|e| format!("open PassageStore: {e}"))?)
-                } else {
-                    None
-                };
-                Ok((live, passages))
-            });
+        let result: Result<(LiveIvfIndex, Option<PassageStore>), String> = py.detach(move || {
+            let cfg_bytes = fs::read_to_string(dir.join("config.json"))
+                .map_err(|e| format!("read config.json in {}: {e}", dir.display()))?;
+            let cfg: EngineConfig =
+                serde_json::from_str(&cfg_bytes).map_err(|e| format!("parse config.json: {e}"))?;
+            let eden = EdenFit::load_json(dir.join("eden_prefix.json"))
+                .map_err(|e| format!("load eden_prefix.json: {e}"))?;
+            let live = LiveIvfIndex::open(&dir, cfg, eden)
+                .map_err(|e| format!("open LiveIvfIndex: {e}"))?;
+            let pdir = dir.join("passages");
+            let passages = if pdir.join("passages.idx").is_file() {
+                Some(PassageStore::open(&pdir).map_err(|e| format!("open PassageStore: {e}"))?)
+            } else {
+                None
+            };
+            Ok((live, passages))
+        });
 
         let (live, passages) = result.map_err(PyIOError::new_err)?;
         Ok(Self { live, passages })
@@ -347,7 +344,7 @@ impl PyMrlIndex {
 
         let live = &mut self.live;
         let passages = &mut self.passages;
-        let ids: Result<Vec<u64>, String> = py.allow_threads(move || {
+        let ids: Result<Vec<u64>, String> = py.detach(move || {
             let mut out = Vec::with_capacity(m);
             for i in 0..m {
                 let row = &vecs[i * d..(i + 1) * d];
@@ -405,8 +402,8 @@ impl PyMrlIndex {
         let live = &self.live;
         let passages = self.passages.as_ref();
 
-        let batch_res: Result<Vec<(Vec<i64>, Vec<f32>, Option<Vec<String>>)>, String> = py
-            .allow_threads(move || {
+        let batch_res: Result<Vec<(Vec<i64>, Vec<f32>, Option<Vec<String>>)>, String> =
+            py.detach(move || {
                 let run_one =
                     |qi: usize| -> Result<(Vec<i64>, Vec<f32>, Option<Vec<String>>), String> {
                         let q = &q_data[qi * d..(qi + 1) * d];

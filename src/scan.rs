@@ -107,15 +107,15 @@ pub struct QueryPlan {
     pub tail_fold_weights2: [f32; TAIL_FOLD_DIMS],
     pub tail_fold_base: f32,
     pub has_tail_fold: bool,
-    /// ‖q[192:]‖₂ — high-dim tail only (post-S1 residual).
+    /// `‖q[192:]‖₂` — high-dim tail only (post-S1 residual).
     pub q_tail_norm: f32,
-    /// ‖q[64..192]‖₂ — mid-band energy for split residual CS.
+    /// `‖q[64..192]‖₂` — mid-band energy for split residual CS.
     pub q_mid_norm: f32,
-    /// ‖q[64:]‖₂ — remainder after leading 64 dims (loose single-term CS).
+    /// `‖q[64:]‖₂` — remainder after leading 64 dims (loose single-term CS).
     pub q_after_prefix: f32,
     /// Alias of `q_tail_norm` (post-S1 residual energy).
     pub q_after_s1: f32,
-    /// Σ_d |tail_fold_q[d] · bit_scale| — max |s4_dot| over bit assignments.
+    /// `Σ_d |tail_fold_q[d] · bit_scale|` — max `|s4_dot|` over bit assignments.
     pub s4_abs_budget: f32,
     /// Σ q_d over prefix — for O(1) affine offset dot product.
     pub prefix_sum: f32,
