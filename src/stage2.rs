@@ -233,6 +233,107 @@ pub struct Stage2Store {
     file_bytes: u64,
 }
 
+/// Streaming sequential writer for Stage-2 quantized files (for multi-million-vector builds
+/// where the full corpus is never materialized in RAM).
+pub struct Stage2Writer {
+    writer: std::io::BufWriter<File>,
+    meta: Stage2Meta,
+    written: usize,
+}
+
+impl Stage2Writer {
+    /// Create a new Stage-2 file at `path` sized for `total_n` rows of `stage2_dims` dims.
+    pub fn create(
+        path: impl AsRef<Path>,
+        total_n: usize,
+        stage2_dims: usize,
+        quant_mode: Stage2QuantMode,
+        bits: Stage2Bits,
+    ) -> std::io::Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let meta = Stage2Meta::for_quant_mode_bits(total_n, stage2_dims, quant_mode, bits);
+        let file = File::create(path)?;
+        let mut writer = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
+        let mut header = [0u8; STAGE2_HEADER_BYTES];
+        header[0..4].copy_from_slice(&STAGE2_MAGIC.to_le_bytes());
+        let version = if quant_mode.residual_encoding() {
+            STAGE2_VERSION
+        } else if bits == Stage2Bits::Bit4 {
+            STAGE2_VERSION_LEGACY
+        } else {
+            STAGE2_VERSION
+        };
+        header[4..8].copy_from_slice(&version.to_le_bytes());
+        header[8..16].copy_from_slice(&(total_n as u64).to_le_bytes());
+        header[16..20].copy_from_slice(&(stage2_dims as u32).to_le_bytes());
+        header[20..24].copy_from_slice(&(bits.as_u8() as u32).to_le_bytes());
+        header[24..28].copy_from_slice(&(meta.bytes_per_vec as u32).to_le_bytes());
+        if version >= STAGE2_VERSION {
+            header[28..32].copy_from_slice(&quant_mode.as_u32().to_le_bytes());
+            header[32..36].copy_from_slice(&(stage2_dims as u32).to_le_bytes());
+        }
+        writer.write_all(&header)?;
+        Ok(Self {
+            writer,
+            meta,
+            written: 0,
+        })
+    }
+
+    pub fn meta(&self) -> &Stage2Meta {
+        &self.meta
+    }
+
+    /// Encode a contiguous batch of `n_rows` vectors (stride `full_dims`, using leading
+    /// `meta.dims`) in parallel via Rayon and append to disk.
+    pub fn write_batch(
+        &mut self,
+        rows_f32: &[f32],
+        n_rows: usize,
+        full_dims: usize,
+    ) -> std::io::Result<()> {
+        let dims = self.meta.dims;
+        let bpv = self.meta.bytes_per_vec;
+        let qm = self.meta.quant_mode;
+        let bits = self.meta.bits;
+        assert!(
+            full_dims >= dims,
+            "full_dims ({full_dims}) < stage2_dims ({dims})"
+        );
+        assert_eq!(rows_f32.len(), n_rows * full_dims);
+        let mut encoded = vec![0u8; n_rows * bpv];
+        encoded
+            .par_chunks_mut(bpv)
+            .enumerate()
+            .for_each(|(i, dst)| {
+                let row = &rows_f32[i * full_dims..i * full_dims + dims];
+                encode_row(row, qm, bits, dims, dst);
+            });
+        self.writer.write_all(&encoded)?;
+        self.written += n_rows;
+        Ok(())
+    }
+
+    /// Flush, sync, and verify exact row count.
+    pub fn finish(mut self) -> std::io::Result<Stage2Meta> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_all()?;
+        if self.written != self.meta.n {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Stage2Writer wrote {} rows, expected {}",
+                    self.written, self.meta.n
+                ),
+            ));
+        }
+        Ok(self.meta)
+    }
+}
+
 impl Stage2Store {
     pub fn meta(&self) -> &Stage2Meta {
         &self.meta
