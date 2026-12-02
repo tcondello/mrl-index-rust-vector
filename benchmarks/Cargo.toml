@@ -1,0 +1,33 @@
+[package]
+name = "mrl_benchmarks"
+version = "0.3.5"
+edition = "2021"
+publish = false
+description = "Dataset loaders and retrieval benchmark harnesses for mrl-index (MS MARCO, USearchWiki, FineWeb-Edu)"
+
+[lib]
+name = "mrl_benchmarks"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omeans_usearchwiki_e2e"
+path = "src/bin/omeans_usearchwiki_e2e.rs"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+half = { version = "2", features = ["bytemuck"] }
+memmap2 = "0.9"
+mrl_index = { path = ".." }
+rand = "0.8"
+rand_chacha = "0.3"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3

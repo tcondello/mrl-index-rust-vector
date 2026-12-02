@@ -8,10 +8,8 @@
 
 #![allow(clippy::needless_range_loop)]
 
-pub mod benchmark;
 pub mod block;
 pub mod config;
-pub mod corpus;
 pub mod delta;
 pub mod eden;
 pub mod embed;
@@ -23,19 +21,15 @@ pub mod ivf;
 pub mod live_ivf;
 pub mod lowprec;
 pub mod passage;
-pub mod passage_bench;
 pub mod pipeline;
 pub mod quantize;
 pub mod rerank;
-pub mod retrieval_bench;
 pub mod ring;
 pub mod rotate;
 pub mod rotation;
 pub mod scan;
 pub mod segment;
 pub mod stage2;
-pub mod usearchwiki;
-pub mod usearchwiki_e2e;
 
 pub use block::{PaxBlock64, VectorId, BLOCK_BYTES, VECTORS_PER_BLOCK};
 pub use config::{
