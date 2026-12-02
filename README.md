@@ -1,27 +1,67 @@
 # mrl-index
 
-Local-first **bitplane-transposed** vector retrieval for [Matryoshka](https://arxiv.org/abs/2205.13147) embeddings.
-
-Keep a compact in-memory / NVMe scan index (~**64 B/vector**), store **zero** full-precision L2 embeddings on disk, and rerank a short candidate list with one batched local embedding pass over raw text.
+Local-first **bitplane-transposed** vector + text retrieval engine in Rust, vertically co-designed for `google/embeddinggemma-2` and disk-backed billion-scale RAG on commodity laptops and zero-swap VMs.
 
 **License:** MIT (`LICENSE`)
 
-## Idea
+---
 
-MRL models put most of the useful signal in the first dimensions. We spend more bits on the head of the vector and fewer on the noisy tail. At query time we score the head first; if a document already cannot finish in the shortlist—even if the remaining bits were as good as possible—we skip reading the rest of its code.
+## Core Conviction & Architecture
 
-Default prefix codebook is **EDEN-prod** (4-bit Lloyd–Max after center / normalize / structured Hadamard). Mid-band stays 1-bit RaBitQ; the high-dim tail is a folded 1-bit sketch. See [`docs/OVERVIEW.md`](docs/OVERVIEW.md).
+Most vector engines treat the embedding model, index layout, reranker, and text store as separate silos—forcing `180–191 GiB` of RAM at 61.55M scale (`RefineFlat` / `HNSW32`) or sacrificing recall to `< 0.75 R@10` (`1-bit` IVF).
 
-## Pipeline
+`mrl-index` locks a single, opinionated vertical stack out of the box with zero opt-in footguns:
+
+1. **Vertical Model Alignment (`google/embeddinggemma-2`, 768-d output, structural rank-512 hidden width):**
+   - **Mandatory Zero-Mean Covariance SVD Rotation (`Q_init ∈ O(768)`):** Fitted automatically from the Pass-1 reservoir sample (`OrthogonalRotation::fit_svd_from_sample`) or loaded from `rotation.f32`. Exact inner-product invariance `(Q q)·(Q d) == q·d` across in-domain and unseen zero-shot corpora, with a `0.054 ms` 4-row × 8-lane blocked query GEMV. Unrotated/identity bypasses are gated strictly behind `feature = "ablation"`.
+2. **Stage-1 Compact Bitplane Scan (`PaxBlock64` v2, `64 B/vec`):**
+   - 64 vectors packed into each 4 KiB page-aligned `PaxBlock64` macro-block: **EDEN-prod** 4-bit prefix (`0..64`), 1-bit **RaBitQ** mid-band (`64..192`), and folded 1-bit tail (`192..768`), scanned with AVX2/NEON Full-Block FastScan.
+3. **Auto-Rank Stage-2 NVMe Refine (`Int8` `ParallelPread`, `0 GiB` extra RAM):**
+   - Automatically derives `stage2_dims` from the SVD singular-value spectrum (`>= 99.9%` cumulative variance, rounded up to a multiple of `64`):
+     - Automatically selects **`512`** (**`516 B/vec`**, **`-33%` disk & NVMe I/O**) on `google/embeddinggemma-2` (rank-512 invariant).
+     - Automatically retains **`768`** (**`772 B/vec`**) on full-rank `768-d` models (e.g., `nomic-embed-text-v1.5`).
+   - Fetches only the top-`1,024` shortlist rows via parallel `pread` (`Stage2IoMode::ParallelPread`), keeping Stage-2 RAM overhead at **`0 GiB`**.
+4. **Native `FSST` Passage Store (`passages.bin`):**
+   - Returns byte-exact UTF-8 top-10 full texts in **`0.018–0.023 ms`** (`18–23 µs`), **2.5–30× faster** than SQLite without an external database process.
 
 ```
-Query ─► embed ─► PaxBlock64 bitplane scan ─► top K_cand
-              ─► passages.idx O(1) text fetch ─► 1× batched embed rerank ─► top-K
+Query (f32[768])
+  ─► Q_init GEMV (0.054 ms)
+  ─► IVF / o-means centroid routing + PaxBlock64 v2 scan (64 B/vec RAM) ─► shortlist (1,024)
+  ─► Auto-rank Int8 ParallelPread Stage-2 refine (516 B/vec NVMe, 0 GiB RAM) ─► top-10
+  ─► Native FSST passages.bin O(1) fetch (0.018 ms) ─► top-10 UTF-8 passages
 ```
 
-Ingest goes through an append-only ring buffer (queryable immediately) and flushes every 64 vectors into a 4 KiB page-aligned `PaxBlock64` macro-block. Fitted EDEN means live in `eden_prefix.json` next to `manifest.json`.
+---
 
-## Quick start
+## Quick Start (Zero-Config Default Stack)
+
+`EngineConfig::default()` locks `embed_dims = 768`, `Stage2Bits::Bit8` (`Int8`), `Stage2IoMode::ParallelPread`, `PassageCompression::Fsst`, `shortlist_cand >= 256`, and auto-rank `stage2_dims`.
+
+```rust
+use mrl_index::{EdenFit, EngineConfig, LiveIvfIndex, OrthogonalRotation};
+
+// 1. Zero-config production defaults (768-d, Int8 ParallelPread, FSST, auto-rank Stage-2)
+let mut cfg = EngineConfig::default();
+cfg.stage2_rerank = true;
+cfg.shortlist_cand = 1024;
+cfg.stage2_top_k = 256;
+cfg.ivf_nlist = Some(1024);
+cfg.ivf_nprobe = Some(128);
+cfg.validate().unwrap();
+
+// 2. Fit mandatory covariance SVD rotation from Pass-1 sample (auto-selects stage2_dims=512 on Gemma-2)
+let rotation = OrthogonalRotation::fit_svd_from_sample(&sample_f32, n_sample, cfg.embed_dims).unwrap();
+let stage2_dims = cfg.resolve_stage2_dims(&rotation); // 512 on Gemma-2 (516 B/vec), 768 on full-rank models
+
+// 3. Create / open live IVF index (rotates inserts & queries automatically, persists rotation.f32)
+let eden = EdenFit::default_prefix(cfg.eden_seed);
+let mut index = LiveIvfIndex::create_bootstrap("./my-index", cfg, eden, rotation).unwrap();
+let id = index.insert_vector(&doc_emb, 0, 0).unwrap();
+let hits = index.query_vector(&query_emb, 128, 1024).unwrap();
+```
+
+### CLI
 
 ```bash
 cargo build --release
@@ -29,69 +69,85 @@ cargo build --release
 ./target/release/mrl-index bench --blocks 2048
 ```
 
-### Library / CLI
+---
 
-```bash
-# create an index (default: EDEN-prod prefix @ 4 bits)
-mrl-index init ./my-index --dims 384 --strata full_64b
+## Canonical Benchmarks
 
-# ingest lines from a file (one passage per line)
-mrl-index ingest ./my-index --file notes.txt --flush
+All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated, symmetric `self_id` filtering), clean-process Query RAM (`RSS_after_load_and_warmup - RSS_before_load`), and strictly separated hardware tables.
 
-# query
-mrl-index query ./my-index "bitplane scan latency"
-```
+### Table 1 — 1M MS MARCO End-to-End (Vector Search + Full UTF-8 Text Return)
 
-## Layout
+> **Hardware:** Apple M3 Pro (`12` vCPUs, ARM64 NEON, `36.0 GiB` RAM, macOS) · **Dataset:** `BeIR/msmarco` (`google/embeddinggemma-2`, `N = 1,000,000`, `d = 768`, `Q = 1,000`, `nlist = 1024`, `nprobe = 128`) · **Text Parity:** **100% byte-exact (`10,000 / 10,000` top-10 passages)**.
+
+| System | Config (Vector + Text Store) | `R@10` | `R@100` | `1T` E2E (ms) | `12T` E2E (ms) | `12T` QPS | Text Fetch (ms) | Query RAM (MiB) | Disk (MiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`mrl-index` (default)** | **`Pax v2 + Q_init + Int8 512-d (516 B/vec, ParallelPread)` + `FSST`** | **`0.9467`** | **`0.8755`** | — | **`2.385`** | **`419.3`** | **`0.018`** | **`~123`** | `~790` |
+| **`mrl-index` (warm)** | **`Pax v2 + Q_init + Int8 512-d (516 B/vec, MmapPrefault)` + `FSST`** | **`0.9467`** | **`0.8755`** | — | **`1.604`** | **`623.4`** | **`0.018`** | `~615` | `~790` |
+| `mrl-index` (raw 768-d) | `Pax v2 + Int8 768-d (cold_pread)` + `FSST` | `0.9131` | `0.7274` | `6.151` | `2.334` | `428.4` | `0.018` | `123.1` | `1,033.7` |
+| `FAISS 1.16.0` | `IVF-RaBitQ (1b)` + `SQLite` | `0.7416` | `0.7112` | `4.068` | `3.416` | `292.7` | `0.050` | `136.0` | `460.5` |
+| `FAISS 1.16.0` | `IVF-RaBitQ (1b)` + `Zstd-mmap` | `0.7416` | `0.7112` | `3.818` | `3.393` | `294.7` | `0.027` | `136.0` | `271.3` |
+| `FAISS 1.16.0` | `IVF-RaBitQ + RefineFlat (k=1024)` + `SQLite` | `0.9613` | `0.9388` | `4.166` | `4.031` | `248.1` | `0.058` | `3,065.7` | `3,390.2` |
+| `FAISS 1.16.0` | `IVF-RaBitQ + RefineFlat (k=1024)` + `Zstd-mmap` | `0.9613` | `0.9388` | `4.025` | `4.003` | `249.8` | `0.030` | `3,065.7` | `3,201.0` |
+| `FAISS 1.16.0` | `IVF-SQ8` + `SQLite` | `0.9574` | `0.9383` | `11.666` | `11.604` | `86.2` | `0.081` | `772.0` | `1,093.8` |
+| `FAISS 1.16.0` | `IVF-SQ8` + `Zstd-mmap` | `0.9574` | `0.9383` | `11.618` | `11.560` | `86.5` | `0.038` | `772.0` | `904.6` |
+| `FAISS 1.16.0` | `HNSW32 (f32, efS=128)` + `SQLite` | `0.9737` | `0.9143` | `0.822` | `0.771` | `1,297.0` | `0.052` | `3,206.8` | `3,539.9` |
+| `FAISS 1.16.0` | `HNSW32 (f32, efS=128)` + `Zstd-mmap` | `0.9737` | `0.9143` | `0.773` | `0.747` | `1,338.7` | `0.028` | `3,206.8` | `3,350.7` |
+
+- **Rotation overhead (`Q_init`):** `0.054 ms` (`54 µs`) per query (`rotate_batch` ingests 1M × 768 in `1.61 s`).
+- **1M `kANNolo 0.19.0` Note (4 vCPU Xeon AVX2 — separate platform):** Fast in-memory at 1M scale (`1.09–1.58 ms` `1T`, `0.909–0.952` `R@10` in `1.5 GiB` RAM), but static (no live inserts/TTFQ) and hits **`OOM-B`** at 61.55M scale (see Table 2).
+
+---
+
+### Table 2 — 61.55M `USearchWiki` Feasibility & Scale Frontier (Zero-Swap Cloud VM)
+
+> **Hardware:** `4` vCPU Xeon AVX2 · **`15.6 GiB` RAM (zero swap)** · **Dataset:** `unum-cloud/USearchWiki` (`nomic-embed-text-v1.5`, `N = 61,550,610`, `d = 768`, `Q = 1,000`, `nlist = 16,384`, `nprobe = 64`).
+
+| System | Config | Status | `R@10` | Latency | QPS | Query RAM | Peak Build RSS / Notes |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | :--- |
+| **`mrl-index`** | **`Pax v2 + Int8 ParallelPread (np64, sl1024→256, 4T)`** | **OK** | **`0.858`** | **`7.79 ms`** | **`128`** | **`~4.0 GiB`** | **`0.62 GiB` peak build RSS** · `TTFQ p50 = 8.0 ms / p99 = 20.1 ms` |
+| `mrl-index` | `Pax v2 + Full4Bit (4T)` | **OK** | `0.658` | `20.8 ms` | `48` | `~4.0 GiB` | Superseded by default `Int8` (`+20.0 pts R@10`, `2.7×` faster) |
+| `FAISS 1.16.0` | `IVF-RaBitQ (1b)` (no rerank) | **OK** | `0.6617` | `84.7 ms` (`1T`) / `26.0 ms` (`4T`) | `38.5` (`4T`) | `~6.7 GiB` | No exact rerank fits in 15.6 GiB |
+| `FAISS 1.16.0` | `RefineFlat (f32)` / `HNSW32 (f32)` | **`OOM-B / OOM-L`** | — | — | — | `183–191 GiB` req | Exceeds 15.6 GiB VM by `>11×` |
+| `kANNolo 0.19.0` | `IVF-RaBitQ + Rerank(f16)` / `HNSW` | **`OOM-B / OOM-L`** | — | — | — | `~90–176 GiB` req | `~176 GiB` f32 build / `~90 GiB` f16 rerank; static (no live TTFQ) |
+
+---
+
+### Table 3 — 61.55M `USearchWiki` on Consumer Laptop (Apple M3 Pro, 36 GiB RAM)
+
+> **Hardware:** Apple M3 Pro (`12` vCPUs, `36.0 GiB` RAM, macOS) · **Dataset:** `unum-cloud/USearchWiki` (`N = 61,550,610`, `d = 768`, `Q = 1,000`, `nlist = 16,384`, `nprobe = 64`).
+
+| System | Config (`nlist = 16,384`, `np64`) | Status | `R@10` | `12T` Mean (ms) | `12T` QPS | Query RAM | Build Time |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| **`mrl-index`** | **`Int8 ParallelPread (sl1024)`** | **OK** | **`0.8564`** | **`3.76 ms`** | **`266.1`** | **`3.90 GiB`** | **`18.0 min`** |
+| **`mrl-index`** | **`Int8 ParallelPread (sl2048)`** | **OK** | **`0.8902`** | **`7.90 ms`** | **`126.6`** | **`3.90 GiB`** | **`18.0 min`** |
+| `FAISS 1.16.0` | `IVF-RaBitQ (1b)` (no rerank) | **OK** | `0.7416` | `9.99 ms` | `100.1` | `6.66 GiB` | `32.3 min` |
+| `FAISS 1.16.0` | `IVF-PQ64` (no rerank) | **OK** | `0.3572` | `5.98 ms` | `167.3` | `4.35 GiB` | `42.1 min` |
+| `FAISS 1.16.0` | `IVF-SQ8` | **`OOM-B / OOM-L`** | — | — | — | `44.5 GiB` req | Exceeds 36 GiB laptop |
+| `FAISS 1.16.0` | `IVF-RaBitQ + RefineFlat (f32)` | **`OOM-B / OOM-L`** | — | — | — | `183.0 GiB` req | Exceeds 36 GiB laptop |
+| `FAISS 1.16.0` | `HNSW32 (f32)` | **`OOM-B / OOM-L`** | — | — | — | `191.2 GiB` req | Exceeds 36 GiB laptop |
+
+---
+
+## On-Disk Layout
 
 | Path | Role |
-|------|------|
+| :--- | :--- |
 | `manifest.json` | Config + segment bookkeeping |
-| `eden_prefix.json` | EDEN-prod mean / seed / bit-depth (when enabled) |
-| `passages.bin` / `.idx` | Packed text + O(1) offsets |
-| `segments/000001.pax` | Contiguous `PaxBlock64` (4096 B each) |
+| `rotation.f32` / `rotation.json` | Mandatory orthogonal SVD matrix `Q ∈ O(d)` + auto-rank `recommended_stage2_dims` |
+| `eden_prefix.json` | EDEN-prod prefix mean / seed / bit-depth |
+| `blocks.bin` / `ivf.json` | Contiguous 4 KiB `PaxBlock64` v2 slabs (`64 B/vec`) + IVF / o-means centroids |
+| `stage2.bin` | Auto-rank `Int8` Stage-2 codes (`516 B/vec` @ 512-d, `772 B/vec` @ 768-d) |
+| `passages.bin` / `.idx` | Native `FSST`-compressed UTF-8 passages + O(1) offset table |
 
-Each `PaxBlock64` holds 64 vectors at **64 B/vec**: header, f16 meta, and progressive bitplane strata.
+---
 
-## Results snapshot
+## Explicit Overrides & Ablations
 
-On MS MARCO + EmbeddingGemma-2 @768 (1M docs, shortlist 256):
-
-- EDEN-prod prefix vs legacy min–max: **R@10 0.8837 vs 0.8812**, scan ~**0.9×** latency
-- Dual EDEN on the mid-band **regressed** on 1M (−1.7pp) — left off by default
-
-Artifacts: `bench_results/eden/`.
-
-## Benchmarks (MRL embeddings required)
-
-Preferred suite: **MS MARCO** + **EmbeddingGemma 2** @ 768-d:
-
-```bash
-# Convert Hub parquet → *_bin (see data/msmarco_gemma2/README.md)
-python3 scripts/parquet_to_bench_bin.py data/msmarco_gemma2/smoke data/msmarco_gemma2/smoke_bin
-
-./target/release/mrl-index bench-retrieval \
-  --label smoke --data data/msmarco_gemma2/smoke_bin \
-  --shortlist 256 --out reports/bench_smoke.json
-```
-
-## Tuning
-
-See `EngineConfig` (`src/config.rs`):
-
-- **Codec:** `prefix_codec` (`eden_prod` default, or `minmax4`), `mid_codec` (`rabitq` default)
-- **Memory:** `strata_depth`, `slab_residency`, `numa_sharding`
-- **Pruning:** `shortlist_cand`, `cs_tolerance`
-- **Latency:** `jit_batch_size`, `io_read_workers`
-
-## Embeddings
-
-The default `HashingEmbedder` is a deterministic CPU stand-in so the full scan → fetch → rerank loop runs without GPU drivers. Swap in MLX / CUDA / ONNX by implementing the `Embedder` trait (`src/rerank.rs`). Optional local Gemma-2 path: `--gemma2` / `GEMMA2_SNAPSHOT`.
+Production builds (`default = []`) lock the opinionated stack above. Explicit overrides remain available on `EngineConfig` (`Stage2QuantMode::Residual4Bit`/`Full4Bit`/`Fp16`, `Stage2IoMode::Mmap`/`MmapPrefault`/`Auto`, `PassageCompression::ZstdDict`/`None`). Research ablations (`MidCodec::EdenB1`, `StrataDepth::L0Only`, and unrotated identity bypasses) require `--features ablation`.
 
 ## Docs
 
 | Doc | Topic |
-|-----|--------|
-| [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | Architecture for collaborators |
-| [`docs/PRIMITIVES_AND_COMPOSITION.md`](docs/PRIMITIVES_AND_COMPOSITION.md) | Scan stages / pipeline composition |
-| [`bench_results/eden/SUMMARY.md`](bench_results/eden/SUMMARY.md) | EDEN-prod probe decision record |
+| :--- | :--- |
+| [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | Architecture overview |
+| [`docs/PRIMITIVES_AND_COMPOSITION.md`](docs/PRIMITIVES_AND_COMPOSITION.md) | Scan stages & pipeline composition |

@@ -87,16 +87,16 @@ pub enum SlabResidency {
     DirectNvme,
 }
 
-/// Opt-in compression for `passages.bin` text payloads.
+/// Compression for `passages.bin` text payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PassageCompression {
-    /// Raw UTF-8 (default; backward compatible).
-    #[default]
+    /// Raw UTF-8 (explicit override).
     None,
     /// Shared Zstd dictionary (optionally 4 KiB chunked).
     ZstdDict,
-    /// Per-passage FSST with a ~2 KiB static symbol table (no chunk framing).
+    /// Per-passage FSST with a ~2 KiB static symbol table (production default).
+    #[default]
     Fsst,
 }
 
@@ -110,11 +110,11 @@ pub enum Stage2IoMode {
     Mmap,
     /// Mmap + `MADV_WILLNEED` (and page touch) at open for <RAM indexes.
     MmapPrefault,
-    /// No full-file mmap; parallel `pread` of shortlist rows by file offset.
+    /// No full-file mmap; parallel `pread` of shortlist rows by file offset (production default).
+    #[default]
     ParallelPread,
     /// `MmapPrefault` when Stage-2 file ≤ [`EngineConfig::stage2_auto_mmap_bytes`],
     /// else `ParallelPread`.
-    #[default]
     Auto,
 }
 
@@ -278,7 +278,7 @@ fn default_stage2_top_k() -> usize {
 }
 
 fn default_stage2_bits() -> u8 {
-    4
+    8
 }
 
 fn default_delta_compact_threshold() -> usize {
@@ -317,7 +317,7 @@ impl Default for EngineConfig {
             io_read_workers: 4,
             ring_buffer_size: 1024,
             temporal_filter_enable: true,
-            embed_dims: 384,
+            embed_dims: 768,
             mrl_prefix: 64,
             final_top_k: 10,
             use_gemma2: false,
@@ -335,10 +335,10 @@ impl Default for EngineConfig {
             stage2_dims: None,
             passages_zstd: false,
             passages_zstd_dict_bytes: default_passages_zstd_dict_bytes(),
-            passage_compression: PassageCompression::None,
+            passage_compression: PassageCompression::Fsst,
             delta_compact_threshold: default_delta_compact_threshold(),
             ivf_auto_promote_threshold: default_ivf_auto_promote_threshold(),
-            stage2_io_mode: Stage2IoMode::Auto,
+            stage2_io_mode: Stage2IoMode::ParallelPread,
             stage2_auto_mmap_bytes: default_stage2_auto_mmap_bytes(),
             stage2_quant_mode: Stage2QuantMode::Full4Bit,
             prefault_pax: false,
@@ -369,6 +369,17 @@ impl EngineConfig {
             passage_compression: PassageCompression::Fsst,
             ..Self::default()
         }
+    }
+
+    /// Resolve Stage-2 encoded/scored dimensions:
+    /// uses the auto-rank recommendation from the SVD spectrum (`rotation.recommended_stage2_dims()`)
+    /// unless an explicit `stage2_dims` override is set (for ablations/tests).
+    #[inline]
+    pub fn resolve_stage2_dims(&self, rotation: &crate::rotation::OrthogonalRotation) -> usize {
+        let raw = self
+            .stage2_dims
+            .unwrap_or_else(|| rotation.recommended_stage2_dims());
+        raw.clamp(64.min(self.embed_dims), self.embed_dims)
     }
 
     /// Resolve passage codec, honoring legacy `passages_zstd`.
@@ -499,9 +510,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_shortlist_is_256() {
-        assert_eq!(EngineConfig::default().shortlist_cand, 256);
-        assert_eq!(PrefixCodec::default(), PrefixCodec::EdenProd);
+    fn default_production_stack_is_locked() {
+        let cfg = EngineConfig::default();
+        assert_eq!(cfg.embed_dims, 768);
+        assert!(cfg.shortlist_cand >= 256);
+        assert_eq!(cfg.stage2_bits, 8);
+        assert_eq!(cfg.stage2_io_mode, Stage2IoMode::ParallelPread);
+        assert_eq!(cfg.passage_compression, PassageCompression::Fsst);
+        assert_eq!(cfg.prefix_codec, PrefixCodec::EdenProd);
+        assert_eq!(cfg.stage2_dims, None);
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

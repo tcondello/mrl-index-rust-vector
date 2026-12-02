@@ -6,7 +6,9 @@
 use std::time::Instant;
 
 use crate::block::{PaxBlock64, VectorId, VECTORS_PER_BLOCK};
-use crate::config::{EngineConfig, MidCodec, PrefixCodec};
+#[cfg(feature = "ablation")]
+use crate::config::MidCodec;
+use crate::config::{EngineConfig, PrefixCodec};
 use crate::eden::EdenFit;
 use crate::embed::dot;
 use crate::scan::{

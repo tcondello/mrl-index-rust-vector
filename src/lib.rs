@@ -59,7 +59,10 @@ pub use passage::{
 };
 pub use pipeline::{QueryPipeline, ScanPhase};
 pub use rerank::{Embedder, PackedTokenBatch, QuerySession, RerankHit, UnifiedEmbedder};
-pub use rotation::{OrthogonalRotation, RotationMeta};
+pub use rotation::{
+    auto_stage2_dims_from_singular_values, auto_stage2_dims_from_variances, OrthogonalRotation,
+    RotationMeta, AUTO_RANK_VARIANCE_THRESHOLD,
+};
 pub use scan::{
     avx2_prefix_fastscan_available, set_force_scalar_prefix_scan, QueryPlan, ScanStats, ScoredHit,
     Shortlist,

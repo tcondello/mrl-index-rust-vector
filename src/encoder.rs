@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use crate::block::{PaxBlock64, VECTORS_PER_BLOCK};
 use crate::eden::EdenFit;
-use crate::quantize::{
-    encode_block, encode_block_from_augmented, encode_block_with_fit, encode_block_with_fits,
-};
+#[cfg(feature = "ablation")]
+use crate::quantize::encode_block_with_fits;
+use crate::quantize::{encode_block, encode_block_from_augmented, encode_block_with_fit};
 use crate::rerank::{PackedTokenBatch, UnifiedEmbedder};
 use crate::rotate::AUGMENTED_FULL_DIMS;
 
