@@ -16,6 +16,7 @@ exclude = [
     "docs/",
     "benchmarks/",
     "python/",
+    "notebooks/",
     ".github/",
     "AGENTS.md",
 ]
