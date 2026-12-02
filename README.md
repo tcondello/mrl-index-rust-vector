@@ -61,10 +61,29 @@ let id = index.insert_vector(&doc_emb, 0, 0).unwrap();
 let hits = index.query_vector(&query_emb, 128, 1024).unwrap();
 ```
 
+### Python Quickstart
+
+```bash
+pip install maturin numpy
+maturin develop --release --manifest-path python/Cargo.toml
+```
+
+```python
+import numpy as np
+from mrl_index import MrlIndex
+
+vecs = np.random.randn(512, 768).astype(np.float32)
+vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+texts = [f"Doc #{i}: local-first Matryoshka retrieval" for i in range(512)]
+
+idx = MrlIndex.build("./my_index", vecs, texts=texts)  # auto-fits SVD + Int8 + FSST
+ids, scores, hits = idx.search(vecs[7], k=3)
+```
+
 ### CLI
 
 ```bash
-cargo build --release
+cargo build --release --features cli
 ./target/release/mrl-index demo --docs 2048
 ./target/release/mrl-index bench --blocks 2048
 ```
@@ -128,6 +147,31 @@ All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated, sym
 
 ---
 
+### Table 4 — 37M `FineWeb-Edu` (`google/embeddinggemma-2`, Auto-Rank `stage2_dims = 512`)
+
+> **Dataset:** `astr010/fineweb-edu-100m-embeddinggemma2` (`google/embeddinggemma-2`, `N = 37,000,000`, `d = 768`, `Q = 1,000` held-out queries, `nlist = 8,192`, auto-rank `stage2_dims = 512` / `516 B/vec`).
+
+#### 4a. Consumer Laptop — Apple M3 Pro (`12T` / `36.0 GiB` RAM, macOS)
+
+> **Build:** `9.7 min` (`5.66 GiB` peak build RSS) · **Query RSS (`ParallelPread`):** `3.00 GiB`
+
+| Config (`nlist = 8,192`, `sl = 1024`) | Stage-2 I/O | `R@10` | `12T` Mean (ms) | `12T` QPS | Query RSS | Notes |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`mrl-index` (`np64`, default)** | **`ParallelPread`** | **`0.9524`** | **`12.43 ms`** | **`80.5`** | **`3.00 GiB`** | `0 GiB` extra Stage-2 RAM |
+| **`mrl-index` (`np128`)** | **`ParallelPread`** | **`0.9575`** | **`14.67 ms`** | **`68.2`** | **`3.00 GiB`** | High-recall disk-backed |
+| `mrl-index` (`np128`, warm) | `MmapPrefault` | `0.9573` | **`4.61 ms`** | **`217.0`** | `16.98 GiB` | `p99 = 5.88 ms` |
+
+#### 4b. Zero-Swap Cloud VM — `4` vCPU Xeon AVX2 (`4T` / `15.6 GiB` RAM, Linux)
+
+> **Build:** `9.7 min` (`7.43 GiB` peak build RSS) · **Query RSS (`ParallelPread`):** **`2.40 GiB`**
+
+| Config (`nlist = 8,192`, `sl = 1024`) | Stage-2 I/O | `R@10` | Cold Mean (ms) | Steady Mean (ms) | Steady `4T` QPS | Query RSS |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **`mrl-index` (`np64`, default)** | **`ParallelPread`** | **`0.9486`** | `8.84 ms` | **`1.64 ms`** | **`609`** | **`2.40 GiB`** |
+| **`mrl-index` (`np128`)** | **`ParallelPread`** | **`0.9559`** | `3.42 ms` | **`2.37 ms`** | **`423`** | **`2.40 GiB`** |
+
+---
+
 ## On-Disk Layout
 
 | Path | Role |
@@ -151,3 +195,4 @@ Production builds (`default = []`) lock the opinionated stack above. Explicit ov
 | :--- | :--- |
 | [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | Architecture overview |
 | [`docs/PRIMITIVES_AND_COMPOSITION.md`](docs/PRIMITIVES_AND_COMPOSITION.md) | Scan stages & pipeline composition |
+| [`benchmarks/SKILL.md`](benchmarks/SKILL.md) | Canonical benchmarking playbook & metric definitions |
