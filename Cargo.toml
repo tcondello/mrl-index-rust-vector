@@ -40,8 +40,8 @@ zstd = { version = "0.13", features = ["zdict_builder"] }
 fsst-rs = "0.7.0"
 
 [features]
-default = ["ablation"]
-# Experimental MidCodec::EdenB1 + StrataDepth::L0Only paths (benches/examples).
+default = []
+# Experimental / ablation-only paths (MidCodec::EdenB1, StrataDepth::L0Only, unrotated identity bypass).
 ablation = []
 
 [dev-dependencies]

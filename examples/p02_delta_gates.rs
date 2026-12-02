@@ -81,7 +81,6 @@ fn main() -> anyhow::Result<()> {
     build_cfg.stage2_rerank = false;
     build_cfg.ivf_auto_promote_threshold = 1_000_000; // stay flat for the gate
     build_cfg.delta_compact_threshold = 1_000_000;
-    let mut live_build = LiveIvfIndex::create_bootstrap(&build_dir, build_cfg, eden_build)?;
     let emb_path = data_dir.join("embeddings.bin");
     let emb_mmap = unsafe { Mmap::map(&fs::File::open(&emb_path)?)? };
     assert_eq!(emb_mmap.len(), 1_000_000 * dims * 4);
@@ -89,6 +88,13 @@ fn main() -> anyhow::Result<()> {
         let off = i * dims * 4;
         bytemuck::cast_slice(&emb_mmap[off..off + dims * 4])
     };
+    let sample_n = 4096usize;
+    let sample_slice: &[f32] = bytemuck::cast_slice(&emb_mmap[..sample_n * dims * 4]);
+    let rot_build =
+        mrl_index::OrthogonalRotation::fit_svd_from_sample(sample_slice, sample_n, dims)
+            .map_err(|e| anyhow::anyhow!(e))?;
+    let mut live_build =
+        LiveIvfIndex::create_bootstrap(&build_dir, build_cfg, eden_build, rot_build)?;
     let t_build = Instant::now();
     for i in 0..100_000 {
         live_build.insert_vector(row(i), 0, 0)?;
