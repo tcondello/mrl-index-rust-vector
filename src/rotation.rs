@@ -369,8 +369,10 @@ impl OrthogonalRotation {
         let mut bytes = vec![0u8; n_elems * 4];
         f.read_exact(&mut bytes)?;
         let data: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect();
         Self::from_row_major(rows, cols, data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))

@@ -4,6 +4,7 @@ version = "0.3.5"
 edition = "2021"
 description = "Local-first bitplane-transposed vector retrieval engine (mrl-index)"
 license = "MIT"
+repository = "https://github.com/tcondello/mrl-index-rust-vector"
 readme = "README.md"
 keywords = ["vector-search", "rag", "bitplane", "ann", "retrieval"]
 categories = ["database-implementations", "science"]
@@ -15,16 +16,18 @@ path = "src/lib.rs"
 [[bin]]
 name = "mrl-index"
 path = "src/bin/mrl_index.rs"
+required-features = ["cli"]
 
 [[bench]]
 name = "scan_bench"
 harness = false
 
 [dependencies]
-anyhow = "1"
+anyhow = { version = "1", optional = true }
 bytemuck = { version = "1", features = ["derive"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 crc32fast = "1"
+fsst-rs = "0.7.0"
 half = { version = "2", features = ["bytemuck"] }
 # Default `std`/SIMD only — do NOT enable `threading` (Rayon owns outer parallelism).
 matrixmultiply = "0.3.11"
@@ -37,10 +40,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 zstd = { version = "0.13", features = ["zdict_builder"] }
-fsst-rs = "0.7.0"
 
 [features]
 default = []
+# Optional CLI binary (`mrl-index`) pulling in `clap` and `anyhow`.
+cli = ["dep:anyhow", "dep:clap"]
 # Experimental / ablation-only paths (MidCodec::EdenB1, StrataDepth::L0Only, unrotated identity bypass).
 ablation = []
 
@@ -56,14 +60,3 @@ opt-level = 3
 [profile.bench]
 lto = true
 codegen-units = 1
-
-[[example]]
-name = "eden_followup_dual"
-required-features = ["ablation"]
-
-[[example]]
-name = "diag_recall"
-required-features = ["ablation"]
-
-[[example]]
-name = "omeans_usearchwiki_e2e"

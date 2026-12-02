@@ -760,7 +760,7 @@ unsafe fn libc_posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32
     posix_fadvise(fd, offset as _, len as _, advice)
 }
 
-pub(crate) fn encode_row(
+pub fn encode_row(
     v: &[f32],
     quant_mode: Stage2QuantMode,
     bits: Stage2Bits,
