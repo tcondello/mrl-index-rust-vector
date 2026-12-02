@@ -13,10 +13,16 @@ path = "src/lib.rs"
 name = "omeans_usearchwiki_e2e"
 path = "src/bin/omeans_usearchwiki_e2e.rs"
 
+[[bin]]
+name = "fineweb_37m_bench"
+path = "src/bin/fineweb_37m_bench.rs"
+
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
 half = { version = "2", features = ["bytemuck"] }
+matrixmultiply = "0.3.11"
 memmap2 = "0.9"
 mrl_index = { path = ".." }
 rand = "0.8"

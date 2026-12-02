@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
+#[cfg(target_arch = "x86_64")]
+use crate::block::BLOCK_BYTES;
 use crate::block::{
-    PaxBlock64, VectorId, BLOCK_BYTES, MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_DIMS, TAIL_START,
+    PaxBlock64, VectorId, MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_DIMS, TAIL_START,
     VECTORS_PER_BLOCK,
 };
 use crate::config::{EngineConfig, MidCodec, PrefixCodec, ScanConfig};
