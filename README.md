@@ -2,7 +2,7 @@
 
 Local-first **bitplane-transposed** vector + text retrieval engine in Rust, vertically co-designed for `google/embeddinggemma-2` and disk-backed billion-scale RAG on commodity laptops and zero-swap VMs.
 
-**License:** MIT (`LICENSE`)
+**License:** MIT (`LICENSE`) · [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tcondello/mrl-index-rust-vector/blob/main/notebooks/colab_quickstart.ipynb)
 
 ---
 
