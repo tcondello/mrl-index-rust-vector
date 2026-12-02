@@ -1,0 +1,24 @@
+[package]
+name = "mrl-index-py"
+version = "0.3.5"
+edition = "2021"
+publish = false
+description = "Python bindings (PyO3 + rust-numpy) for mrl-index"
+license = "MIT"
+
+[lib]
+name = "_mrl_index"
+crate-type = ["cdylib"]
+
+[dependencies]
+half = "2"
+mrl_index = { path = ".." }
+numpy = { version = "0.24", features = ["half"] }
+pyo3 = { version = "0.24", features = ["extension-module"] }
+rayon = "1"
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3

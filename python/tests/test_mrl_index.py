@@ -1,0 +1,131 @@
+"""End-to-end pytest suite for mrl_index Python bindings."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from mrl_index import MrlIndex
+
+
+def _make_rank_512_vectors(n: int, dims: int = 768, rank: int = 512, seed: int = 42) -> np.ndarray:
+    """Generate unit-normalized 768-d vectors lying in a random 512-d subspace."""
+    rng = np.random.default_rng(seed)
+    # Random orthonormal basis of shape (rank, dims)
+    q, _ = np.linalg.qr(rng.standard_normal((dims, rank), dtype=np.float32))
+    basis = q.T  # (rank, dims)
+    coeffs = rng.standard_normal((n, rank), dtype=np.float32)
+    vecs = coeffs @ basis
+    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+    return (vecs / np.clip(norms, 1e-8, None)).astype(np.float32)
+
+
+def test_build_open_search_and_auto_rank_512(tmp_path):
+    vecs = _make_rank_512_vectors(n=1024, dims=768, rank=512, seed=7)
+    idx_dir = str(tmp_path / "idx_rank512")
+
+    idx = MrlIndex.build(idx_dir, vecs, nlist=16)
+    assert idx.len() == 1024
+    assert len(idx) == 1024
+    assert idx.dims == 768
+    assert idx.stage2_dims == 512
+
+    # Reopen from disk cleanly
+    reopened = MrlIndex.open(idx_dir)
+    assert reopened.len() == 1024
+    assert reopened.dims == 768
+    assert reopened.stage2_dims == 512
+
+    # 1D single query search — exact self-hit must be rank 0
+    ids_1d, scores_1d = reopened.search(vecs[42], k=10, nprobe=16, shortlist=256)
+    assert ids_1d.shape == (10,)
+    assert scores_1d.shape == (10,)
+    assert ids_1d.dtype == np.int64
+    assert scores_1d.dtype == np.float32
+    assert int(ids_1d[0]) == 42
+    assert float(scores_1d[0]) > 0.95
+
+    # 2D batch query search (also works with float16 input)
+    q_batch = vecs[[0, 17, 100, 511]].astype(np.float16)
+    ids_2d, scores_2d = reopened.search(q_batch, k=5, nprobe=16, shortlist=256)
+    assert ids_2d.shape == (4, 5)
+    assert scores_2d.shape == (4, 5)
+    assert ids_2d[:, 0].tolist() == [0, 17, 100, 511]
+
+
+def test_live_add_ttfq_and_fsst_text_roundtrip(tmp_path):
+    rng = np.random.default_rng(123)
+    base = rng.standard_normal((256, 256), dtype=np.float32)
+    base /= np.linalg.norm(base, axis=1, keepdims=True)
+    base_texts = [f"Passage #{i}: Matryoshka UTF-8 café 日本語 — payload {i * 7}" for i in range(256)]
+
+    idx_dir = str(tmp_path / "idx_fsst")
+    idx = MrlIndex.build(idx_dir, base, texts=base_texts, nlist=16)
+    assert idx.len() == 256
+
+    # Verify byte-exact UTF-8 roundtrip via FSST on base search
+    ids, scores, texts = idx.search(base[19], k=5, nprobe=16, shortlist=128)
+    assert int(ids[0]) == 19
+    assert texts[0] == base_texts[19]
+
+    # Live-append new vectors + texts into WAL delta and verify immediate TTFQ visibility
+    new_vecs = rng.standard_normal((4, 256), dtype=np.float32)
+    new_vecs /= np.linalg.norm(new_vecs, axis=1, keepdims=True)
+    new_texts = [
+        "Fresh WAL insert 0: immediate TTFQ visibility 🚀",
+        "Fresh WAL insert 1: FSST symbol table reuse",
+        "Fresh WAL insert 2: zero-copy NumPy",
+        "Fresh WAL insert 3: Δ-ring check",
+    ]
+    assigned = idx.add(new_vecs, texts=new_texts)
+    assert assigned == [256, 257, 258, 259]
+    assert idx.len() == 260
+
+    ids_new, scores_new, texts_new = idx.search(new_vecs[0], k=5, nprobe=16, shortlist=128)
+    assert 256 in ids_new.tolist()
+    pos = ids_new.tolist().index(256)
+    assert texts_new[pos] == new_texts[0]
+
+    # Reopen and confirm WAL + FSST texts persisted across restart
+    reopened = MrlIndex.open(idx_dir)
+    assert reopened.len() == 260
+    ids_r, _, texts_r = reopened.search(new_vecs[2], k=5, nprobe=16, shortlist=128)
+    assert 258 in ids_r.tolist()
+    assert texts_r[ids_r.tolist().index(258)] == new_texts[2]
+
+
+def test_error_handling_raises_value_error(tmp_path):
+    idx_dir = str(tmp_path / "idx_err")
+
+    # Wrong dtype (int32 / float64)
+    with pytest.raises(ValueError):
+        MrlIndex.build(idx_dir, np.zeros((32, 256), dtype=np.int32))
+    with pytest.raises(ValueError):
+        MrlIndex.build(idx_dir, np.zeros((32, 256), dtype=np.float64))
+
+    # Non-2D array
+    with pytest.raises(ValueError):
+        MrlIndex.build(idx_dir, np.zeros((256,), dtype=np.float32))
+    with pytest.raises(ValueError):
+        MrlIndex.build(idx_dir, np.zeros((2, 16, 256), dtype=np.float32))
+
+    # Dim < 192 (must raise clean ValueError, never panic)
+    with pytest.raises(ValueError):
+        MrlIndex.build(idx_dir, np.ones((32, 128), dtype=np.float32))
+
+    # Valid build then bad dim / bad dtype on add() and search()
+    rng = np.random.default_rng(99)
+    vecs = rng.standard_normal((256, 256), dtype=np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    idx = MrlIndex.build(idx_dir, vecs, nlist=16)
+
+    with pytest.raises(ValueError):
+        idx.add(np.ones((2, 128), dtype=np.float32))
+    with pytest.raises(ValueError):
+        idx.add(np.ones((2, 256), dtype=np.float64))
+    with pytest.raises(ValueError):
+        idx.search(np.ones((128,), dtype=np.float32), k=5)
+    with pytest.raises(ValueError):
+        idx.search(np.ones((1, 2, 256), dtype=np.float32), k=5)
+    with pytest.raises(ValueError):
+        idx.search(np.ones((256,), dtype=np.float32), k=0)

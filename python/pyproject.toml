@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "mrl-index"
+version = "0.3.5"
+description = "Local-first Matryoshka vector retrieval engine (PaxBlock64 v2 FastScan + Int8 Stage-2 + FSST)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.24"]
+keywords = ["vector-search", "ann", "rag", "matryoshka", "embeddings", "simd"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Repository = "https://github.com/tcondello/mrl-index-rust-vector"
+
+[tool.maturin]
+module-name = "mrl_index._mrl_index"
+python-source = "."
+features = ["pyo3/extension-module"]
