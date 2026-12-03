@@ -359,6 +359,110 @@ pub struct PassageStore {
     chunk_cache: Mutex<std::collections::HashMap<u64, Vec<u8>>>,
 }
 
+/// Streaming per-passage FSST writer for multi-million-document builds where the full
+/// text corpus is never materialized in RAM.
+pub struct FsstPassageWriter {
+    dir: PathBuf,
+    codec: FsstCodec,
+    table_bytes_len: usize,
+    train_ms: f64,
+    data_writer: std::io::BufWriter<File>,
+    idx_writer: std::io::BufWriter<File>,
+    file_offset: u64,
+    written: usize,
+}
+
+impl FsstPassageWriter {
+    /// Train an FSST symbol table on `samples` and open buffered `passages.bin` + `passages.idx`.
+    pub fn create(dir: impl AsRef<Path>, samples: &[&[u8]]) -> Result<Self, PassageError> {
+        let dir = dir.as_ref().to_path_buf();
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        std::fs::create_dir_all(&dir)?;
+
+        let (codec, train_ms) = FsstCodec::train(samples)?;
+        let table_bytes = codec.to_table_bytes();
+        std::fs::write(dir.join(FSST_TABLE_FILE), &table_bytes)?;
+
+        let data_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(dir.join("passages.bin"))?;
+        let idx_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(dir.join("passages.idx"))?;
+
+        Ok(Self {
+            dir,
+            codec,
+            table_bytes_len: table_bytes.len(),
+            train_ms,
+            data_writer: std::io::BufWriter::with_capacity(4 * 1024 * 1024, data_file),
+            idx_writer: std::io::BufWriter::with_capacity(1024 * 1024, idx_file),
+            file_offset: 0,
+            written: 0,
+        })
+    }
+
+    pub fn n_symbols(&self) -> usize {
+        self.codec.n_symbols()
+    }
+
+    pub fn train_ms(&self) -> f64 {
+        self.train_ms
+    }
+
+    /// Compress and append one UTF-8 passage.
+    pub fn write_text(&mut self, text: &str) -> Result<(), PassageError> {
+        let plain = text.as_bytes();
+        let compressed = self.codec.compress(plain);
+        let comp_len = compressed.len() as u32;
+        let text_len = plain.len() as u32;
+        self.data_writer.write_all(&comp_len.to_le_bytes())?;
+        self.data_writer.write_all(&compressed)?;
+        let entry = PassageIndexEntry {
+            file_offset: self.file_offset,
+            text_len,
+            token_len: 0,
+            token_offset: 0,
+        };
+        self.idx_writer.write_all(bytemuck::bytes_of(&entry))?;
+        self.file_offset += 4 + compressed.len() as u64;
+        self.written += 1;
+        Ok(())
+    }
+
+    /// Flush, sync, and write `manifest.json` compatible with [`PassageStore::open`].
+    pub fn finish(mut self) -> Result<usize, PassageError> {
+        self.data_writer.flush()?;
+        self.idx_writer.flush()?;
+        self.data_writer.get_ref().sync_all()?;
+        self.idx_writer.get_ref().sync_all()?;
+
+        let manifest = PassageManifest {
+            passages_zstd: false,
+            passages_fsst: true,
+            dict_file: FSST_TABLE_FILE.into(),
+            dict_bytes: self.table_bytes_len,
+            n: self.written,
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            codec: Some("fsst".into()),
+            chunk_target: None,
+            fsst_train_ms: Some(self.train_ms),
+            fsst_n_symbols: Some(self.codec.n_symbols()),
+        };
+        std::fs::write(
+            self.dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+        Ok(self.written)
+    }
+}
+
 impl PassageStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, PassageError> {
         let dir = dir.as_ref().to_path_buf();
