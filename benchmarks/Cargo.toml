@@ -17,6 +17,10 @@ path = "src/bin/omeans_usearchwiki_e2e.rs"
 name = "fineweb_37m_bench"
 path = "src/bin/fineweb_37m_bench.rs"
 
+[[bin]]
+name = "build_wiki_index"
+path = "src/bin/build_wiki_index.rs"
+
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
