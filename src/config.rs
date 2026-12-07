@@ -114,6 +114,10 @@ pub enum Stage2IoMode {
     #[default]
     ParallelPread,
     /// Batched async `io_uring` reader on Linux (falls back to `ParallelPread` on non-Linux).
+    ///
+    /// Recommended for cold / NVMe-bound Stage-2 files that exceed available RAM (`3×–4×` lower
+    /// cold latency than `ParallelPread`); when Stage-2 is warm in page cache, `ParallelPread` is
+    /// typically faster because it parallelizes reads and scoring across Rayon threads.
     #[serde(rename = "io_uring")]
     IoUring,
     /// `MmapPrefault` when Stage-2 file ≤ [`EngineConfig::stage2_auto_mmap_bytes`],

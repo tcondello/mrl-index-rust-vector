@@ -1,7 +1,7 @@
 //! Cold/Warm Stage-2 I/O benchmark for `mrl-index` (ParallelPread vs io_uring vs Lookahead).
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,6 +59,7 @@ fn read_vm_rss_mib() -> f64 {
 #[cfg(target_os = "linux")]
 fn measure_page_cache_residency_pct(path: &Path) -> f64 {
     use memmap2::MmapOptions;
+    use std::fs::File;
     let file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return -1.0,

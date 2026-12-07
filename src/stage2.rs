@@ -764,7 +764,14 @@ impl Stage2Store {
         let mut out = Vec::with_capacity(order.len());
 
         iouring_with_worker(|worker| {
+            if worker.in_flight > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "io_uring worker already has an in-flight wave on this thread",
+                ));
+            }
             const WAVE: usize = IOURING_WAVE_SIZE;
+            let mut results = vec![0i32; WAVE];
             for wave in order.chunks(WAVE) {
                 let n_wave = wave.len();
                 let need = n_wave * bpv;
@@ -781,28 +788,25 @@ impl Stage2Store {
                             .offset(off)
                             .build()
                             .user_data(slot as u64);
-                        // SAFETY: `worker.bufs` lives until all CQEs for this wave are reaped below.
+                        // SAFETY: `worker.bufs` is not mutated or accessed until all `n_wave`
+                        // CQEs are reaped by `reap_all_cqes` below, and `file` outlives this call.
                         unsafe {
                             sq.push(&sqe)
                                 .expect("io_uring submission queue has capacity >= WAVE");
                         }
                     }
                 }
-                let mut done = 0usize;
-                while done < n_wave {
-                    worker.ring.submit_and_wait(n_wave - done)?;
-                    let mut cq = worker.ring.completion();
-                    for cqe in &mut cq {
-                        let slot = cqe.user_data() as usize;
-                        let (id, prefix_ip) = wave[slot];
-                        let res = cqe.result();
-                        let slice = &mut worker.bufs[slot * bpv..(slot + 1) * bpv];
-                        if res != bpv as i32 {
-                            file.read_exact_at(slice, self.row_offset(id))?;
-                        }
-                        out.push((id, self.score_bytes(query, slice, prefix_ip)));
-                        done += 1;
+                worker.in_flight += n_wave;
+                // Reap ALL CQEs before touching `worker.bufs` so no kernel DMA aliases Rust refs.
+                reap_all_cqes(worker, n_wave, |slot, res| {
+                    results[slot] = res;
+                })?;
+                for (slot, &(id, prefix_ip)) in wave.iter().enumerate() {
+                    let slice = &mut worker.bufs[slot * bpv..(slot + 1) * bpv];
+                    if results[slot] != bpv as i32 {
+                        file.read_exact_at(slice, self.row_offset(id))?;
                     }
+                    out.push((id, self.score_bytes(query, slice, prefix_ip)));
                 }
             }
             Ok(out)
@@ -812,10 +816,10 @@ impl Stage2Store {
     /// Submit a non-blocking `io_uring` wave of up to `IOURING_WAVE_SIZE` candidate reads
     /// for Stage-1 / Stage-2 lookahead overlap (Step B).
     #[cfg(target_os = "linux")]
-    pub fn iouring_submit_wave(
+    pub(crate) fn iouring_submit_wave(
         &self,
         ids_sorted: &[(usize, f32)],
-    ) -> std::io::Result<Option<IoUringWave>> {
+    ) -> std::io::Result<Option<IoUringWave<'_>>> {
         use std::os::unix::io::AsRawFd;
 
         if self.io_mode != Stage2IoMode::IoUring || ids_sorted.is_empty() {
@@ -836,9 +840,16 @@ impl Stage2Store {
         if items.is_empty() {
             return Ok(None);
         }
+        let n_wave = items.len();
         let fd = io_uring::types::Fd(file.as_raw_fd());
         iouring_with_worker(|worker| {
-            let need = items.len() * bpv;
+            if worker.in_flight > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "io_uring worker already has an in-flight wave on this thread",
+                ));
+            }
+            let need = n_wave * bpv;
             if worker.bufs.len() < need {
                 worker.bufs.resize(need, 0u8);
             }
@@ -852,20 +863,32 @@ impl Stage2Store {
                         .offset(off)
                         .build()
                         .user_data(slot as u64);
-                    // SAFETY: `IoUringWave` is `!Send` and its `Drop` / `finish` guarantees
-                    // all CQEs are reaped before `worker.bufs` can be reused or dropped.
+                    // SAFETY: `IoUringWave<'_>` borrows `&self` (keeping `fd` alive), is `!Send`,
+                    // and `worker.in_flight > 0` blocks any other use of `worker.bufs` until
+                    // `iouring_finish_wave` or `IoUringWave::drop` reaps all `n_wave` CQEs.
                     unsafe {
                         sq.push(&sqe)
                             .expect("io_uring submission queue has capacity >= IOURING_WAVE_SIZE");
                     }
                 }
             }
+            worker.in_flight += n_wave;
             // Non-blocking submit: kick off NVMe I/O while caller scans Wave-2 clusters.
-            worker.ring.submit()?;
+            loop {
+                match worker.ring.submit() {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = reap_all_cqes(worker, n_wave, |_, _| {});
+                        return Err(e);
+                    }
+                }
+            }
             Ok(Some(IoUringWave {
+                store: self,
                 items,
                 bpv,
-                finished: false,
+                remaining: n_wave,
                 _not_send: std::marker::PhantomData,
             }))
         })
@@ -873,45 +896,42 @@ impl Stage2Store {
 
     /// Reap an in-flight [`IoUringWave`] submitted via [`Self::iouring_submit_wave`] and score it.
     #[cfg(target_os = "linux")]
-    pub fn iouring_finish_wave(
+    pub(crate) fn iouring_finish_wave(
         &self,
         query: &[f32],
-        mut wave: IoUringWave,
+        mut wave: IoUringWave<'_>,
     ) -> std::io::Result<Vec<(usize, f32)>> {
         use std::os::unix::fs::FileExt;
 
-        let file = match &self.backing {
+        debug_assert!(std::ptr::eq(self, wave.store));
+        let file = match &wave.store.backing {
             Stage2Backing::File(f) => f,
             Stage2Backing::Mmap(_) => {
-                wave.finished = true;
+                wave.remaining = 0;
                 return Ok(Vec::new());
             }
         };
-        let n_wave = wave.items.len();
+        let n_wave = wave.remaining;
         let bpv = wave.bpv;
         let mut out = Vec::with_capacity(n_wave);
+        let mut results = vec![0i32; n_wave];
 
-        let res = iouring_with_worker(|worker| {
-            let mut done = 0usize;
-            while done < n_wave {
-                worker.ring.submit_and_wait(n_wave - done)?;
-                let mut cq = worker.ring.completion();
-                for cqe in &mut cq {
-                    let slot = cqe.user_data() as usize;
-                    let (id, prefix_ip) = wave.items[slot];
-                    let r = cqe.result();
-                    let slice = &mut worker.bufs[slot * bpv..(slot + 1) * bpv];
-                    if r != bpv as i32 {
-                        file.read_exact_at(slice, self.row_offset(id))?;
-                    }
-                    out.push((id, self.score_bytes(query, slice, prefix_ip)));
-                    done += 1;
+        iouring_with_worker(|worker| {
+            // Reap ALL CQEs before touching `worker.bufs` so no kernel DMA aliases Rust refs.
+            let reap_res = reap_all_cqes(worker, n_wave, |slot, r| {
+                results[slot] = r;
+                wave.remaining = wave.remaining.saturating_sub(1);
+            });
+            reap_res?;
+            for (slot, &(id, prefix_ip)) in wave.items.iter().enumerate() {
+                let slice = &mut worker.bufs[slot * bpv..(slot + 1) * bpv];
+                if results[slot] != bpv as i32 {
+                    file.read_exact_at(slice, wave.store.row_offset(id))?;
                 }
+                out.push((id, wave.store.score_bytes(query, slice, prefix_ip)));
             }
             Ok(out)
-        });
-        wave.finished = true;
-        res
+        })
     }
 
     /// Score arbitrary pairs (without truncating to `k`) using the active Stage-2 backend.
@@ -932,6 +952,7 @@ const IOURING_WAVE_SIZE: usize = 256;
 struct IoUringWorker {
     ring: io_uring::IoUring,
     bufs: Vec<u8>,
+    in_flight: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -951,36 +972,59 @@ fn iouring_with_worker<R>(
             *slot = Some(IoUringWorker {
                 ring,
                 bufs: Vec::new(),
+                in_flight: 0,
             });
         }
         f(slot.as_mut().unwrap())
     })
 }
 
+/// Reap exactly `n_wave` CQEs from `worker.ring`, retrying on `EINTR` and keeping
+/// `worker.in_flight` synchronized. Must complete before accessing `worker.bufs`.
+#[cfg(target_os = "linux")]
+fn reap_all_cqes(
+    worker: &mut IoUringWorker,
+    n_wave: usize,
+    mut on_cqe: impl FnMut(usize, i32),
+) -> std::io::Result<()> {
+    let mut done = 0usize;
+    while done < n_wave {
+        match worker.ring.submit_and_wait(n_wave - done) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        let mut cq = worker.ring.completion();
+        for cqe in &mut cq {
+            let slot = cqe.user_data() as usize;
+            let res = cqe.result();
+            worker.in_flight = worker.in_flight.saturating_sub(1);
+            done += 1;
+            on_cqe(slot, res);
+        }
+    }
+    Ok(())
+}
+
 /// Handle for an in-flight non-blocking `io_uring` Stage-2 read wave (`!Send`).
 #[cfg(target_os = "linux")]
-pub struct IoUringWave {
+pub(crate) struct IoUringWave<'a> {
+    store: &'a Stage2Store,
     items: Vec<(usize, f32)>,
     bpv: usize,
-    finished: bool,
+    remaining: usize,
     _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for IoUringWave {
+impl Drop for IoUringWave<'_> {
     fn drop(&mut self) {
-        if !self.finished && !self.items.is_empty() {
-            let n_wave = self.items.len();
+        if self.remaining > 0 {
+            let need = self.remaining;
             let _ = iouring_with_worker(|worker| {
-                let mut done = 0usize;
-                while done < n_wave {
-                    worker.ring.submit_and_wait(n_wave - done)?;
-                    let mut cq = worker.ring.completion();
-                    for _ in &mut cq {
-                        done += 1;
-                    }
-                }
-                Ok(())
+                reap_all_cqes(worker, need, |_, _| {
+                    self.remaining = self.remaining.saturating_sub(1);
+                })
             });
         }
     }

@@ -388,7 +388,7 @@ impl LiveIvfIndex {
     ) -> Result<QueryVectorResult, LiveIvfError> {
         #[cfg(not(target_os = "linux"))]
         {
-            return self.query_vector(query, nprobe, shortlist_cand);
+            self.query_vector(query, nprobe, shortlist_cand)
         }
         #[cfg(target_os = "linux")]
         {
@@ -935,5 +935,57 @@ mod tests {
             .err()
             .expect("production open must reject missing rotation.f32");
         assert!(err.to_string().contains("rotation.f32"));
+    }
+
+    #[test]
+    fn query_vector_lookahead_matches_query_vector() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(8);
+        cfg.stage2_rerank = true;
+        cfg.stage2_dims = Some(256);
+        cfg.stage2_top_k = 20;
+        cfg.stage2_io_mode = crate::config::Stage2IoMode::IoUring;
+
+        let mut live = LiveIvfIndex::create_bootstrap(
+            dir.path(),
+            cfg.clone(),
+            eden.clone(),
+            test_orthogonal(dims),
+        )
+        .unwrap();
+        let mut queries = Vec::new();
+        for i in 0..256u64 {
+            let emb = rand_emb(dims, 1000 + i);
+            live.insert_vector(&emb, 0, 0).unwrap();
+            if i < 4 {
+                queries.push(emb);
+            }
+        }
+        live.compact_delta().unwrap();
+        assert_eq!(live.delta_len(), 0);
+
+        // Reopen with Stage2IoMode::IoUring active and verify exact top-k parity across nprobe values.
+        let mut reopened = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
+        for q in &queries {
+            for &nprobe in &[2usize, 12] {
+                let baseline = reopened.query_vector(q, nprobe, 64).unwrap();
+                let lookahead = reopened.query_vector_lookahead(q, nprobe, 64).unwrap();
+                assert_eq!(
+                    baseline.ids, lookahead.ids,
+                    "lookahead mismatch at nprobe={nprobe}"
+                );
+            }
+        }
+
+        // Non-empty delta must also match baseline via fallback.
+        let extra = rand_emb(dims, 9999);
+        reopened.insert_vector(&extra, 0, 0).unwrap();
+        let baseline = reopened.query_vector(&extra, 8, 64).unwrap();
+        let lookahead = reopened.query_vector_lookahead(&extra, 8, 64).unwrap();
+        assert_eq!(baseline.ids, lookahead.ids);
     }
 }
