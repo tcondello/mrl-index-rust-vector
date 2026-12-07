@@ -518,7 +518,7 @@ impl Stage2Store {
         let io_mode = Self::resolve_mode(requested, file_bytes, auto_mmap_bytes);
 
         let backing = match io_mode {
-            Stage2IoMode::ParallelPread => Stage2Backing::File(file),
+            Stage2IoMode::ParallelPread | Stage2IoMode::IoUring => Stage2Backing::File(file),
             Stage2IoMode::Mmap | Stage2IoMode::MmapPrefault => {
                 // SAFETY: file is not mutated while mapped; we only read.
                 let mmap = unsafe { MmapOptions::new().map(&file)? };
@@ -702,6 +702,23 @@ impl Stage2Store {
                 })
                 .collect::<Vec<_>>(),
             Stage2Backing::File(file) => {
+                #[cfg(target_os = "linux")]
+                if self.io_mode == Stage2IoMode::IoUring {
+                    let bpv = self.meta.bytes_per_vec;
+                    let n = self.meta.n;
+                    let mut order: Vec<(usize, f32)> =
+                        pairs.iter().copied().filter(|&(id, _)| id < n).collect();
+                    order.sort_unstable_by_key(|&(id, _)| id);
+                    if let Ok(scored) = self.score_sorted_iouring(file, query, &order, bpv) {
+                        let mut scored = scored;
+                        if scored.len() > k {
+                            scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+                            scored.truncate(k);
+                        }
+                        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        return scored;
+                    }
+                }
                 use std::os::unix::fs::FileExt;
                 let bpv = self.meta.bytes_per_vec;
                 let n = self.meta.n;
@@ -726,6 +743,246 @@ impl Stage2Store {
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored
+    }
+
+    /// Score a pre-sorted slice of `(id, prefix_ip)` using batched `io_uring` reads on Linux.
+    #[cfg(target_os = "linux")]
+    fn score_sorted_iouring(
+        &self,
+        file: &File,
+        query: &[f32],
+        order: &[(usize, f32)],
+        bpv: usize,
+    ) -> std::io::Result<Vec<(usize, f32)>> {
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::io::AsRawFd;
+
+        if order.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fd = io_uring::types::Fd(file.as_raw_fd());
+        let mut out = Vec::with_capacity(order.len());
+
+        iouring_with_worker(|worker| {
+            const WAVE: usize = IOURING_WAVE_SIZE;
+            for wave in order.chunks(WAVE) {
+                let n_wave = wave.len();
+                let need = n_wave * bpv;
+                if worker.bufs.len() < need {
+                    worker.bufs.resize(need, 0u8);
+                }
+                let base_ptr = worker.bufs.as_mut_ptr();
+                {
+                    let mut sq = worker.ring.submission();
+                    for (slot, &(id, _)) in wave.iter().enumerate() {
+                        let ptr = unsafe { base_ptr.add(slot * bpv) };
+                        let off = self.row_offset(id);
+                        let sqe = io_uring::opcode::Read::new(fd, ptr, bpv as u32)
+                            .offset(off)
+                            .build()
+                            .user_data(slot as u64);
+                        // SAFETY: `worker.bufs` lives until all CQEs for this wave are reaped below.
+                        unsafe {
+                            sq.push(&sqe)
+                                .expect("io_uring submission queue has capacity >= WAVE");
+                        }
+                    }
+                }
+                let mut done = 0usize;
+                while done < n_wave {
+                    worker.ring.submit_and_wait(n_wave - done)?;
+                    let mut cq = worker.ring.completion();
+                    for cqe in &mut cq {
+                        let slot = cqe.user_data() as usize;
+                        let (id, prefix_ip) = wave[slot];
+                        let res = cqe.result();
+                        let slice = &mut worker.bufs[slot * bpv..(slot + 1) * bpv];
+                        if res != bpv as i32 {
+                            file.read_exact_at(slice, self.row_offset(id))?;
+                        }
+                        out.push((id, self.score_bytes(query, slice, prefix_ip)));
+                        done += 1;
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Submit a non-blocking `io_uring` wave of up to `IOURING_WAVE_SIZE` candidate reads
+    /// for Stage-1 / Stage-2 lookahead overlap (Step B).
+    #[cfg(target_os = "linux")]
+    pub fn iouring_submit_wave(
+        &self,
+        ids_sorted: &[(usize, f32)],
+    ) -> std::io::Result<Option<IoUringWave>> {
+        use std::os::unix::io::AsRawFd;
+
+        if self.io_mode != Stage2IoMode::IoUring || ids_sorted.is_empty() {
+            return Ok(None);
+        }
+        let file = match &self.backing {
+            Stage2Backing::File(f) => f,
+            Stage2Backing::Mmap(_) => return Ok(None),
+        };
+        let n_s2 = self.meta.n;
+        let bpv = self.meta.bytes_per_vec;
+        let items: Vec<(usize, f32)> = ids_sorted
+            .iter()
+            .copied()
+            .filter(|&(id, _)| id < n_s2)
+            .take(IOURING_WAVE_SIZE)
+            .collect();
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let fd = io_uring::types::Fd(file.as_raw_fd());
+        iouring_with_worker(|worker| {
+            let need = items.len() * bpv;
+            if worker.bufs.len() < need {
+                worker.bufs.resize(need, 0u8);
+            }
+            let base_ptr = worker.bufs.as_mut_ptr();
+            {
+                let mut sq = worker.ring.submission();
+                for (slot, &(id, _)) in items.iter().enumerate() {
+                    let ptr = unsafe { base_ptr.add(slot * bpv) };
+                    let off = self.row_offset(id);
+                    let sqe = io_uring::opcode::Read::new(fd, ptr, bpv as u32)
+                        .offset(off)
+                        .build()
+                        .user_data(slot as u64);
+                    // SAFETY: `IoUringWave` is `!Send` and its `Drop` / `finish` guarantees
+                    // all CQEs are reaped before `worker.bufs` can be reused or dropped.
+                    unsafe {
+                        sq.push(&sqe)
+                            .expect("io_uring submission queue has capacity >= IOURING_WAVE_SIZE");
+                    }
+                }
+            }
+            // Non-blocking submit: kick off NVMe I/O while caller scans Wave-2 clusters.
+            worker.ring.submit()?;
+            Ok(Some(IoUringWave {
+                items,
+                bpv,
+                finished: false,
+                _not_send: std::marker::PhantomData,
+            }))
+        })
+    }
+
+    /// Reap an in-flight [`IoUringWave`] submitted via [`Self::iouring_submit_wave`] and score it.
+    #[cfg(target_os = "linux")]
+    pub fn iouring_finish_wave(
+        &self,
+        query: &[f32],
+        mut wave: IoUringWave,
+    ) -> std::io::Result<Vec<(usize, f32)>> {
+        use std::os::unix::fs::FileExt;
+
+        let file = match &self.backing {
+            Stage2Backing::File(f) => f,
+            Stage2Backing::Mmap(_) => {
+                wave.finished = true;
+                return Ok(Vec::new());
+            }
+        };
+        let n_wave = wave.items.len();
+        let bpv = wave.bpv;
+        let mut out = Vec::with_capacity(n_wave);
+
+        let res = iouring_with_worker(|worker| {
+            let mut done = 0usize;
+            while done < n_wave {
+                worker.ring.submit_and_wait(n_wave - done)?;
+                let mut cq = worker.ring.completion();
+                for cqe in &mut cq {
+                    let slot = cqe.user_data() as usize;
+                    let (id, prefix_ip) = wave.items[slot];
+                    let r = cqe.result();
+                    let slice = &mut worker.bufs[slot * bpv..(slot + 1) * bpv];
+                    if r != bpv as i32 {
+                        file.read_exact_at(slice, self.row_offset(id))?;
+                    }
+                    out.push((id, self.score_bytes(query, slice, prefix_ip)));
+                    done += 1;
+                }
+            }
+            Ok(out)
+        });
+        wave.finished = true;
+        res
+    }
+
+    /// Score arbitrary pairs (without truncating to `k`) using the active Stage-2 backend.
+    pub fn score_pairs_all(&self, query: &[f32], pairs: &[(usize, f32)]) -> Vec<(usize, f32)> {
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        self.rerank_top_k_with_prefix(query, pairs, pairs.len())
+    }
+}
+
+#[cfg(target_os = "linux")]
+const IOURING_RING_DEPTH: u32 = 512;
+#[cfg(target_os = "linux")]
+const IOURING_WAVE_SIZE: usize = 256;
+
+#[cfg(target_os = "linux")]
+struct IoUringWorker {
+    ring: io_uring::IoUring,
+    bufs: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static STAGE2_IOURING_WORKER: std::cell::RefCell<Option<IoUringWorker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn iouring_with_worker<R>(
+    f: impl FnOnce(&mut IoUringWorker) -> std::io::Result<R>,
+) -> std::io::Result<R> {
+    STAGE2_IOURING_WORKER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let ring = io_uring::IoUring::new(IOURING_RING_DEPTH)?;
+            *slot = Some(IoUringWorker {
+                ring,
+                bufs: Vec::new(),
+            });
+        }
+        f(slot.as_mut().unwrap())
+    })
+}
+
+/// Handle for an in-flight non-blocking `io_uring` Stage-2 read wave (`!Send`).
+#[cfg(target_os = "linux")]
+pub struct IoUringWave {
+    items: Vec<(usize, f32)>,
+    bpv: usize,
+    finished: bool,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for IoUringWave {
+    fn drop(&mut self) {
+        if !self.finished && !self.items.is_empty() {
+            let n_wave = self.items.len();
+            let _ = iouring_with_worker(|worker| {
+                let mut done = 0usize;
+                while done < n_wave {
+                    worker.ring.submit_and_wait(n_wave - done)?;
+                    let mut cq = worker.ring.completion();
+                    for _ in &mut cq {
+                        done += 1;
+                    }
+                }
+                Ok(())
+            });
+        }
     }
 }
 
@@ -1176,6 +1433,7 @@ mod tests {
             Stage2IoMode::Mmap,
             Stage2IoMode::MmapPrefault,
             Stage2IoMode::ParallelPread,
+            Stage2IoMode::IoUring,
         ];
         let mut baselines: Option<Vec<(usize, f32)>> = None;
         for mode in modes {
@@ -1334,6 +1592,7 @@ mod tests {
             Stage2IoMode::Mmap,
             Stage2IoMode::MmapPrefault,
             Stage2IoMode::ParallelPread,
+            Stage2IoMode::IoUring,
         ];
         let mut baselines: Option<Vec<(usize, f32)>> = None;
         for mode in modes {

@@ -374,6 +374,136 @@ impl LiveIvfIndex {
         })
     }
 
+    /// Two-wave Stage-1 / Stage-2 lookahead pipeline (`io_uring` overlap on Linux).
+    ///
+    /// Splits `nprobe` into Wave 1 (top ~20 nearest clusters) and Wave 2 (remaining clusters).
+    /// Immediately submits Wave-1 provisional candidates via non-blocking `io_uring` *before*
+    /// scanning Wave 2, then drains Wave-1 completions and fetches only newly discovered Wave-2
+    /// candidates — guaranteeing 100% exact shortlist and Stage-2 score parity.
+    pub fn query_vector_lookahead(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        shortlist_cand: usize,
+    ) -> Result<QueryVectorResult, LiveIvfError> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            return self.query_vector(query, nprobe, shortlist_cand);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let s2 = match self.stage2.as_ref() {
+                Some(s2)
+                    if self.config.stage2_rerank
+                        && self.delta.is_empty()
+                        && self.ivf.nlist > 0
+                        && !self.blocks.is_empty()
+                        && s2.io_mode() == crate::config::Stage2IoMode::IoUring =>
+                {
+                    s2
+                }
+                _ => return self.query_vector(query, nprobe, shortlist_cand),
+            };
+
+            let q_rot = self.rotation.rotate_query(query);
+            let query: &[f32] = &q_rot;
+            let mut cfg = self.config.clone();
+            cfg.shortlist_cand = shortlist_cand;
+            let pipe = QueryPipeline::with_eden(&cfg, &self.eden);
+            let plan = pipe.build_plan(query);
+
+            let t_scan = Instant::now();
+            let (clusters, centroid_ms) = self.ivf.select_clusters_timed(query, nprobe);
+            let wave1_n = (clusters.len() / 3).clamp(1, 24).min(clusters.len());
+            let (w1_clusters, w2_clusters) = clusters.split_at(wave1_n);
+
+            // Wave 1 Stage-1 scan on closest clusters.
+            let w1_hits =
+                scan_ivf_blocks_with_clusters(&self.blocks, &plan, &cfg, &self.ivf, w1_clusters);
+            let w1_ids = self.ivf.remap_hits(&w1_hits);
+
+            // Submit Wave-1 provisional top-256 candidates to io_uring immediately (non-blocking).
+            let mut prefetch_pairs: Vec<(usize, f32)> =
+                w1_ids.iter().take(256).map(|&id| (id, 0.0)).collect();
+            prefetch_pairs.sort_unstable_by_key(|&(id, _)| id);
+            prefetch_pairs.dedup_by_key(|p| p.0);
+            let inflight = s2.iouring_submit_wave(&prefetch_pairs)?;
+
+            // Wave 2 Stage-1 scan overlaps with in-flight Wave-1 NVMe I/O!
+            let mut merged_hits = w1_hits;
+            if !w2_clusters.is_empty() {
+                let w2_hits = scan_ivf_blocks_with_clusters(
+                    &self.blocks,
+                    &plan,
+                    &cfg,
+                    &self.ivf,
+                    w2_clusters,
+                );
+                merged_hits.extend(w2_hits);
+                if merged_hits.len() > shortlist_cand {
+                    merged_hits.select_nth_unstable_by(shortlist_cand, |a, b| {
+                        b.score
+                            .total_cmp(&a.score)
+                            .then_with(|| (a.id.block, a.id.slot).cmp(&(b.id.block, b.id.slot)))
+                    });
+                    merged_hits.truncate(shortlist_cand);
+                }
+                merged_hits.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| (a.id.block, a.id.slot).cmp(&(b.id.block, b.id.slot)))
+                });
+            }
+            let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
+
+            let final_ids = self.ivf.remap_hits(&merged_hits);
+            let t_s2 = Instant::now();
+            let n_s2 = s2.meta().n;
+            let final_set: HashSet<usize> =
+                final_ids.iter().copied().filter(|&id| id < n_s2).collect();
+
+            // Drain Wave-1 completions (already serviced during Wave-2 scan!).
+            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(final_set.len());
+            let mut already_scored: HashSet<usize> = HashSet::with_capacity(prefetch_pairs.len());
+            if let Some(wave) = inflight {
+                let w1_scored = s2.iouring_finish_wave(query, wave)?;
+                for (id, sc) in w1_scored {
+                    if final_set.contains(&id) {
+                        scored.push((id, sc));
+                        already_scored.insert(id);
+                    }
+                }
+            }
+
+            // Submit io_uring reads ONLY for newly discovered Wave-2 shortlist candidates.
+            let remaining: Vec<(usize, f32)> = final_ids
+                .iter()
+                .copied()
+                .filter(|&id| id < n_s2 && !already_scored.contains(&id))
+                .map(|id| (id, 0.0))
+                .collect();
+            if !remaining.is_empty() {
+                scored.extend(s2.score_pairs_all(query, &remaining));
+            }
+
+            let k = self.config.stage2_top_k.min(scored.len()).max(1);
+            if scored.len() > k {
+                scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+                scored.truncate(k);
+            }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let stage2_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
+            let ids = scored.into_iter().map(|(i, _)| i).collect();
+
+            Ok(QueryVectorResult {
+                ids,
+                scan_ms,
+                stage2_ms,
+                centroid_ms,
+            })
+        }
+    }
+
     /// Fit IVF on all live rows (main + delta) and replace the slab.
     pub fn build_ivf(&mut self, nlist: usize, seed: u64) -> Result<(), LiveIvfError> {
         if !(16..=16_384).contains(&nlist) {

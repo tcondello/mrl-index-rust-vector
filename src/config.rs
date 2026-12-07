@@ -113,6 +113,9 @@ pub enum Stage2IoMode {
     /// No full-file mmap; parallel `pread` of shortlist rows by file offset (production default).
     #[default]
     ParallelPread,
+    /// Batched async `io_uring` reader on Linux (falls back to `ParallelPread` on non-Linux).
+    #[serde(rename = "io_uring")]
+    IoUring,
     /// `MmapPrefault` when Stage-2 file ≤ [`EngineConfig::stage2_auto_mmap_bytes`],
     /// else `ParallelPread`.
     Auto,
