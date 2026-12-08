@@ -246,7 +246,8 @@ impl PyMrlIndex {
                 stage2_bits: 8,
                 stage2_dims: Some(stage2_dims),
                 stage2_top_k: 256,
-                stage2_io_mode: Stage2IoMode::Auto,
+                stage2_io_mode: Stage2IoMode::IoUring,
+                stage2_lookahead: true,
                 passage_compression: PassageCompression::Fsst,
                 temporal_filter_enable: false,
                 ..EngineConfig::default()
@@ -280,7 +281,7 @@ impl PyMrlIndex {
         Ok(Self { live, passages })
     }
 
-    /// Open an existing index directory (instant zero-copy mmap / ParallelPread load).
+    /// Open an existing index directory (instant zero-copy mmap / `IoUring` Stage-2 load).
     #[classmethod]
     fn open(_cls: &Bound<'_, pyo3::types::PyType>, py: Python<'_>, path: String) -> PyResult<Self> {
         let dir = PathBuf::from(&path);

@@ -433,7 +433,8 @@ fn build_index(cli: &Cli, shards: &[ShardInfo]) -> Result<BuildReport> {
     cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
     assert_eq!(cfg.embed_dims, DIMS);
     assert_eq!(cfg.stage2_bits, 8);
-    assert_eq!(cfg.stage2_io_mode, Stage2IoMode::ParallelPread);
+    assert_eq!(cfg.stage2_io_mode, Stage2IoMode::IoUring);
+    assert!(cfg.stage2_lookahead);
     assert_eq!(cfg.stage2_dims, None);
 
     let mut peak_rss = rss_gb();

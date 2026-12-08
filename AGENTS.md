@@ -17,7 +17,7 @@ Do not weaken or silently alter the locked zero-config stack or on-disk formats 
 
 - **`embed_dims = 768`** (Matryoshka / dense float embeddings; `dims >= 192`).
 - **Mandatory `OrthogonalRotation` SVD (`Q_init`):** Fitted from sample (`OrthogonalRotation::fit_svd_from_sample`) and persisted in `rotation.f32`.
-- **Auto-Rank `Int8` Stage-2 (`ParallelPread`):** Automatic effective-rank detection (`stage2_dims`), `Stage2Bits::Bit8`, and `ParallelPread` default query IO mode.
+- **Auto-Rank `Int8` Stage-2 (`IoUring` + lookahead):** Automatic effective-rank detection (`stage2_dims`), `Stage2Bits::Bit8`, and `IoUring` default query IO mode with two-wave lookahead on `query_vector` (Linux; `ParallelPread` effective path elsewhere / warm-cache ablations).
 - **`PaxBlock64` v2 (`64 B/vec`):** Pre-packed nibble layout for full-block SIMD FastScan.
 - **`FSST` Passages:** Byte-exact UTF-8 passage compression when texts are provided.
 - **`shortlist_cand >= 256`:** Minimum rerank shortlist floor.

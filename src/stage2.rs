@@ -361,6 +361,9 @@ impl Stage2Store {
     }
 
     /// Resolve [`Stage2IoMode::Auto`] against `file_bytes` / RAM budget.
+    ///
+    /// Large Stage-2 files use [`Stage2IoMode::IoUring`] on Linux (EnWiki cold Pareto winner)
+    /// and [`Stage2IoMode::ParallelPread`] elsewhere.
     pub fn resolve_mode(
         requested: Stage2IoMode,
         file_bytes: u64,
@@ -371,7 +374,14 @@ impl Stage2Store {
                 if file_bytes <= auto_mmap_bytes {
                     Stage2IoMode::MmapPrefault
                 } else {
-                    Stage2IoMode::ParallelPread
+                    #[cfg(target_os = "linux")]
+                    {
+                        Stage2IoMode::IoUring
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        Stage2IoMode::ParallelPread
+                    }
                 }
             }
             other => other,
@@ -1667,6 +1677,12 @@ mod tests {
             Stage2Store::resolve_mode(Stage2IoMode::Auto, 100, 2 << 30),
             Stage2IoMode::MmapPrefault
         );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            Stage2Store::resolve_mode(Stage2IoMode::Auto, (2 << 30) + 1, 2 << 30),
+            Stage2IoMode::IoUring
+        );
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(
             Stage2Store::resolve_mode(Stage2IoMode::Auto, (2 << 30) + 1, 2 << 30),
             Stage2IoMode::ParallelPread

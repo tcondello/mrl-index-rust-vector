@@ -110,18 +110,20 @@ pub enum Stage2IoMode {
     Mmap,
     /// Mmap + `MADV_WILLNEED` (and page touch) at open for <RAM indexes.
     MmapPrefault,
-    /// No full-file mmap; parallel `pread` of shortlist rows by file offset (production default).
-    #[default]
+    /// No full-file mmap; parallel `pread` of shortlist rows by file offset.
+    /// Explicit override / warm-cache ablation; non-Linux effective path when `IoUring` is selected.
     ParallelPread,
-    /// Batched async `io_uring` reader on Linux (falls back to `ParallelPread` on non-Linux).
+    /// Batched async `io_uring` reader on Linux (production default; scores via `pread` on non-Linux).
     ///
-    /// Recommended for cold / NVMe-bound Stage-2 files that exceed available RAM (`3×–4×` lower
-    /// cold latency than `ParallelPread`); when Stage-2 is warm in page cache, `ParallelPread` is
-    /// typically faster because it parallelizes reads and scoring across Rayon threads.
+    /// Locked from the EnWiki 6.41M cold Stage-2 Pareto (`nprobe ∈ {16..256}`, `sl=1024`):
+    /// `IoUring` + two-wave lookahead dominates `ParallelPread` on cold Max QPS (~2.5–3×) and
+    /// cold stage2 p50. Prefer [`crate::live_ivf::LiveIvfIndex::query_vector`], which routes through
+    /// lookahead when this mode is active. Use `ParallelPread` only for warm-cache ablations.
+    #[default]
     #[serde(rename = "io_uring")]
     IoUring,
     /// `MmapPrefault` when Stage-2 file ≤ [`EngineConfig::stage2_auto_mmap_bytes`],
-    /// else `ParallelPread`.
+    /// else `IoUring` on Linux / `ParallelPread` elsewhere.
     Auto,
 }
 
@@ -256,9 +258,13 @@ pub struct EngineConfig {
     /// Promote flat delta-only (0-centroid) indexes to IVF past this row count.
     #[serde(default = "default_ivf_auto_promote_threshold")]
     pub ivf_auto_promote_threshold: usize,
-    /// Stage-2 I/O / residency policy (default [`Stage2IoMode::Auto`]).
+    /// Stage-2 I/O / residency policy (default [`Stage2IoMode::IoUring`]).
     #[serde(default)]
     pub stage2_io_mode: Stage2IoMode,
+    /// Prefer two-wave Stage-1/Stage-2 lookahead on `LiveIvfIndex::query_vector` when
+    /// `stage2_io_mode` resolves to [`Stage2IoMode::IoUring`] (production default `true`).
+    #[serde(default = "default_stage2_lookahead")]
+    pub stage2_lookahead: bool,
     /// Auto threshold: prefer `MmapPrefault` at or below this Stage-2 file size.
     #[serde(default = "default_stage2_auto_mmap_bytes")]
     pub stage2_auto_mmap_bytes: u64,
@@ -278,6 +284,10 @@ pub struct EngineConfig {
 
 fn default_passages_zstd_dict_bytes() -> usize {
     64 * 1024
+}
+
+fn default_stage2_lookahead() -> bool {
+    true
 }
 
 fn default_stage2_top_k() -> usize {
@@ -345,7 +355,8 @@ impl Default for EngineConfig {
             passage_compression: PassageCompression::Fsst,
             delta_compact_threshold: default_delta_compact_threshold(),
             ivf_auto_promote_threshold: default_ivf_auto_promote_threshold(),
-            stage2_io_mode: Stage2IoMode::ParallelPread,
+            stage2_io_mode: Stage2IoMode::IoUring,
+            stage2_lookahead: default_stage2_lookahead(),
             stage2_auto_mmap_bytes: default_stage2_auto_mmap_bytes(),
             stage2_quant_mode: Stage2QuantMode::Full4Bit,
             prefault_pax: false,
@@ -358,7 +369,7 @@ impl Default for EngineConfig {
 impl EngineConfig {
     /// Production profile for `google/embeddinggemma-2` (`768-d`, effective rank `512`):
     /// locks `PaxBlock64` v2 (`Full64b`) + `Int8` Stage-2 (`stage2_dims = Some(512)`, `516 B/vec`,
-    /// `-33%` disk) + `ParallelPread` (`0 GiB` extra Stage-2 RAM) + `FSST` passage compression.
+    /// `-33%` disk) + `IoUring` + lookahead (`0 GiB` extra Stage-2 RAM) + `FSST` passage compression.
     pub fn embedding_gemma2_profile() -> Self {
         Self {
             embed_dims: 768,
@@ -371,7 +382,8 @@ impl EngineConfig {
             stage2_top_k: 256,
             stage2_bits: 8,
             stage2_dims: Some(512),
-            stage2_io_mode: Stage2IoMode::ParallelPread,
+            stage2_io_mode: Stage2IoMode::IoUring,
+            stage2_lookahead: true,
             stage2_quant_mode: Stage2QuantMode::Full4Bit,
             passage_compression: PassageCompression::Fsst,
             ..Self::default()
@@ -522,7 +534,8 @@ mod tests {
         assert_eq!(cfg.embed_dims, 768);
         assert!(cfg.shortlist_cand >= 256);
         assert_eq!(cfg.stage2_bits, 8);
-        assert_eq!(cfg.stage2_io_mode, Stage2IoMode::ParallelPread);
+        assert_eq!(cfg.stage2_io_mode, Stage2IoMode::IoUring);
+        assert!(cfg.stage2_lookahead);
         assert_eq!(cfg.passage_compression, PassageCompression::Fsst);
         assert_eq!(cfg.prefix_codec, PrefixCodec::EdenProd);
         assert_eq!(cfg.stage2_dims, None);
@@ -578,7 +591,8 @@ mod tests {
         assert_eq!(cfg.embed_dims, 768);
         assert_eq!(cfg.stage2_bits, 8);
         assert_eq!(cfg.stage2_dims, Some(512));
-        assert_eq!(cfg.stage2_io_mode, Stage2IoMode::ParallelPread);
+        assert_eq!(cfg.stage2_io_mode, Stage2IoMode::IoUring);
+        assert!(cfg.stage2_lookahead);
         assert_eq!(cfg.passage_compression, PassageCompression::Fsst);
         assert!(cfg.validate().is_ok());
 

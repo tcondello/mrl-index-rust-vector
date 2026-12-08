@@ -264,7 +264,27 @@ impl LiveIvfIndex {
     }
 
     /// Scan IVF + delta; optional Stage-2; return corpus ids + timers.
+    ///
+    /// When `stage2_io_mode` is `IoUring` and `stage2_lookahead` is set (defaults), routes through
+    /// [`Self::query_vector_lookahead`] on Linux. Falls back to the synchronous Stage-2 path when
+    /// lookahead preconditions are not met.
     pub fn query_vector(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        shortlist_cand: usize,
+    ) -> Result<QueryVectorResult, LiveIvfError> {
+        if self.config.stage2_lookahead
+            && self.config.stage2_rerank
+            && self.config.stage2_io_mode == crate::config::Stage2IoMode::IoUring
+        {
+            return self.query_vector_lookahead(query, nprobe, shortlist_cand);
+        }
+        self.query_vector_baseline(query, nprobe, shortlist_cand)
+    }
+
+    /// Synchronous IVF + Stage-2 path (no two-wave lookahead overlap).
+    fn query_vector_baseline(
         &self,
         query: &[f32],
         nprobe: usize,
@@ -388,7 +408,7 @@ impl LiveIvfIndex {
     ) -> Result<QueryVectorResult, LiveIvfError> {
         #[cfg(not(target_os = "linux"))]
         {
-            self.query_vector(query, nprobe, shortlist_cand)
+            self.query_vector_baseline(query, nprobe, shortlist_cand)
         }
         #[cfg(target_os = "linux")]
         {
@@ -402,7 +422,7 @@ impl LiveIvfIndex {
                 {
                     s2
                 }
-                _ => return self.query_vector(query, nprobe, shortlist_cand),
+                _ => return self.query_vector_baseline(query, nprobe, shortlist_cand),
             };
 
             let q_rot = self.rotation.rotate_query(query);
@@ -949,6 +969,8 @@ mod tests {
         cfg.stage2_dims = Some(256);
         cfg.stage2_top_k = 20;
         cfg.stage2_io_mode = crate::config::Stage2IoMode::IoUring;
+        // Force the sync path on `query_vector` so this test compares baseline vs lookahead.
+        cfg.stage2_lookahead = false;
 
         let mut live = LiveIvfIndex::create_bootstrap(
             dir.path(),

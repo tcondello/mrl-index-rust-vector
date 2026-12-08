@@ -16,11 +16,11 @@ Most vector engines treat the embedding model, index layout, reranker, and text 
    - **Mandatory Zero-Mean Covariance SVD Rotation (`Q_init ∈ O(768)`):** Fitted automatically from the Pass-1 reservoir sample (`OrthogonalRotation::fit_svd_from_sample`) or loaded from `rotation.f32`. Exact inner-product invariance `(Q q)·(Q d) == q·d` across in-domain and unseen zero-shot corpora, with a `0.054 ms` 4-row × 8-lane blocked query GEMV. Unrotated/identity bypasses are gated strictly behind `feature = "ablation"`.
 2. **Stage-1 Compact Bitplane Scan (`PaxBlock64` v2, `64 B/vec`):**
    - 64 vectors packed into each 4 KiB page-aligned `PaxBlock64` macro-block: **EDEN-prod** 4-bit prefix (`0..64`), 1-bit **RaBitQ** mid-band (`64..192`), and folded 1-bit tail (`192..768`), scanned with AVX2/NEON Full-Block FastScan.
-3. **Auto-Rank Stage-2 NVMe Refine (`Int8` `ParallelPread`, `0 GiB` extra RAM):**
+3. **Auto-Rank Stage-2 NVMe Refine (`Int8` `IoUring` + lookahead, `0 GiB` extra RAM):**
    - Automatically derives `stage2_dims` from the SVD singular-value spectrum (`>= 99.9%` cumulative variance, rounded up to a multiple of `64`):
      - Automatically selects **`512`** (**`516 B/vec`**, **`-33%` disk & NVMe I/O**) on `google/embeddinggemma-2` (rank-512 invariant).
      - Automatically retains **`768`** (**`772 B/vec`**) on full-rank `768-d` models (e.g., `nomic-embed-text-v1.5`).
-   - Fetches only the top-`1,024` shortlist rows via parallel `pread` (`Stage2IoMode::ParallelPread`), keeping Stage-2 RAM overhead at **`0 GiB`**.
+   - Fetches only the top-`1,024` shortlist rows via Linux `io_uring` with two-wave Stage-1/Stage-2 lookahead (`Stage2IoMode::IoUring`), keeping Stage-2 RAM overhead at **`0 GiB`**.
 4. **Native `FSST` Passage Store (`passages.bin`):**
    - Returns byte-exact UTF-8 top-10 full texts in **`0.018–0.023 ms`** (`18–23 µs`), **2.5–30× faster** than SQLite without an external database process.
 
@@ -28,7 +28,7 @@ Most vector engines treat the embedding model, index layout, reranker, and text 
 Query (f32[768])
   ─► Q_init GEMV (0.054 ms)
   ─► IVF / o-means centroid routing + PaxBlock64 v2 scan (64 B/vec RAM) ─► shortlist (1,024)
-  ─► Auto-rank Int8 ParallelPread Stage-2 refine (516 B/vec NVMe, 0 GiB RAM) ─► top-10
+  ─► Auto-rank Int8 IoUring+lookahead Stage-2 refine (516 B/vec NVMe, 0 GiB RAM) ─► top-10
   ─► Native FSST passages.bin O(1) fetch (0.018 ms) ─► top-10 UTF-8 passages
 ```
 
@@ -36,14 +36,14 @@ Query (f32[768])
 
 ## Quick Start (Zero-Config Default Stack)
 
-`EngineConfig::default()` locks `embed_dims = 768`, `Stage2Bits::Bit8` (`Int8`), `Stage2IoMode::ParallelPread`, `PassageCompression::Fsst`, `shortlist_cand >= 256`, and auto-rank `stage2_dims`.
+`EngineConfig::default()` locks `embed_dims = 768`, `Stage2Bits::Bit8` (`Int8`), `Stage2IoMode::IoUring` + lookahead, `PassageCompression::Fsst`, `shortlist_cand >= 256`, and auto-rank `stage2_dims`.
 
 ```rust
 use mrl_index::eden::EdenFit;
 use mrl_index::{EngineConfig, LiveIvfIndex, OrthogonalRotation};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Zero-config production defaults (768-d, Int8 ParallelPread, FSST, auto-rank Stage-2)
+    // 1. Zero-config production defaults (768-d, Int8 IoUring+lookahead, FSST, auto-rank Stage-2)
     let mut cfg = EngineConfig::default();
     cfg.stage2_rerank = true;
     cfg.shortlist_cand = 1024;
@@ -112,7 +112,7 @@ All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated, sym
 
 | System | Config (Vector + Text Store) | `R@10` | `R@100` | `1T` E2E (ms) | `12T` E2E (ms) | `12T` QPS | Text Fetch (ms) | Query RAM (MiB) | Disk (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`mrl-index` (default)** | **`Pax v2 + Q_init + Int8 512-d (516 B/vec, ParallelPread)` + `FSST`** | **`0.9467`** | **`0.8755`** | — | **`2.385`** | **`419.3`** | **`0.018`** | **`~123`** | `~790` |
+| **`mrl-index` (default stack; ParallelPread scorecard)** | **`Pax v2 + Q_init + Int8 512-d (516 B/vec)` + `FSST`** · production IO is now **`IoUring` + lookahead** | **`0.9467`** | **`0.8755`** | — | **`2.385`** | **`419.3`** | **`0.018`** | **`~123`** | `~790` |
 | **`mrl-index` (warm)** | **`Pax v2 + Q_init + Int8 512-d (516 B/vec, MmapPrefault)` + `FSST`** | **`0.9467`** | **`0.8755`** | — | **`1.604`** | **`623.4`** | **`0.018`** | `~615` | `~790` |
 | `mrl-index` (raw 768-d) | `Pax v2 + Int8 768-d (cold_pread)` + `FSST` | `0.9131` | `0.7274` | `6.151` | `2.334` | `428.4` | `0.018` | `123.1` | `1,033.7` |
 | `FAISS 1.16.0` | `IVF-RaBitQ (1b)` + `SQLite` | `0.7416` | `0.7112` | `4.068` | `3.416` | `292.7` | `0.050` | `136.0` | `460.5` |

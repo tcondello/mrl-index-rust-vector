@@ -322,6 +322,8 @@ fn main() {
     let mut cfg: EngineConfig = serde_json::from_str(&cfg_bytes).expect("parse config.json");
     cfg.stage2_rerank = true;
     let use_lookahead = args.backend == "lookahead";
+    // Pin lookahead off for the plain `iouring` cell so it stays distinct from `lookahead`.
+    cfg.stage2_lookahead = use_lookahead;
     cfg.stage2_io_mode = match args.backend.as_str() {
         "pread" => Stage2IoMode::ParallelPread,
         "iouring" | "lookahead" => Stage2IoMode::IoUring,
