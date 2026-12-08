@@ -124,9 +124,12 @@ mod linux_bench {
                 let hdr_dims = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
                 let hdr_bpv = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
                 if hdr_dims != 512 || hdr_bpv != 516 {
-                    anyhow::bail!(
-                        "stage2_aligned_microbench requires 512-d Int8 stage2.bin (516 B/vec), got dims={hdr_dims} bpv={hdr_bpv}"
-                    );
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "stage2_aligned_microbench requires 512-d Int8 stage2.bin (516 B/vec), got dims={hdr_dims} bpv={hdr_bpv}"
+                        ),
+                    ));
                 }
                 let mut dst_codes = BufWriter::with_capacity(8 << 20, File::create(&codes_path)?);
                 let mut dst_scales = BufWriter::with_capacity(4 << 20, File::create(&scales_path)?);
