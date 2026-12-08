@@ -1,10 +1,10 @@
 //! **mrl-index** — local-first bitplane-transposed vector retrieval engine.
 //!
 //! Architecture (v3.5):
-//! - 4 KB `PaxBlock64` macro-blocks (64 B/vec) with progressive bitplane strata
-//! - Vertical POPCNT-friendly scans + Cauchy–Schwarz pruning
-//! - Zero full-precision L2 store on disk; JIT batch rerank from `passages.bin`
-//! - Append-only ring buffer for 0 ms ingest visibility
+//! - 4 KB `PaxBlock64` v2 macro-blocks (`64 B/vec`) with pre-packed nibble FastScan layout
+//! - Mandatory orthogonal SVD rotation (`Q_init`, `rotation.f32`) + IVF coarse routing
+//! - Auto-rank `Int8` Stage-2 quantized refinement (`ParallelPread` default, `0 GiB` extra RAM)
+//! - `FSST` byte-exact passage compression + append-only delta/ring buffer for 0 ms ingest visibility
 
 #![allow(clippy::needless_range_loop)]
 
@@ -47,7 +47,9 @@ pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};
 pub use gemma_embed::{Gemma2Config, Gemma2Embedder, PrefixKVCache};
 pub use geometry::SketchGeometry;
 pub use ivf::IvfIndex;
-pub use live_ivf::{CompactStats, LiveIvfError, LiveIvfIndex, QueryVectorResult};
+pub use live_ivf::{
+    CompactStats, LiveIvfError, LiveIvfIndex, QueryVectorResult, ScoredQueryResult,
+};
 pub use passage::{
     OwnedPackedTokenBatch, PassageIndexEntry, PassageManifest, PassageRecord, PassageStore,
 };

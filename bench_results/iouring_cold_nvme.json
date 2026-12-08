@@ -1,0 +1,61 @@
+{
+  "benchmark": "enwiki_6.41m_stage2_iouring_cold_nvme",
+  "dataset": "astr010/enwiki-embeddinggemma2-mrl-index",
+  "num_vectors": 6407418,
+  "dims": 768,
+  "stage2_dims": 512,
+  "stage2_bytes_per_vec": 516,
+  "shortlist": 1024,
+  "hardware": {
+    "cpu": "2x Intel Xeon @ 2.30 GHz (AVX2/FMA/F16C)",
+    "ram_gib": 7.8,
+    "kernel": "Linux 6.18.57",
+    "disk": "vda virtio-blk SSD (SCHED=none)"
+  },
+  "disk_footprint_gib": {
+    "vectors_total": 3.61,
+    "blocks_bin": 0.39,
+    "stage2_bin": 3.079,
+    "ivf_json": 0.139,
+    "rotation_f32": 0.002,
+    "text_fsst_total": 2.995
+  },
+  "cold_open_ms": 5274.0,
+  "warm_open_ms": 1096.7,
+  "clean_query_rss_mib": 442.4,
+  "split_4kib_page_reads_pct": {
+    "packed_516b": 12.64,
+    "aligned_512b": 0.0
+  },
+  "matrix_np64_native_avx2": [
+    {"backend": "ParallelPread", "cache": "Cold", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 624.04, "stage2_p99_ms": 1048.08, "total_p50_ms": 628.04, "total_p99_ms": 1049.06, "qps_1_p50_ms": 718.19, "qps_1_p99_ms": 768.69, "qps_10_p50_ms": 704.07, "qps_10_p99_ms": 804.03, "max_qps": 1.8, "best_c": 4, "max_qps_p99_ms": 4559.95, "rss_mib": 447},
+    {"backend": "ParallelPread", "cache": "Warm", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 1.52, "stage2_p99_ms": 12.83, "total_p50_ms": 4.00, "total_p99_ms": 16.00, "qps_1_p50_ms": 13.41, "qps_1_p99_ms": 13.68, "qps_10_p50_ms": 11.75, "qps_10_p99_ms": 18.84, "max_qps": 281.9, "best_c": 4, "max_qps_p99_ms": 61.90, "rss_mib": 447},
+    {"backend": "io_uring_step_a", "cache": "Cold", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 133.16, "stage2_p99_ms": 206.06, "total_p50_ms": 136.57, "total_p99_ms": 210.07, "qps_1_p50_ms": 134.60, "qps_1_p99_ms": 140.59, "qps_10_p50_ms": 134.79, "qps_10_p99_ms": 176.21, "max_qps": 10.4, "best_c": 4, "max_qps_p99_ms": 1890.10, "rss_mib": 448},
+    {"backend": "io_uring_step_a", "cache": "Warm", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 7.23, "stage2_p99_ms": 10.58, "total_p50_ms": 9.59, "total_p99_ms": 13.31, "qps_1_p50_ms": 10.77, "qps_1_p99_ms": 12.10, "qps_10_p50_ms": 9.70, "qps_10_p99_ms": 10.81, "max_qps": 303.8, "best_c": 4, "max_qps_p99_ms": 24.00, "rss_mib": 448},
+    {"backend": "io_uring_lookahead_step_b", "cache": "Cold", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 142.18, "stage2_p99_ms": 226.52, "total_p50_ms": 144.01, "total_p99_ms": 233.34, "qps_1_p50_ms": 169.36, "qps_1_p99_ms": 263.16, "qps_10_p50_ms": 152.84, "qps_10_p99_ms": 358.52, "max_qps": 9.7, "best_c": 2, "max_qps_p99_ms": 631.49, "rss_mib": 448},
+    {"backend": "io_uring_lookahead_step_b", "cache": "Warm", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 5.84, "stage2_p99_ms": 10.73, "total_p50_ms": 9.37, "total_p99_ms": 18.14, "qps_1_p50_ms": 11.72, "qps_1_p99_ms": 25.60, "qps_10_p50_ms": 15.06, "qps_10_p99_ms": 78.06, "max_qps": 283.0, "best_c": 4, "max_qps_p99_ms": 23.63, "rss_mib": 449}
+  ],
+  "step_c_aligned_512b_microbench_np64": [
+    {"backend": "iouring+aligned512", "cache": "Cold", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 178.88, "stage2_p99_ms": 532.08, "total_p50_ms": 181.37, "total_p99_ms": 532.08, "max_qps": 9.5, "best_c": 2, "rss_mib": 472},
+    {"backend": "iouring+aligned512", "cache": "Warm", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 7.75, "stage2_p99_ms": 18.71, "total_p50_ms": 12.00, "total_p99_ms": 22.45, "max_qps": 238.1, "best_c": 4, "rss_mib": 473},
+    {"backend": "lookahead+aligned512", "cache": "Cold", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 151.63, "stage2_p99_ms": 332.05, "total_p50_ms": 154.18, "total_p99_ms": 332.05, "max_qps": 14.9, "best_c": 4, "rss_mib": 473},
+    {"backend": "lookahead+aligned512", "cache": "Warm", "r10": 0.8250, "r100": 0.7250, "stage2_p50_ms": 6.07, "stage2_p99_ms": 11.17, "total_p50_ms": 10.28, "total_p99_ms": 22.75, "max_qps": 237.3, "best_c": 4, "rss_mib": 473}
+  ],
+  "pareto_sweep_native_avx2": [
+    {"nprobe": 16, "backend": "pread", "r10": 0.7583, "r100": 0.6150, "cold_stage2_p50_ms": 587.27, "cold_max_qps": 1.9, "warm_max_qps": 388.9, "rss_mib": 448},
+    {"nprobe": 16, "backend": "iouring", "r10": 0.7583, "r100": 0.6150, "cold_stage2_p50_ms": 120.48, "cold_max_qps": 8.3, "warm_max_qps": 398.8, "rss_mib": 448},
+    {"nprobe": 16, "backend": "lookahead", "r10": 0.7583, "r100": 0.6150, "cold_stage2_p50_ms": 112.00, "cold_max_qps": 12.0, "warm_max_qps": 408.3, "rss_mib": 449},
+    {"nprobe": 32, "backend": "pread", "r10": 0.7667, "r100": 0.6700, "cold_stage2_p50_ms": 567.24, "cold_max_qps": 1.9, "warm_max_qps": 372.6, "rss_mib": 447},
+    {"nprobe": 32, "backend": "iouring", "r10": 0.7667, "r100": 0.6700, "cold_stage2_p50_ms": 125.61, "cold_max_qps": 18.9, "warm_max_qps": 388.4, "rss_mib": 448},
+    {"nprobe": 32, "backend": "lookahead", "r10": 0.7667, "r100": 0.6700, "cold_stage2_p50_ms": 109.89, "cold_max_qps": 8.2, "warm_max_qps": 315.8, "rss_mib": 449},
+    {"nprobe": 64, "backend": "pread", "r10": 0.8250, "r100": 0.7250, "cold_stage2_p50_ms": 578.09, "cold_max_qps": 1.8, "warm_max_qps": 284.7, "rss_mib": 448},
+    {"nprobe": 64, "backend": "iouring", "r10": 0.8250, "r100": 0.7250, "cold_stage2_p50_ms": 128.43, "cold_max_qps": 14.0, "warm_max_qps": 308.1, "rss_mib": 448},
+    {"nprobe": 64, "backend": "lookahead", "r10": 0.8250, "r100": 0.7250, "cold_stage2_p50_ms": 166.68, "cold_max_qps": 9.4, "warm_max_qps": 250.4, "rss_mib": 449},
+    {"nprobe": 128, "backend": "pread", "r10": 0.8250, "r100": 0.7633, "cold_stage2_p50_ms": 629.83, "cold_max_qps": 1.7, "warm_max_qps": 207.9, "rss_mib": 448},
+    {"nprobe": 128, "backend": "iouring", "r10": 0.8250, "r100": 0.7633, "cold_stage2_p50_ms": 135.27, "cold_max_qps": 11.6, "warm_max_qps": 203.7, "rss_mib": 448},
+    {"nprobe": 128, "backend": "lookahead", "r10": 0.8250, "r100": 0.7633, "cold_stage2_p50_ms": 120.14, "cold_max_qps": 10.7, "warm_max_qps": 185.3, "rss_mib": 449},
+    {"nprobe": 256, "backend": "pread", "r10": 0.8583, "r100": 0.8033, "cold_stage2_p50_ms": 593.29, "cold_max_qps": 1.7, "warm_max_qps": 136.8, "rss_mib": 448},
+    {"nprobe": 256, "backend": "iouring", "r10": 0.8583, "r100": 0.8033, "cold_stage2_p50_ms": 143.46, "cold_max_qps": 8.7, "warm_max_qps": 145.7, "rss_mib": 449},
+    {"nprobe": 256, "backend": "lookahead", "r10": 0.8583, "r100": 0.8033, "cold_stage2_p50_ms": 131.91, "cold_max_qps": 5.0, "warm_max_qps": 126.3, "rss_mib": 449}
+  ]
+}

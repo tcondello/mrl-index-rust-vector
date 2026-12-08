@@ -32,7 +32,9 @@ pub const STAGE2_HEADER_BYTES: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage2QuantMode {
-    /// Existing layout: 4-bit (or 2-bit) on dims `0..dims`, header version 1 or 2 with mode 0.
+    /// Non-residual full-dims layout (`0..stage2_dims`): supports 2-, 4-, or 8-bit codes
+    /// selected by `Stage2Bits` (header version 1 for legacy 4-bit, version 2 for 2-/8-bit).
+    /// Variant name kept as `Full4Bit` for serde and API compatibility.
     #[default]
     Full4Bit,
     /// 4-bit on dims `64..dims` only (~354 B/vec @768).
@@ -172,7 +174,8 @@ pub struct Stage2Meta {
     pub n: usize,
     /// Encoded/scored dimensions (equals `stage2_dims`; may be `< embed_dims` when truncated).
     pub dims: usize,
-    /// Explicit Stage-2 dimensions persisted in header bytes `32..36` (same as `dims`).
+    /// Explicit Stage-2 dimensions persisted in v2 header bytes `32..36` (same as `dims`).
+    /// Legacy v1 headers (`Full4Bit + Bit4`) omit bytes `28..36` and infer `stage2_dims = dims`.
     #[serde(default)]
     pub stage2_dims: usize,
     pub bits: Stage2Bits,
@@ -518,7 +521,7 @@ impl Stage2Store {
         let io_mode = Self::resolve_mode(requested, file_bytes, auto_mmap_bytes);
 
         let backing = match io_mode {
-            Stage2IoMode::ParallelPread => Stage2Backing::File(file),
+            Stage2IoMode::ParallelPread | Stage2IoMode::IoUring => Stage2Backing::File(file),
             Stage2IoMode::Mmap | Stage2IoMode::MmapPrefault => {
                 // SAFETY: file is not mutated while mapped; we only read.
                 let mmap = unsafe { MmapOptions::new().map(&file)? };
@@ -583,31 +586,71 @@ impl Stage2Store {
     #[inline]
     fn score_bytes(&self, query: &[f32], bytes: &[u8], prefix_ip: f32) -> f32 {
         debug_assert!(query.len() >= self.meta.dims);
-        let q = &query[..self.meta.dims];
-        if self.meta.bits == Stage2Bits::Bit8 {
-            let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-            let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
-            let codes = &bytes[4..];
-            return if self.meta.quant_mode.residual_encoding() {
-                prefix_ip + score_bit8(&q[MRL_PREFIX_DIMS..], codes, min_val, scale)
-            } else {
-                score_bit8(q, codes, min_val, scale)
-            };
-        }
-        let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-        let codes = &bytes[2..];
-        let half = self.meta.bits.half_levels();
-        match self.meta.quant_mode {
-            Stage2QuantMode::Full4Bit => match self.meta.bits {
-                Stage2Bits::Bit4 => score_bit4(q, codes, scale, half),
-                Stage2Bits::Bit2 => score_bit2(q, codes, scale, half),
-                Stage2Bits::Bit8 => unreachable!(),
-            },
-            Stage2QuantMode::Residual4Bit => {
-                prefix_ip + score_bit4(&q[MRL_PREFIX_DIMS..], codes, scale, half)
+        let q_full = &query[..self.meta.dims];
+        let q_eff = if self.meta.quant_mode.residual_encoding() {
+            &q_full[MRL_PREFIX_DIMS..]
+        } else {
+            q_full
+        };
+        let qsum: f32 = q_eff.iter().copied().sum();
+        self.score_bytes_with_qsum(q_eff, qsum, bytes, prefix_ip)
+    }
+
+    #[inline]
+    fn score_bytes_with_qsum(&self, q_eff: &[f32], qsum: f32, bytes: &[u8], prefix_ip: f32) -> f32 {
+        match (self.meta.quant_mode, self.meta.bits) {
+            (Stage2QuantMode::Full4Bit, Stage2Bits::Bit8) => {
+                let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
+                score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum)
             }
-            Stage2QuantMode::Residual2Bit => {
-                prefix_ip + score_bit2(&q[MRL_PREFIX_DIMS..], codes, scale, half)
+            (Stage2QuantMode::Full4Bit, Stage2Bits::Bit4) => {
+                let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                score_bit4_with_qsum(
+                    q_eff,
+                    &bytes[2..],
+                    scale,
+                    Stage2Bits::Bit4.half_levels(),
+                    qsum,
+                )
+            }
+            (Stage2QuantMode::Full4Bit, Stage2Bits::Bit2) => {
+                let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                score_bit2_with_qsum(
+                    q_eff,
+                    &bytes[2..],
+                    scale,
+                    Stage2Bits::Bit2.half_levels(),
+                    qsum,
+                )
+            }
+            (Stage2QuantMode::Residual4Bit, Stage2Bits::Bit8)
+            | (Stage2QuantMode::Residual2Bit, Stage2Bits::Bit8) => {
+                let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
+                prefix_ip + score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum)
+            }
+            (Stage2QuantMode::Residual4Bit, _) => {
+                let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                prefix_ip
+                    + score_bit4_with_qsum(
+                        q_eff,
+                        &bytes[2..],
+                        scale,
+                        Stage2Bits::Bit4.half_levels(),
+                        qsum,
+                    )
+            }
+            (Stage2QuantMode::Residual2Bit, _) => {
+                let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                prefix_ip
+                    + score_bit2_with_qsum(
+                        q_eff,
+                        &bytes[2..],
+                        scale,
+                        Stage2Bits::Bit2.half_levels(),
+                        qsum,
+                    )
             }
         }
     }
@@ -689,34 +732,44 @@ impl Stage2Store {
         pairs: &[(usize, f32)],
         k: usize,
     ) -> Vec<(usize, f32)> {
+        debug_assert!(query.len() >= self.meta.dims);
         let k = k.min(pairs.len()).max(1);
+        let q_full = &query[..self.meta.dims];
+        let q_eff = if self.meta.quant_mode.residual_encoding() {
+            &q_full[MRL_PREFIX_DIMS..]
+        } else {
+            q_full
+        };
+        let qsum: f32 = q_eff.iter().copied().sum();
+        let bpv = self.meta.bytes_per_vec;
+        let n = self.meta.n;
+        let mode = self.meta.quant_mode;
+        let bits = self.meta.bits;
+
         let scored = match &self.backing {
-            Stage2Backing::Mmap(mmap) => pairs
-                .par_iter()
-                .filter(|&&(id, _)| id < self.meta.n)
-                .map(|&(id, prefix_ip)| {
-                    let start = STAGE2_HEADER_BYTES + id * self.meta.bytes_per_vec;
-                    let bpv = self.meta.bytes_per_vec;
-                    let score = self.score_bytes(query, &mmap[start..start + bpv], prefix_ip);
-                    (id, score)
-                })
-                .collect::<Vec<_>>(),
+            Stage2Backing::Mmap(mmap) => {
+                score_mmap_monomorphic(mmap, pairs, n, bpv, q_eff, qsum, mode, bits)
+            }
             Stage2Backing::File(file) => {
-                use std::os::unix::fs::FileExt;
-                let bpv = self.meta.bytes_per_vec;
-                let n = self.meta.n;
+                #[cfg(target_os = "linux")]
+                if self.io_mode == Stage2IoMode::IoUring {
+                    let mut order: Vec<(usize, f32)> =
+                        pairs.iter().copied().filter(|&(id, _)| id < n).collect();
+                    order.sort_unstable_by_key(|&(id, _)| id);
+                    if let Ok(scored) = self.score_sorted_iouring(file, query, &order, bpv) {
+                        let mut scored = scored;
+                        if scored.len() > k {
+                            scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+                            scored.truncate(k);
+                        }
+                        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        return scored;
+                    }
+                }
                 let mut order: Vec<(usize, f32)> =
                     pairs.iter().copied().filter(|&(id, _)| id < n).collect();
                 order.sort_unstable_by_key(|&(id, _)| id);
-                order
-                    .par_iter()
-                    .map(|&(id, prefix_ip)| {
-                        let mut buf = vec![0u8; bpv];
-                        file.read_exact_at(&mut buf, self.row_offset(id))
-                            .expect("stage2 parallel pread");
-                        (id, self.score_bytes(query, &buf, prefix_ip))
-                    })
-                    .collect::<Vec<_>>()
+                score_pread_monomorphic(file, &order, bpv, q_eff, qsum, mode, bits)
             }
         };
         let mut scored = scored;
@@ -726,6 +779,290 @@ impl Stage2Store {
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored
+    }
+
+    /// Score a pre-sorted slice of `(id, prefix_ip)` using batched `io_uring` reads on Linux.
+    #[cfg(target_os = "linux")]
+    fn score_sorted_iouring(
+        &self,
+        file: &File,
+        query: &[f32],
+        order: &[(usize, f32)],
+        bpv: usize,
+    ) -> std::io::Result<Vec<(usize, f32)>> {
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::io::AsRawFd;
+
+        if order.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fd = io_uring::types::Fd(file.as_raw_fd());
+        let mut out = Vec::with_capacity(order.len());
+
+        iouring_with_worker(|worker| {
+            if worker.in_flight > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "io_uring worker already has an in-flight wave on this thread",
+                ));
+            }
+            const WAVE: usize = IOURING_WAVE_SIZE;
+            let mut results = vec![0i32; WAVE];
+            for wave in order.chunks(WAVE) {
+                let n_wave = wave.len();
+                let need = n_wave * bpv;
+                if worker.bufs.len() < need {
+                    worker.bufs.resize(need, 0u8);
+                }
+                let base_ptr = worker.bufs.as_mut_ptr();
+                {
+                    let mut sq = worker.ring.submission();
+                    for (slot, &(id, _)) in wave.iter().enumerate() {
+                        let ptr = unsafe { base_ptr.add(slot * bpv) };
+                        let off = self.row_offset(id);
+                        let sqe = io_uring::opcode::Read::new(fd, ptr, bpv as u32)
+                            .offset(off)
+                            .build()
+                            .user_data(slot as u64);
+                        // SAFETY: `worker.bufs` is not mutated or accessed until all `n_wave`
+                        // CQEs are reaped by `reap_all_cqes` below, and `file` outlives this call.
+                        unsafe {
+                            sq.push(&sqe)
+                                .expect("io_uring submission queue has capacity >= WAVE");
+                        }
+                    }
+                }
+                worker.in_flight += n_wave;
+                // Reap ALL CQEs before touching `worker.bufs` so no kernel DMA aliases Rust refs.
+                reap_all_cqes(worker, n_wave, |slot, res| {
+                    results[slot] = res;
+                })?;
+                for (slot, &(id, prefix_ip)) in wave.iter().enumerate() {
+                    let slice = &mut worker.bufs[slot * bpv..(slot + 1) * bpv];
+                    if results[slot] != bpv as i32 {
+                        file.read_exact_at(slice, self.row_offset(id))?;
+                    }
+                    out.push((id, self.score_bytes(query, slice, prefix_ip)));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Submit a non-blocking `io_uring` wave of up to `IOURING_WAVE_SIZE` candidate reads
+    /// for Stage-1 / Stage-2 lookahead overlap (Step B).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn iouring_submit_wave(
+        &self,
+        ids_sorted: &[(usize, f32)],
+    ) -> std::io::Result<Option<IoUringWave<'_>>> {
+        use std::os::unix::io::AsRawFd;
+
+        if self.io_mode != Stage2IoMode::IoUring || ids_sorted.is_empty() {
+            return Ok(None);
+        }
+        let file = match &self.backing {
+            Stage2Backing::File(f) => f,
+            Stage2Backing::Mmap(_) => return Ok(None),
+        };
+        let n_s2 = self.meta.n;
+        let bpv = self.meta.bytes_per_vec;
+        let items: Vec<(usize, f32)> = ids_sorted
+            .iter()
+            .copied()
+            .filter(|&(id, _)| id < n_s2)
+            .take(IOURING_WAVE_SIZE)
+            .collect();
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let n_wave = items.len();
+        let fd = io_uring::types::Fd(file.as_raw_fd());
+        iouring_with_worker(|worker| {
+            if worker.in_flight > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "io_uring worker already has an in-flight wave on this thread",
+                ));
+            }
+            let need = n_wave * bpv;
+            if worker.bufs.len() < need {
+                worker.bufs.resize(need, 0u8);
+            }
+            let base_ptr = worker.bufs.as_mut_ptr();
+            {
+                let mut sq = worker.ring.submission();
+                for (slot, &(id, _)) in items.iter().enumerate() {
+                    let ptr = unsafe { base_ptr.add(slot * bpv) };
+                    let off = self.row_offset(id);
+                    let sqe = io_uring::opcode::Read::new(fd, ptr, bpv as u32)
+                        .offset(off)
+                        .build()
+                        .user_data(slot as u64);
+                    // SAFETY: `IoUringWave<'_>` borrows `&self` (keeping `fd` alive), is `!Send`,
+                    // and `worker.in_flight > 0` blocks any other use of `worker.bufs` until
+                    // `iouring_finish_wave` or `IoUringWave::drop` reaps all `n_wave` CQEs.
+                    unsafe {
+                        sq.push(&sqe)
+                            .expect("io_uring submission queue has capacity >= IOURING_WAVE_SIZE");
+                    }
+                }
+            }
+            worker.in_flight += n_wave;
+            // Non-blocking submit: kick off NVMe I/O while caller scans Wave-2 clusters.
+            loop {
+                match worker.ring.submit() {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = reap_all_cqes(worker, n_wave, |_, _| {});
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(Some(IoUringWave {
+                store: self,
+                items,
+                bpv,
+                remaining: n_wave,
+                _not_send: std::marker::PhantomData,
+            }))
+        })
+    }
+
+    /// Reap an in-flight [`IoUringWave`] submitted via [`Self::iouring_submit_wave`] and score it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn iouring_finish_wave(
+        &self,
+        query: &[f32],
+        mut wave: IoUringWave<'_>,
+    ) -> std::io::Result<Vec<(usize, f32)>> {
+        use std::os::unix::fs::FileExt;
+
+        debug_assert!(std::ptr::eq(self, wave.store));
+        let file = match &wave.store.backing {
+            Stage2Backing::File(f) => f,
+            Stage2Backing::Mmap(_) => {
+                wave.remaining = 0;
+                return Ok(Vec::new());
+            }
+        };
+        let n_wave = wave.remaining;
+        let bpv = wave.bpv;
+        let mut out = Vec::with_capacity(n_wave);
+        let mut results = vec![0i32; n_wave];
+
+        iouring_with_worker(|worker| {
+            // Reap ALL CQEs before touching `worker.bufs` so no kernel DMA aliases Rust refs.
+            let reap_res = reap_all_cqes(worker, n_wave, |slot, r| {
+                results[slot] = r;
+                wave.remaining = wave.remaining.saturating_sub(1);
+            });
+            reap_res?;
+            for (slot, &(id, prefix_ip)) in wave.items.iter().enumerate() {
+                let slice = &mut worker.bufs[slot * bpv..(slot + 1) * bpv];
+                if results[slot] != bpv as i32 {
+                    file.read_exact_at(slice, wave.store.row_offset(id))?;
+                }
+                out.push((id, wave.store.score_bytes(query, slice, prefix_ip)));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Score arbitrary pairs (without truncating to `k`) using the active Stage-2 backend.
+    pub fn score_pairs_all(&self, query: &[f32], pairs: &[(usize, f32)]) -> Vec<(usize, f32)> {
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        self.rerank_top_k_with_prefix(query, pairs, pairs.len())
+    }
+}
+
+#[cfg(target_os = "linux")]
+const IOURING_RING_DEPTH: u32 = 512;
+#[cfg(target_os = "linux")]
+const IOURING_WAVE_SIZE: usize = 256;
+
+#[cfg(target_os = "linux")]
+struct IoUringWorker {
+    ring: io_uring::IoUring,
+    bufs: Vec<u8>,
+    in_flight: usize,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static STAGE2_IOURING_WORKER: std::cell::RefCell<Option<IoUringWorker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn iouring_with_worker<R>(
+    f: impl FnOnce(&mut IoUringWorker) -> std::io::Result<R>,
+) -> std::io::Result<R> {
+    STAGE2_IOURING_WORKER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let ring = io_uring::IoUring::new(IOURING_RING_DEPTH)?;
+            *slot = Some(IoUringWorker {
+                ring,
+                bufs: Vec::new(),
+                in_flight: 0,
+            });
+        }
+        f(slot.as_mut().unwrap())
+    })
+}
+
+/// Reap exactly `n_wave` CQEs from `worker.ring`, retrying on `EINTR` and keeping
+/// `worker.in_flight` synchronized. Must complete before accessing `worker.bufs`.
+#[cfg(target_os = "linux")]
+fn reap_all_cqes(
+    worker: &mut IoUringWorker,
+    n_wave: usize,
+    mut on_cqe: impl FnMut(usize, i32),
+) -> std::io::Result<()> {
+    let mut done = 0usize;
+    while done < n_wave {
+        match worker.ring.submit_and_wait(n_wave - done) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        let mut cq = worker.ring.completion();
+        for cqe in &mut cq {
+            let slot = cqe.user_data() as usize;
+            let res = cqe.result();
+            worker.in_flight = worker.in_flight.saturating_sub(1);
+            done += 1;
+            on_cqe(slot, res);
+        }
+    }
+    Ok(())
+}
+
+/// Handle for an in-flight non-blocking `io_uring` Stage-2 read wave (`!Send`).
+#[cfg(target_os = "linux")]
+pub(crate) struct IoUringWave<'a> {
+    store: &'a Stage2Store,
+    items: Vec<(usize, f32)>,
+    bpv: usize,
+    remaining: usize,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for IoUringWave<'_> {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            let need = self.remaining;
+            let _ = iouring_with_worker(|worker| {
+                reap_all_cqes(worker, need, |_, _| {
+                    self.remaining = self.remaining.saturating_sub(1);
+                })
+            });
+        }
     }
 }
 
@@ -938,46 +1275,343 @@ pub fn encode_row(
     }
 }
 
-#[inline]
-fn score_bit8(query: &[f32], codes: &[u8], min_val: f32, scale: f32) -> f32 {
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
-    let mut qsum0 = 0.0f32;
-    let mut qsum1 = 0.0f32;
-    let mut qsum2 = 0.0f32;
-    let mut qsum3 = 0.0f32;
-    let chunks = query.len() / 4;
-    for i in 0..chunks {
-        let j = i * 4;
-        let q0 = query[j];
-        let q1 = query[j + 1];
-        let q2 = query[j + 2];
-        let q3 = query[j + 3];
-        acc0 += q0 * (codes[j] as f32);
-        acc1 += q1 * (codes[j + 1] as f32);
-        acc2 += q2 * (codes[j + 2] as f32);
-        acc3 += q3 * (codes[j + 3] as f32);
-        qsum0 += q0;
-        qsum1 += q1;
-        qsum2 += q2;
-        qsum3 += q3;
+#[allow(clippy::too_many_arguments)]
+fn score_mmap_monomorphic(
+    mmap: &[u8],
+    pairs: &[(usize, f32)],
+    n: usize,
+    bpv: usize,
+    q_eff: &[f32],
+    qsum: f32,
+    mode: Stage2QuantMode,
+    bits: Stage2Bits,
+) -> Vec<(usize, f32)> {
+    match (mode, bits) {
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit8) => pairs
+            .par_iter()
+            .filter(|&&(id, _)| id < n)
+            .map(|&(id, _)| {
+                let start = STAGE2_HEADER_BYTES + id * bpv;
+                let bytes = &mmap[start..start + bpv];
+                let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
+                (
+                    id,
+                    score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum),
+                )
+            })
+            .collect(),
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit4) => {
+            let half = Stage2Bits::Bit4.half_levels();
+            pairs
+                .par_iter()
+                .filter(|&&(id, _)| id < n)
+                .map(|&(id, _)| {
+                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let bytes = &mmap[start..start + bpv];
+                    let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                    (
+                        id,
+                        score_bit4_with_qsum(q_eff, &bytes[2..], scale, half, qsum),
+                    )
+                })
+                .collect()
+        }
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit2) => {
+            let half = Stage2Bits::Bit2.half_levels();
+            pairs
+                .par_iter()
+                .filter(|&&(id, _)| id < n)
+                .map(|&(id, _)| {
+                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let bytes = &mmap[start..start + bpv];
+                    let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                    (
+                        id,
+                        score_bit2_with_qsum(q_eff, &bytes[2..], scale, half, qsum),
+                    )
+                })
+                .collect()
+        }
+        (Stage2QuantMode::Residual4Bit, Stage2Bits::Bit8)
+        | (Stage2QuantMode::Residual2Bit, Stage2Bits::Bit8) => pairs
+            .par_iter()
+            .filter(|&&(id, _)| id < n)
+            .map(|&(id, prefix_ip)| {
+                let start = STAGE2_HEADER_BYTES + id * bpv;
+                let bytes = &mmap[start..start + bpv];
+                let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
+                (
+                    id,
+                    prefix_ip + score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum),
+                )
+            })
+            .collect(),
+        (Stage2QuantMode::Residual4Bit, _) => {
+            let half = Stage2Bits::Bit4.half_levels();
+            pairs
+                .par_iter()
+                .filter(|&&(id, _)| id < n)
+                .map(|&(id, prefix_ip)| {
+                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let bytes = &mmap[start..start + bpv];
+                    let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                    (
+                        id,
+                        prefix_ip + score_bit4_with_qsum(q_eff, &bytes[2..], scale, half, qsum),
+                    )
+                })
+                .collect()
+        }
+        (Stage2QuantMode::Residual2Bit, _) => {
+            let half = Stage2Bits::Bit2.half_levels();
+            pairs
+                .par_iter()
+                .filter(|&&(id, _)| id < n)
+                .map(|&(id, prefix_ip)| {
+                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let bytes = &mmap[start..start + bpv];
+                    let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                    (
+                        id,
+                        prefix_ip + score_bit2_with_qsum(q_eff, &bytes[2..], scale, half, qsum),
+                    )
+                })
+                .collect()
+        }
     }
-    let mut acc = (acc0 + acc1) + (acc2 + acc3);
-    let mut qsum = (qsum0 + qsum1) + (qsum2 + qsum3);
-    for j in (chunks * 4)..query.len() {
-        acc += query[j] * (codes[j] as f32);
-        qsum += query[j];
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_pread_monomorphic(
+    file: &File,
+    order: &[(usize, f32)],
+    bpv: usize,
+    q_eff: &[f32],
+    qsum: f32,
+    mode: Stage2QuantMode,
+    bits: Stage2Bits,
+) -> Vec<(usize, f32)> {
+    use std::os::unix::fs::FileExt;
+    match (mode, bits) {
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit8) => order
+            .par_iter()
+            .map_init(
+                || vec![0u8; bpv],
+                |buf, &(id, _)| {
+                    file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                        .expect("stage2 parallel pread");
+                    let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                    let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
+                    (
+                        id,
+                        score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum),
+                    )
+                },
+            )
+            .collect(),
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit4) => {
+            let half = Stage2Bits::Bit4.half_levels();
+            order
+                .par_iter()
+                .map_init(
+                    || vec![0u8; bpv],
+                    |buf, &(id, _)| {
+                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                            .expect("stage2 parallel pread");
+                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                        (
+                            id,
+                            score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum),
+                        )
+                    },
+                )
+                .collect()
+        }
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit2) => {
+            let half = Stage2Bits::Bit2.half_levels();
+            order
+                .par_iter()
+                .map_init(
+                    || vec![0u8; bpv],
+                    |buf, &(id, _)| {
+                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                            .expect("stage2 parallel pread");
+                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                        (
+                            id,
+                            score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum),
+                        )
+                    },
+                )
+                .collect()
+        }
+        (Stage2QuantMode::Residual4Bit, Stage2Bits::Bit8)
+        | (Stage2QuantMode::Residual2Bit, Stage2Bits::Bit8) => order
+            .par_iter()
+            .map_init(
+                || vec![0u8; bpv],
+                |buf, &(id, prefix_ip)| {
+                    file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                        .expect("stage2 parallel pread");
+                    let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                    let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
+                    (
+                        id,
+                        prefix_ip + score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum),
+                    )
+                },
+            )
+            .collect(),
+        (Stage2QuantMode::Residual4Bit, _) => {
+            let half = Stage2Bits::Bit4.half_levels();
+            order
+                .par_iter()
+                .map_init(
+                    || vec![0u8; bpv],
+                    |buf, &(id, prefix_ip)| {
+                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                            .expect("stage2 parallel pread");
+                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                        (
+                            id,
+                            prefix_ip + score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum),
+                        )
+                    },
+                )
+                .collect()
+        }
+        (Stage2QuantMode::Residual2Bit, _) => {
+            let half = Stage2Bits::Bit2.half_levels();
+            order
+                .par_iter()
+                .map_init(
+                    || vec![0u8; bpv],
+                    |buf, &(id, prefix_ip)| {
+                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                            .expect("stage2 parallel pread");
+                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                        (
+                            id,
+                            prefix_ip + score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum),
+                        )
+                    },
+                )
+                .collect()
+        }
     }
-    min_val * qsum + scale * acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_u8_neon(query: &[f32], codes: &[u8]) -> f32 {
+    use std::arch::aarch64::*;
+    let len = query.len();
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+    let qp = query.as_ptr();
+    let cp = codes.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let b16 = vld1q_u8(cp.add(i));
+        let lo8 = vmovl_u8(vget_low_u8(b16));
+        let hi8 = vmovl_high_u8(b16);
+        let f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo8)));
+        let f1 = vcvtq_f32_u32(vmovl_high_u16(lo8));
+        let f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi8)));
+        let f3 = vcvtq_f32_u32(vmovl_high_u16(hi8));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(qp.add(i)), f0);
+        acc1 = vfmaq_f32(acc1, vld1q_f32(qp.add(i + 4)), f1);
+        acc2 = vfmaq_f32(acc2, vld1q_f32(qp.add(i + 8)), f2);
+        acc3 = vfmaq_f32(acc3, vld1q_f32(qp.add(i + 12)), f3);
+        i += 16;
+    }
+    let sum4 = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+    let mut acc = vaddvq_f32(sum4);
+    while i < len {
+        acc += *qp.add(i) * (*cp.add(i) as f32);
+        i += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_u8_avx2(query: &[f32], codes: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = query.len();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let qp = query.as_ptr();
+    let cp = codes.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let b0 = _mm_loadl_epi64(cp.add(i) as *const __m128i);
+        let b1 = _mm_loadl_epi64(cp.add(i + 8) as *const __m128i);
+        let f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b0));
+        let f1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b1));
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), f0, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i + 8)), f1, acc1);
+        i += 16;
+    }
+    let sum = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps::<1>(sum);
+    let lo = _mm256_castps256_ps128(sum);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let mut acc = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(shuf, s2)));
+    while i < len {
+        acc += *qp.add(i) * (*cp.add(i) as f32);
+        i += 1;
+    }
+    acc
 }
 
 #[inline]
-fn score_bit4(query: &[f32], codes: &[u8], scale: f32, half: f32) -> f32 {
+fn score_bit8_with_qsum(query: &[f32], codes: &[u8], min_val: f32, scale: f32, qsum: f32) -> f32 {
+    debug_assert!(codes.len() >= query.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        let acc = unsafe { dot_f32_u8_neon(query, codes) };
+        return min_val * qsum + scale * acc;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: runtime-detected AVX2 + FMA.
+        let acc = unsafe { dot_f32_u8_avx2(query, codes) };
+        return min_val * qsum + scale * acc;
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut acc2 = 0.0f32;
+        let mut acc3 = 0.0f32;
+        let chunks = query.len() / 4;
+        for i in 0..chunks {
+            let j = i * 4;
+            acc0 += query[j] * (codes[j] as f32);
+            acc1 += query[j + 1] * (codes[j + 1] as f32);
+            acc2 += query[j + 2] * (codes[j + 2] as f32);
+            acc3 += query[j + 3] * (codes[j + 3] as f32);
+        }
+        let mut acc = (acc0 + acc1) + (acc2 + acc3);
+        for j in (chunks * 4)..query.len() {
+            acc += query[j] * (codes[j] as f32);
+        }
+        min_val * qsum + scale * acc
+    }
+}
+
+#[inline]
+fn score_bit4_with_qsum(query: &[f32], codes: &[u8], scale: f32, half: f32, qsum: f32) -> f32 {
     let dims = query.len();
     let mut acc = 0.0f32;
-    let mut qsum = 0.0f32;
     let n_full = dims / 2;
     for i in 0..n_full {
         let b = codes[i];
@@ -985,28 +1619,24 @@ fn score_bit4(query: &[f32], codes: &[u8], scale: f32, half: f32) -> f32 {
         let c1 = ((b >> 4) & 0x0f) as f32;
         let j = i * 2;
         acc += query[j] * c0 + query[j + 1] * c1;
-        qsum += query[j] + query[j + 1];
     }
     if dims % 2 == 1 {
         let j = dims - 1;
         let c0 = (codes[n_full] & 0x0f) as f32;
         acc += query[j] * c0;
-        qsum += query[j];
     }
     scale * (acc - half * qsum)
 }
 
 #[inline]
-fn score_bit2(query: &[f32], codes: &[u8], scale: f32, half: f32) -> f32 {
+fn score_bit2_with_qsum(query: &[f32], codes: &[u8], scale: f32, half: f32, qsum: f32) -> f32 {
     let dims = query.len();
     let mut acc = 0.0f32;
-    let mut qsum = 0.0f32;
     for i in 0..dims {
         let b = codes[i / 4];
         let shift = (i % 4) * 2;
         let c = ((b >> shift) & 0x03) as f32;
         acc += query[i] * c;
-        qsum += query[i];
     }
     scale * (acc - half * qsum)
 }
@@ -1079,18 +1709,20 @@ impl Stage2Fp16Store {
         order.sort_unstable();
         let mut scored: Vec<(usize, f32)> = order
             .par_iter()
-            .map(|&id| {
-                let mut buf = vec![0u8; bpv];
-                self.file
-                    .read_exact_at(&mut buf, id as u64 * bpv as u64)
-                    .expect("stage2 fp16 parallel pread");
-                let mut dot = 0.0f32;
-                for d in 0..dims {
-                    let bits = u16::from_le_bytes([buf[d * 2], buf[d * 2 + 1]]);
-                    dot += query[d] * f16::from_bits(bits).to_f32();
-                }
-                (id, dot)
-            })
+            .map_init(
+                || vec![0u8; bpv],
+                |buf, &id| {
+                    self.file
+                        .read_exact_at(buf, id as u64 * bpv as u64)
+                        .expect("stage2 fp16 parallel pread");
+                    let mut dot = 0.0f32;
+                    for d in 0..dims {
+                        let bits = u16::from_le_bytes([buf[d * 2], buf[d * 2 + 1]]);
+                        dot += query[d] * f16::from_bits(bits).to_f32();
+                    }
+                    (id, dot)
+                },
+            )
             .collect();
         if scored.len() > k {
             scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
@@ -1176,6 +1808,7 @@ mod tests {
             Stage2IoMode::Mmap,
             Stage2IoMode::MmapPrefault,
             Stage2IoMode::ParallelPread,
+            Stage2IoMode::IoUring,
         ];
         let mut baselines: Option<Vec<(usize, f32)>> = None;
         for mode in modes {
@@ -1334,6 +1967,7 @@ mod tests {
             Stage2IoMode::Mmap,
             Stage2IoMode::MmapPrefault,
             Stage2IoMode::ParallelPread,
+            Stage2IoMode::IoUring,
         ];
         let mut baselines: Option<Vec<(usize, f32)>> = None;
         for mode in modes {

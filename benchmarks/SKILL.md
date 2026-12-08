@@ -95,10 +95,10 @@ Use **binary units (`MiB` / `GiB`, `1 MiB = 1,048,576 B`)** consistently across 
 ## 4. Standard Engine Configurations
 
 ### `mrl-index` (v2 Full-Block FastScan)
-- **Layout:** `PaxBlock64` v2 (`4,096 B` / `64 B/vec`, `BLOCK_FLAG_V2_FASTSCAN`) + `Residual4Bit` Stage-2 (`386 B/vec`).
-- **MS MARCO 1M:** `nlist=1024`, `nprobe ∈ {64, 128}`, `sl=1024`, `stage2_top_k ∈ {128, 256}`, warm (`MmapPrefault`) and cold (`ParallelPread`).
-- **USearchWiki 61.55M:** `nlist=16384` (`o-means`), `nprobe ∈ {64, 128}`, `sl ∈ {1024, 2048}`, `funnel=256`, warm (`MmapPrefault`) and cold (`ParallelPread`).
-- **Architecture note:** `scan_block_v2_avx2` targets x86_64 (`AVX2 + FMA + F16C`). On ARM64 (Apple Silicon), it currently runs the portable `scan_block_v2_scalar` fallback — always note the active kernel (`avx2` vs `scalar`) in the report.
+- **Layout:** `PaxBlock64` v2 (`4,096 B` / `64 B/vec`, `BLOCK_FLAG_V2_FASTSCAN`) + mandatory `OrthogonalRotation` SVD (`rotation.f32`) + locked auto-rank `Int8` Stage-2 (`stage2_dims + 4` B/vec, e.g. `516 B/vec` @512-d, `772 B/vec` @768-d; optional `Residual4Bit` is `354 B/vec` @768-d).
+- **MS MARCO 1M:** `nlist=1024`, `nprobe ∈ {64, 128}`, `sl=1024`, `stage2_top_k ∈ {128, 256}`, `Int8` Stage-2 (`ParallelPread` default or `MmapPrefault` warm).
+- **USearchWiki 61.55M:** `nlist=16384` (`o-means`), `nprobe ∈ {64, 128}`, `sl ∈ {1024, 2048}`, `funnel=256`, `Int8` Stage-2 (`ParallelPread` or `MmapPrefault`).
+- **Architecture note:** `scan_block_v2_avx2` targets x86_64 (`AVX2 + FMA + F16C`) and `scan_block_v2_neon` targets ARM64 (`NEON`). Always note the active kernel (`avx2`, `neon`, or `scalar`) in the report.
 
 ### External Baselines (`FAISS`, `kANNolo`)
 - **1st-stage (compressed, low-RAM):**
@@ -130,38 +130,10 @@ Before quoting numbers from any runner (especially external scripts or older bra
 
 ### 6.1 MS MARCO 1M (`mrl-index`)
 
+Use the standalone `benchmarks/` crate (`benchmarks/src/retrieval_bench.rs` library / Python `benchmarks/scripts/bench_kannolo_vs_mrl.py`) or build the CLI binary with `--features cli`:
+
 ```bash
-RUSTFLAGS="-C target-cpu=native" cargo build --release --bin mrl-index
-
-# 1T (full 6,980 queries or --queries 1000)
-RAYON_NUM_THREADS=1 ./target/release/mrl-index bench-retrieval \
-  --label v2-fastscan-1t \
-  --data bench_data/msmarco_gemma2_1m_bin \
-  --queries 6980 \
-  --shortlist 1024 \
-  --strata full_64b \
-  --ivf-nlist 1024 \
-  --ivf-nprobe 128 \
-  --ivf-index-dir bench_indexes/ivf_768d_v2_fastscan \
-  --stage2-rerank \
-  --stage2-top-k 128 \
-  --stage2-bits 4 \
-  --out bench_results/msmarco_1m_v2_1t.json
-
-# Multi-thread (all cores)
-./target/release/mrl-index bench-retrieval \
-  --label v2-fastscan-mt \
-  --data bench_data/msmarco_gemma2_1m_bin \
-  --queries 6980 \
-  --shortlist 1024 \
-  --strata full_64b \
-  --ivf-nlist 1024 \
-  --ivf-nprobe 128 \
-  --ivf-index-dir bench_indexes/ivf_768d_v2_fastscan \
-  --stage2-rerank \
-  --stage2-top-k 128 \
-  --stage2-bits 4 \
-  --out bench_results/msmarco_1m_v2_mt.json
+RUSTFLAGS="-C target-cpu=native" cargo build --release --features cli --bin mrl-index
 ```
 
 ### 6.2 USearchWiki 61.55M (`mrl-index`)
@@ -170,24 +142,25 @@ RAYON_NUM_THREADS=1 ./target/release/mrl-index bench-retrieval \
 pip install huggingface_hub hf_transfer
 export HF_HUB_ENABLE_HF_TRANSFER=1
 
-RUSTFLAGS="-C target-cpu=native" cargo build --release --example omeans_usearchwiki_e2e
+RUSTFLAGS="-C target-cpu=native" cargo build --release \
+  --manifest-path benchmarks/Cargo.toml --bin omeans_usearchwiki_e2e
 
 # 1. Build (pass --resume-corpus if corpus.f16 already exists)
-./target/release/examples/omeans_usearchwiki_e2e \
+./benchmarks/target/release/omeans_usearchwiki_e2e \
   --build \
   --no-legacy-queries \
   --data-dir bench_data/usearchwiki \
   --index-dir bench_indexes/usearchwiki_e2e_v2
 
 # 2. Query benchmark — 1T
-RAYON_NUM_THREADS=1 ./target/release/examples/omeans_usearchwiki_e2e \
+RAYON_NUM_THREADS=1 ./benchmarks/target/release/omeans_usearchwiki_e2e \
   --bench \
   --index-dir bench_indexes/usearchwiki_e2e_v2
 cp bench_indexes/usearchwiki_e2e_v2/bench_report.json \
    bench_indexes/usearchwiki_e2e_v2/bench_report_1t.json
 
 # 3. Query benchmark — MT + TTFQ
-./target/release/examples/omeans_usearchwiki_e2e \
+./benchmarks/target/release/omeans_usearchwiki_e2e \
   --bench \
   --ttfq \
   --index-dir bench_indexes/usearchwiki_e2e_v2
@@ -232,8 +205,8 @@ Always include the hardware header above the table and keep columns identical ac
 | System | Config | Query RAM (MiB) | Disk (MiB) | B/vec (RAM / Disk) | Peak Build RSS (GiB) | Build (s) | R@10 | R@100 | `scan_ms` | `stage2_ms` | Total Mean (ms) | p99 (ms) | QPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `mrl-index` | `v2 PaxBlock64` (1st-stage, `np128, sl1024`) | | | | | | | | | — | | | |
-| `mrl-index` | `v2 PaxBlock64 + Residual4Bit` (`np128, sl1024->256`, warm) | | | | | | | | | | | | |
-| `mrl-index` | `v2 PaxBlock64 + Residual4Bit` (`np128, sl1024->256`, `cold_pread`) | | | | | | | | | | | | |
+| `mrl-index` | `v2 PaxBlock64 + Int8 Stage-2` (`np128, sl1024->256`, warm) | | | | | | | | | | | | |
+| `mrl-index` | `v2 PaxBlock64 + Int8 Stage-2` (`np128, sl1024->256`, `ParallelPread` cold) | | | | | | | | | | | | |
 | `FAISS` | `IVF-RaBitQ (1b)` (no rerank) | | | | | | | | | — | | | |
 | `FAISS` | `IVF-RaBitQ (1b) + RefineFlat` (`k=1024`) | | | | | | | | | | | | |
 | `kANNolo` | `IVF-RaBitQ-1b + Rerank(f16)` (`k=1024`) | | | | | | | | | | | | |

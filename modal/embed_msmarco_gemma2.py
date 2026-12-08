@@ -14,7 +14,7 @@ Scales:
 Auth:
   export MODAL_TOKEN_ID=... MODAL_TOKEN_SECRET=...
   pip install -r modal/requirements.txt
-  ./scripts/check_modal_auth.sh
+  ./benchmarks/scripts/check_modal_auth.sh
 
 Examples:
   modal run modal/embed_msmarco_gemma2.py --scale smoke --download-dir data/msmarco_gemma2/smoke

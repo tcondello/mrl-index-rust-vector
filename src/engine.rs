@@ -1,4 +1,9 @@
-//! End-to-end mrl-index engine: ingest → PaxBlock64 → scan → fetch → rerank.
+//! End-to-end flat-segment mrl-index engine: ingest → PaxBlock64 → scan → fetch → rerank.
+//!
+//! `IndexEngine` manages a flat `000001.pax` segment + `PassageStore` + in-memory `RingBuffer`
+//! (used by the `mrl-index` CLI and unified Gemma-2 text-rerank workflows). For large-scale
+//! vector retrieval with mandatory `OrthogonalRotation` (`rotation.f32`), IVF coarse routing,
+//! and Stage-2 quantized refinement, use [`crate::live_ivf::LiveIvfIndex`].
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -12,7 +17,7 @@ use crate::eden::EdenFit;
 use crate::embed::HashingEmbedder;
 use crate::encoder::FusedPackedEncoder;
 use crate::gemma_embed::Gemma2Embedder;
-use crate::passage::{PassageRecord, PassageStore};
+use crate::passage::{PassageManifest, PassageRecord, PassageStore};
 use crate::pipeline::QueryPipeline;
 use crate::rerank::{
     rerank_with_query_vec, Embedder, PackedTokenBatch, RerankHit, UnifiedEmbedder,
@@ -43,6 +48,10 @@ struct IndexManifest {
     config: EngineConfig,
     next_passage_id: u64,
     blocks_written: u32,
+    /// Preserves `PassageStore` codec metadata (`passages_fsst`, `passages_zstd`, `codec`,
+    /// `dict_file`, etc.) so `write_manifest` never clobbers an FSST/Zstd passage store.
+    #[serde(flatten)]
+    passage: Option<PassageManifest>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -231,16 +240,25 @@ impl IndexEngine {
     }
 
     fn write_manifest(&self, blocks_written: u32) -> Result<(), EngineError> {
+        let manifest_path = self.dir.join("manifest.json");
+        // Preserve any existing PassageManifest fields (e.g. FSST/Zstd codec metadata).
+        let existing_passage = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PassageManifest>(&s).ok())
+            .filter(|pm| {
+                pm.passages_fsst
+                    || pm.passages_zstd
+                    || pm.codec.is_some()
+                    || pm.chunk_target.is_some()
+            });
         let m = IndexManifest {
             version: "3.5.0".into(),
             config: self.config.clone(),
             next_passage_id: self.passages.len(),
             blocks_written,
+            passage: existing_passage,
         };
-        std::fs::write(
-            self.dir.join("manifest.json"),
-            serde_json::to_string_pretty(&m)?,
-        )?;
+        std::fs::write(manifest_path, serde_json::to_string_pretty(&m)?)?;
         Ok(())
     }
 
@@ -258,9 +276,9 @@ impl IndexEngine {
             source_mask
         };
 
-        let id = if let Some(ref u_embed) = self.unified_embedder {
+        let (id, embedding) = if let Some(ref u_embed) = self.unified_embedder {
             let tokens_u32 = u_embed.tokenize_u32(&text);
-            self.passages.append_with_tokens_u32(
+            let id = self.passages.append_with_tokens_u32(
                 PassageRecord {
                     id: 0,
                     text: text.clone(),
@@ -270,10 +288,22 @@ impl IndexEngine {
                     tokens: Vec::new(),
                 },
                 &tokens_u32,
-            )?
+            )?;
+            let cu_seqlens = [0u32, tokens_u32.len() as u32];
+            let packed = PackedTokenBatch {
+                tokens: &tokens_u32,
+                cu_seqlens: &cu_seqlens,
+            };
+            let embedding = u_embed
+                .embed_packed(packed)
+                .into_iter()
+                .next()
+                .expect("embed_packed returns one vector per input sequence")
+                .to_vec();
+            (id, embedding)
         } else {
             let tokens = crate::embed::tokenize_u16(&text);
-            self.passages.append_with_tokens(
+            let id = self.passages.append_with_tokens(
                 PassageRecord {
                     id: 0,
                     text: text.clone(),
@@ -283,24 +313,24 @@ impl IndexEngine {
                     tokens: Vec::new(),
                 },
                 &tokens,
-            )?
+            )?;
+            // Borrow the owned `text` for embed — avoid a third `String` clone.
+            let embeds = self.embedder.embed(std::slice::from_ref(&text));
+            let embedding = embeds
+                .into_iter()
+                .next()
+                .expect("embedder returns one vector per input text");
+            (id, embedding)
         };
-
-        // Borrow the owned `text` for embed — avoid a third `String` clone.
-        let embeds = self.embedder.embed(std::slice::from_ref(&text));
-        let embedding = embeds
-            .into_iter()
-            .next()
-            .expect("embedder returns one vector per input text");
 
         let pending = PendingVector::new(id, embedding, timestamp, src, text);
 
         let maybe_block = {
-            let mut fit = self.eden_fit.lock();
+            let fit = self.eden_fit.get_mut();
             if let Some(f) = fit.as_mut() {
                 f.observe_prefix(&pending.embedding);
             }
-            let mut ring = self.ring.lock();
+            let ring = self.ring.get_mut();
             ring.push(pending, fit.as_ref())
         };
 
@@ -337,13 +367,13 @@ impl IndexEngine {
                 )?;
                 ids.push(id);
 
-                let pending = PendingVector::new(id, embedding, *ts, src, text.clone());
+                let pending = PendingVector::new(id, embedding.to_vec(), *ts, src, text.clone());
                 let maybe_block = {
-                    let mut fit = self.eden_fit.lock();
+                    let fit = self.eden_fit.get_mut();
                     if let Some(f) = fit.as_mut() {
                         f.observe_prefix(&pending.embedding);
                     }
-                    let mut ring = self.ring.lock();
+                    let ring = self.ring.get_mut();
                     ring.push(pending, fit.as_ref())
                 };
                 if let Some(block) = maybe_block {
@@ -355,7 +385,7 @@ impl IndexEngine {
 
         if committed_any {
             self.passages.flush()?;
-            let blocks_written = self.segment_writer.lock().block_count();
+            let blocks_written = self.segment_writer.get_mut().block_count();
             self.write_manifest(blocks_written)?;
             self.write_eden_fit()?;
         }
@@ -376,11 +406,11 @@ impl IndexEngine {
         let mut committed_any = false;
 
         // If ring has partial items, flush or top up via standard ring path first
-        let ring_is_empty = self.ring.lock().pending.is_empty();
+        let ring_is_empty = self.ring.get_mut().pending.is_empty();
         if !ring_is_empty {
             let b = {
-                let fit = self.eden_fit.lock();
-                let mut ring = self.ring.lock();
+                let fit = self.eden_fit.get_mut();
+                let ring = self.ring.get_mut();
                 ring.flush_partial(fit.as_ref())
             };
             if let Some(block) = b {
@@ -444,9 +474,11 @@ impl IndexEngine {
         // Tail (< 64 items) goes into the ring buffer for instant 0 ms visibility
         let tail = &items[full_blocks..];
         if !tail.is_empty() {
-            let texts: Vec<String> = tail.iter().map(|(t, _, _)| t.clone()).collect();
-            let embeds = self.embedder.embed(&texts);
-            for ((text, ts, src_raw), embedding) in tail.iter().zip(embeds) {
+            let mut tail_tokens_flat = Vec::with_capacity(tail.len() * 32);
+            let mut tail_cu_seqlens = Vec::with_capacity(tail.len() + 1);
+            tail_cu_seqlens.push(0u32);
+            let mut tail_ids = Vec::with_capacity(tail.len());
+            for (text, ts, src_raw) in tail {
                 let src = if *src_raw == 0 { source::DOC } else { *src_raw };
                 let toks = self
                     .unified_embedder
@@ -464,14 +496,28 @@ impl IndexEngine {
                     },
                     &toks,
                 )?;
+                tail_ids.push((id, src));
                 ids.push(id);
-                let pending = PendingVector::new(id, embedding, *ts, src, text.clone());
+                tail_tokens_flat.extend_from_slice(&toks);
+                tail_cu_seqlens.push(tail_tokens_flat.len() as u32);
+            }
+            let packed_tail = PackedTokenBatch {
+                tokens: &tail_tokens_flat,
+                cu_seqlens: &tail_cu_seqlens,
+            };
+            let embeds = self
+                .unified_embedder
+                .as_ref()
+                .expect("unified_embedder attached")
+                .embed_packed(packed_tail);
+            for (((text, ts, _), (id, src)), embedding) in tail.iter().zip(tail_ids).zip(embeds) {
+                let pending = PendingVector::new(id, embedding.to_vec(), *ts, src, text.clone());
                 let maybe_block = {
-                    let mut fit = self.eden_fit.lock();
+                    let fit = self.eden_fit.get_mut();
                     if let Some(f) = fit.as_mut() {
                         f.observe_prefix(&pending.embedding);
                     }
-                    let mut ring = self.ring.lock();
+                    let ring = self.ring.get_mut();
                     ring.push(pending, fit.as_ref())
                 };
                 if let Some(block) = maybe_block {
@@ -483,7 +529,7 @@ impl IndexEngine {
 
         if committed_any {
             self.passages.flush()?;
-            let blocks_written = self.segment_writer.lock().block_count();
+            let blocks_written = self.segment_writer.get_mut().block_count();
             self.write_manifest(blocks_written)?;
             self.write_eden_fit()?;
         }
@@ -500,7 +546,7 @@ impl IndexEngine {
         let end = self.passages.len();
         let start = end - active as u64;
         {
-            let mut map = self.id_map.lock();
+            let map = self.id_map.get_mut();
             for pid in start..end {
                 map.push(pid);
             }
@@ -511,7 +557,7 @@ impl IndexEngine {
         }
 
         let blocks_written = {
-            let mut w = self.segment_writer.lock();
+            let w = self.segment_writer.get_mut();
             w.append_block(&block)?;
             w.block_count()
         };
@@ -529,15 +575,15 @@ impl IndexEngine {
     /// Flush any partial ring contents into a tombstone-padded block.
     pub fn flush(&mut self) -> Result<(), EngineError> {
         let block = {
-            let fit = self.eden_fit.lock();
-            let mut ring = self.ring.lock();
+            let fit = self.eden_fit.get_mut();
+            let ring = self.ring.get_mut();
             ring.flush_partial(fit.as_ref())
         };
         if let Some(block) = block {
             self.commit_block_inner(block, true)?;
         } else {
             self.passages.flush()?;
-            let blocks_written = self.segment_writer.lock().block_count();
+            let blocks_written = self.segment_writer.get_mut().block_count();
             self.write_manifest(blocks_written)?;
             self.write_eden_fit()?;
         }
@@ -563,24 +609,25 @@ impl IndexEngine {
         let query = &q_embed[0];
         let embed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let eden_guard = self.eden_fit.lock();
-        let pipe = match eden_guard.as_ref() {
-            Some(fit) if self.config.prefix_codec == PrefixCodec::EdenProd => {
-                QueryPipeline::with_eden(&self.config, fit)
-            }
-            _ => QueryPipeline::new(&self.config),
-        };
         let t_scan = Instant::now();
-        let plan = pipe.build_plan(query);
+        let plan = {
+            let eden_guard = self.eden_fit.lock();
+            let pipe = match eden_guard.as_ref() {
+                Some(fit) if self.config.prefix_codec == PrefixCodec::EdenProd => {
+                    QueryPipeline::with_eden(&self.config, fit)
+                }
+                _ => QueryPipeline::new(&self.config),
+            };
+            pipe.build_plan(query)
+        };
         let mut shortlist = Shortlist::new(self.config.shortlist_cand);
-        let n_blocks = pipe.scan_segments_into(
+        let n_blocks = QueryPipeline::new(&self.config).scan_segments_into(
             &plan,
             &self.segment_reader,
             &mut shortlist,
             time_lo,
             time_hi,
         );
-        drop(eden_guard);
 
         // Merge exact ring hits (0 ms index latency path).
         {
@@ -686,24 +733,25 @@ impl IndexEngine {
         let query = &session.query_f32;
         let embed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let eden_guard = self.eden_fit.lock();
-        let pipe = match eden_guard.as_ref() {
-            Some(fit) if self.config.prefix_codec == PrefixCodec::EdenProd => {
-                QueryPipeline::with_eden(&self.config, fit)
-            }
-            _ => QueryPipeline::new(&self.config),
-        };
         let t_scan = Instant::now();
-        let plan = pipe.build_plan(query);
+        let plan = {
+            let eden_guard = self.eden_fit.lock();
+            let pipe = match eden_guard.as_ref() {
+                Some(fit) if self.config.prefix_codec == PrefixCodec::EdenProd => {
+                    QueryPipeline::with_eden(&self.config, fit)
+                }
+                _ => QueryPipeline::new(&self.config),
+            };
+            pipe.build_plan(query)
+        };
         let mut shortlist = Shortlist::new(self.config.shortlist_cand);
-        let n_blocks = pipe.scan_segments_into(
+        let n_blocks = QueryPipeline::new(&self.config).scan_segments_into(
             &plan,
             &self.segment_reader,
             &mut shortlist,
             time_lo,
             time_hi,
         );
-        drop(eden_guard);
 
         // Merge exact ring hits (0 ms index latency path).
         {

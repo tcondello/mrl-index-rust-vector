@@ -30,7 +30,7 @@ enum Cmd {
         dims: Option<usize>,
         #[arg(long, default_value = "full_64b")]
         strata: String,
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = 256)]
         shortlist: usize,
         /// Prefix codebook: `eden_prod` (default) or `minmax4` (legacy).
         #[arg(long, default_value = "eden_prod")]
@@ -93,7 +93,7 @@ enum Cmd {
     Bench {
         #[arg(long, default_value_t = 2_048)]
         blocks: usize,
-        #[arg(long, default_value_t = 384)]
+        #[arg(long, default_value_t = 768)]
         dims: usize,
     },
 }
@@ -140,7 +140,7 @@ fn main() -> Result<()> {
         } => {
             let strata_depth = parse_strata(&strata)?;
             let cfg = EngineConfig {
-                embed_dims: dims.unwrap_or(if gemma2 { 768 } else { 384 }),
+                embed_dims: dims.unwrap_or(768),
                 strata_depth,
                 #[cfg(feature = "ablation")]
                 allow_l0_ablation: matches!(strata_depth, StrataDepth::L0Only),
@@ -269,7 +269,7 @@ fn main() -> Result<()> {
             gemma2,
             gemma2_snapshot,
         } => {
-            let resolved_dims = dims.unwrap_or(if gemma2 { 768 } else { 384 });
+            let resolved_dims = dims.unwrap_or(768);
             run_demo(dir, docs, resolved_dims, gemma2, gemma2_snapshot)?;
         }
         Cmd::Bench { blocks, dims } => {
@@ -316,8 +316,8 @@ fn run_demo(
     let cfg = EngineConfig {
         embed_dims: dims,
         strata_depth: StrataDepth::Full64b,
-        slab_residency: SlabResidency::RamLocked,
-        shortlist_cand: 64,
+        slab_residency: SlabResidency::MmapWillneed,
+        shortlist_cand: 256,
         final_top_k: 5,
         use_gemma2: gemma2,
         ..EngineConfig::default()
@@ -386,10 +386,19 @@ fn run_demo(
 fn run_bench(blocks: usize, dims: usize) -> Result<()> {
     use mrl_index::block::PaxBlock64;
     use mrl_index::config::EngineConfig;
-    use mrl_index::quantize::encode_block;
+    use mrl_index::eden::EdenFit;
+    use mrl_index::quantize::encode_block_with_fit;
     use mrl_index::scan::{scan_blocks, QueryPlan};
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+
+    let cfg = EngineConfig {
+        embed_dims: dims,
+        strata_depth: StrataDepth::Full64b,
+        shortlist_cand: 256,
+        ..EngineConfig::default()
+    };
+    let eden = EdenFit::default_prefix(cfg.eden_seed);
 
     let mut rng = ChaCha8Rng::seed_from_u64(42);
     let mut data: Vec<PaxBlock64> = Vec::with_capacity(blocks);
@@ -410,7 +419,7 @@ fn run_bench(blocks: usize, dims: usize) -> Result<()> {
         let refs: Vec<&[f32]> = vecs.iter().map(|v| v.as_slice()).collect();
         let ts = vec![1u32; 64];
         let src = vec![source::DOC; 64];
-        data.push(encode_block(&refs, &ts, &src, dims));
+        data.push(encode_block_with_fit(&refs, &ts, &src, dims, Some(&eden)));
     }
 
     let mut q = vec![0.0f32; dims];
@@ -422,13 +431,7 @@ fn run_bench(blocks: usize, dims: usize) -> Result<()> {
         *x /= n;
     }
 
-    let plan = QueryPlan::from_query(&q, dims);
-    let cfg = EngineConfig {
-        embed_dims: dims,
-        strata_depth: StrataDepth::Full64b,
-        shortlist_cand: 64,
-        ..EngineConfig::default()
-    };
+    let plan = QueryPlan::from_query_eden(&q, dims, &eden);
 
     // Warmup
     let _ = scan_blocks(&data, &plan, &cfg, None, None);

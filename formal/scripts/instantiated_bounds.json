@@ -1,0 +1,106 @@
+{
+  "module1_isometry_and_truncation": {
+    "matrix_shape": [
+      768,
+      768
+    ],
+    "max_qtq_minus_I": 1.133066396263871e-08,
+    "max_query_ip_error": 8.183114408311098e-09,
+    "band_energy_fraction_rotated_gemma2": {
+      "prefix_0_64": 0.13909374799695629,
+      "mid_64_192": 0.17996371110430867,
+      "tail_192_512": 0.6809425408987058,
+      "null_512_768": 2.9263892208578363e-14
+    },
+    "tail_512_768_energy_fraction": 2.9263892208578363e-14,
+    "tail_512_768_sqrt_bound": 1.7106692318674106e-07
+  },
+  "module3_stage2_quantization": {
+    "stage2_dims": 512,
+    "bytes_per_vec": 516,
+    "sample_rows": 10000,
+    "mean_vector_range_R": 0.44584523963928224,
+    "p95_vector_range_R": 0.47398352622985823,
+    "mean_query_l1_norm_512": 16.505750170868897,
+    "mean_query_l2_norm_512": 1.0000000035516847,
+    "int8_worst_l1_ip_bound": 0.014429431647759151,
+    "int4_worst_l1_ip_bound": 0.2453003380119056,
+    "int8_worst_l2_ip_bound": 0.01978103174452597,
+    "int4_worst_l2_ip_bound": 0.33627753965694146,
+    "int8_rms_ip_error": 0.0005047232745821333,
+    "int4_rms_ip_error": 0.008580295667896266,
+    "exact_int4_to_int8_ratio": 17.0,
+    "exact_variance_ratio": 289.0
+  },
+  "module5_bit_allocation": {
+    "active_dims": 512,
+    "per_dim_var_prefix_0_64": 0.002173339812452442,
+    "per_dim_var_mid_64_192": 0.0014059664930024115,
+    "per_dim_var_tail_192_512": 0.0021279454403084555,
+    "prefix_to_tail_variance_ratio": 1.021332488739658,
+    "geom_mean_mrl": 0.0019235788908693475,
+    "geom_mean_isotropic": 0.001953125,
+    "mrl_distortion_floor_ratio_vs_isotropic": 0.9848723921251059,
+    "mrl_distortion_reduction_pct": 1.512760787489409
+  },
+  "module2_tail_fold_shrinkage": {
+    "B_blocks": 9,
+    "inv_sqrt_B": 0.3333333333333333,
+    "locked_default_stratum4_weight": 0.2,
+    "regimes": {
+      "unit_snr_1": {
+        "w_star_noiseless": 0.1111111111111111,
+        "w_star_with_1bit_noise": 0.0707353648530119,
+        "mse_ratio_w1_over_wopt": 9.0
+      },
+      "moderate_snr_2": {
+        "w_star_noiseless": 0.2,
+        "w_star_with_1bit_noise": 0.12732365673542145,
+        "mse_ratio_w1_over_wopt": 4.999999999999999
+      },
+      "high_snr_4": {
+        "w_star_noiseless": 0.3333333333333333,
+        "w_star_with_1bit_noise": 0.21220609455903575,
+        "mse_ratio_w1_over_wopt": 2.9999999999999996
+      }
+    }
+  },
+  "module6_footprint_scaling": {
+    "1M_msmarco": {
+      "N": 1000000,
+      "paxblock64_ram_gib": 0.06,
+      "f32_flat_ram_gib": 2.86,
+      "ram_compression_ratio": 48,
+      "stage2_int8_512_disk_gib": 0.48,
+      "stage2_int8_768_disk_gib": 0.72,
+      "nvme_io_savings_pct": 33.16
+    },
+    "6.41M_enwiki": {
+      "N": 6407418,
+      "paxblock64_ram_gib": 0.382,
+      "f32_flat_ram_gib": 18.33,
+      "ram_compression_ratio": 48,
+      "stage2_int8_512_disk_gib": 3.08,
+      "stage2_int8_768_disk_gib": 4.61,
+      "nvme_io_savings_pct": 33.16
+    },
+    "37M_fineweb": {
+      "N": 37000000,
+      "paxblock64_ram_gib": 2.205,
+      "f32_flat_ram_gib": 105.86,
+      "ram_compression_ratio": 48,
+      "stage2_int8_512_disk_gib": 17.78,
+      "stage2_int8_768_disk_gib": 26.6,
+      "nvme_io_savings_pct": 33.16
+    },
+    "61.55M_usearchwiki": {
+      "N": 61550000,
+      "paxblock64_ram_gib": 3.669,
+      "f32_flat_ram_gib": 176.1,
+      "ram_compression_ratio": 48,
+      "stage2_int8_512_disk_gib": 29.58,
+      "stage2_int8_768_disk_gib": 44.25,
+      "nvme_io_savings_pct": 33.16
+    }
+  }
+}

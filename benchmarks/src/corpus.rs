@@ -83,17 +83,25 @@ impl MrlCorpus {
 
         let emb_path = dir.join(&manifest.embeddings_file);
         let expected = manifest.n * manifest.dims * 4;
-        let mut buf = Vec::new();
-        File::open(&emb_path)?.read_to_end(&mut buf)?;
-        if buf.len() != expected {
+        let actual_len = std::fs::metadata(&emb_path)?.len() as usize;
+        if actual_len != expected {
             return Err(CorpusError::CorruptSize {
                 expected,
-                got: buf.len(),
+                got: actual_len,
             });
         }
         let mut embeddings = vec![0.0f32; manifest.n * manifest.dims];
-        for (i, chunk) in buf.as_chunks::<4>().0.iter().enumerate() {
-            embeddings[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        #[cfg(target_endian = "little")]
+        {
+            File::open(&emb_path)?.read_exact(bytemuck::cast_slice_mut(&mut embeddings))?;
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut buf = vec![0u8; expected];
+            File::open(&emb_path)?.read_exact(&mut buf)?;
+            for (i, chunk) in buf.as_chunks::<4>().0.iter().enumerate() {
+                embeddings[i] = f32::from_le_bytes(*chunk);
+            }
         }
 
         Ok(Self {

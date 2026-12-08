@@ -21,7 +21,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy
+      - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
-      - name: Release tests
+      - name: Release tests (default features)
         run: cargo test --release
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Release tests (all features)
+        run: cargo test --release --all-features
+      - name: Check benchmarks crate
+        run: cargo check --manifest-path benchmarks/Cargo.toml --all-targets

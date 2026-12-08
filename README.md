@@ -2,7 +2,47 @@
 
 Local-first **bitplane-transposed** vector + text retrieval engine in Rust, vertically co-designed for `google/embeddinggemma-2` and disk-backed billion-scale RAG on commodity laptops and zero-swap VMs.
 
-**License:** MIT (`LICENSE`) · [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tcondello/mrl-index-rust-vector/blob/main/notebooks/colab_quickstart.ipynb)
+**License:** MIT (`LICENSE`) · [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tcondello/mrl-index-rust-vector/blob/main/notebooks/colab_quickstart.ipynb) · [![Hugging Face Dataset](https://img.shields.io/badge/HF%20Index-6.41M%20Wikipedia-yellow?logo=huggingface)](https://huggingface.co/datasets/astr010/enwiki-embeddinggemma2-mrl-index)
+
+---
+
+## 6.41M English Wikipedia Live Demo (`< 1 GiB` RAM on Free Colab)
+
+> **Try it now:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tcondello/mrl-index-rust-vector/blob/main/notebooks/colab_quickstart.ipynb) (Free 12 GB Runtime) · **Prebuilt Index (`6.61 GiB` total on Hugging Face Hub):** [`astr010/enwiki-embeddinggemma2-mrl-index`](https://huggingface.co/datasets/astr010/enwiki-embeddinggemma2-mrl-index)
+>
+> All **6,407,418 English Wikipedia articles** (`20231101.en`, title + lead text, `google/embeddinggemma-2` 768-d) + `FSST`-compressed UTF-8 passages open in **`374.7 ms`** (**`0.75 GiB` RSS** on free 12.7 GiB Colab / **`0.86 GiB`** on Apple M3 Pro) and search in **`2.72 ms` mean (`3.44 ms` p99)** with **`< 10 ms` live `idx.add()`**.
+
+### 3-Way Comparison — 6.41M English Wikipedia (`mrl-index` vs. `FAISS 1.16.0` vs. `kANNolo 0.19.0`)
+
+> **Hardware:** Apple M3 Pro (`12` vCPUs, ARM64 NEON, `36.0 GiB` RAM, macOS) · **Dataset:** `wikimedia/wikipedia` (`20231101.en`, `N = 6,407,418`, `d = 768`, `google/embeddinggemma-2`, `Q = 12` held-out queries, `k = 100`, exact FP32 GA102 top-100 ground truth; external benchmark run).
+
+| System | Config | Text Included? | Build (s) | Peak Build RSS (GiB) | Disk (GiB) | Open (ms) | Clean Query RSS (GiB) | Search Param | Mean (ms) | p99 (ms) | `R@10` | `R@100` |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| **`mrl-index`** | **`Pax v2 + Q_init + Int8 512-d (ParallelPread)` + `FSST`** | **Yes (6.41M UTF-8)** | **`121.6`** | **`3.22`** | `3.63` vec / `6.61` total | **`374.7`** | **`0.86`** (`883.8 MiB`) | `np64, sl1024` | **`2.720`** | **`3.442`** | **`0.8250`** | `0.7250` |
+| **`mrl-index`** | **`Pax v2 + Q_init + Int8 512-d (ParallelPread)` + `FSST`** | **Yes (6.41M UTF-8)** | **`121.6`** | **`3.22`** | `3.63` vec / `6.61` total | **`374.7`** | **`0.86`** (`883.8 MiB`) | `np128, sl1024` | `4.811` | `7.184` | **`0.8250`** | `0.7633` |
+| `FAISS 1.16.0` | `IVF4096,PQ64` | No | `210.9` | `16.58` | `0.44` | `74.1` | `0.48` | `nprobe=64` | `1.771` | `2.033` | `0.4500` | `0.4367` |
+| `FAISS 1.16.0` | `IVF4096,PQ64` | No | `210.9` | `16.58` | `0.44` | `74.1` | `0.48` | `nprobe=128` | `3.243` | `3.584` | `0.4667` | `0.4450` |
+| `FAISS 1.16.0` | `IVF4096,RaBitQ` (1-bit) | No | `109.1` | `16.73` | `0.68` | `99.5` | `0.72` | `nprobe=64` | `2.762` | `3.058` | `0.6500` | `0.6442` |
+| `FAISS 1.16.0` | `IVF4096,RaBitQ` (1-bit) | No | `109.1` | `16.73` | `0.68` | `99.5` | `0.72` | `nprobe=128` | `5.256` | `5.607` | `0.6917` | `0.6783` |
+| `FAISS 1.16.0` | `IVF4096,RaBitQ4` (4-bit) | No | `161.9` | `15.96` | `2.47` | `404.3` | `2.52` | `nprobe=64` | `4.819` | `5.520` | `0.7500` | `0.7650` |
+| `FAISS 1.16.0` | `IVF4096,RaBitQ4` (4-bit) | No | `161.9` | `15.96` | `2.47` | `404.3` | `2.52` | `nprobe=128` | `9.055` | `9.802` | `0.8083` | `0.8192` |
+| `FAISS 1.16.0` | `HNSW32` (`efConstruction=40`) | No | `1,080.6` | `24.25` | `19.96` | `6,065.4` | `10.09`* | `efSearch=64` | `0.454` | `0.668` | `0.9750` | `0.8817` |
+| `FAISS 1.16.0` | `HNSW32` (`efConstruction=40`) | No | `1,080.6` | `24.25` | `19.96` | `6,065.4` | `10.09`* | `efSearch=128` | `0.809` | `1.395` | `0.9750` | `0.9133` |
+| `kANNolo 0.19.0` | `IVF4096, RaBitQ(1)` | No | `342.9` | `25.11` | `0.65` | `386.2` | `0.65` | `nprobe=64` (1T) | `0.839` | `0.950` | `0.4833` | `0.3925` |
+| `kANNolo 0.19.0` | `IVF4096, RaBitQ(1)` | No | `342.9` | `25.11` | `0.65` | `386.2` | `0.65` | `nprobe=128` (1T) | `1.564` | `1.921` | `0.4833` | `0.3983` |
+| `kANNolo 0.19.0` | `HNSW(m=32, efC=200, compressed) + RaBitQ(1)` | No | `4,003.9` | `25.56` | `1.22` | `2,168.8` | `1.22` | `ef_search=64` (1T) | `0.206` | `0.356` | `0.5417` | `0.4983` |
+| `kANNolo 0.19.0` | `HNSW(m=32, efC=200, compressed) + RaBitQ(1)` | No | `4,003.9` | `25.56` | `1.22` | `2,168.8` | `1.22` | `ef_search=128` (1T) | `0.358` | `0.545` | `0.5250` | `0.4733` |
+| `kANNolo 0.19.0` | `HNSW(m=32, efC=200, compressed) + RaBitQ(4)` | No | `4,114.0` | `24.06` | `2.94` | `3,133.8` | `2.94` | `ef_search=64` (1T) | `0.598` | `1.020` | `0.9500` | `0.8992` |
+| `kANNolo 0.19.0` | `HNSW(m=32, efC=200, compressed) + RaBitQ(4)` | No | `4,114.0` | `24.06` | `2.94` | `3,133.8` | `2.94` | `ef_search=128` (1T) | `1.062` | `1.656` | `0.9500` | `0.9275` |
+| `kANNolo 0.19.0` | `HNSW(m=32, efC=200, compressed) + RaBitQ(1) → Rerank(f16)` | No | `3,894.4` | `24.64` | `10.38` | `17,460.2` | `3.40`† | `ef64, cand100` (1T) | `0.224` | `0.431` | `0.9500` | `0.4983` |
+| `kANNolo 0.19.0` | `HNSW(m=32, efC=200, compressed) + RaBitQ(1) → Rerank(f16)` | No | `3,894.4` | `24.64` | `10.38` | `17,460.2` | `3.40`† | `ef128, cand256` (1T) | `0.472` | `0.616` | `0.9917` | `0.7092` |
+
+#### Methodology & Takeaways
+- **Threading & Text Scope:** `kANNolo 0.19.0` (`TusKANNy/kannolo@8757ca3`) was compiled natively (`-C target-cpu=native`, Apple Silicon NEON) and ran `1T` single-query search (`num_threads=1`); `mrl-index` and `FAISS 1.16.0` ran `12T` (with `mrl-index` also decompressing all 100 `FSST` UTF-8 Wikipedia passages per query).
+- **\* / † macOS Physical RSS Caveat:** `FAISS HNSW32` (`19.96 GiB` in-RAM graph) and `kANNolo Rerank(f16)` (`10.38 GiB` in-RAM `nbytes`, `17.5 s` cold open) report lower physical RSS (`10.09 GiB` / `3.40 GiB`) under macOS kernel memory compression and lazy page residency over `Q = 12` queries, whereas `mrl-index` genuinely holds only `0.86 GiB` in RAM (`stage2.bin` stays on NVMe via `ParallelPread`).
+- **IVF Dominance:** `mrl-index` beats every compressed IVF baseline (`FAISS IVF-PQ64`, `FAISS IVF-RaBitQ 1b/4b`, `kANNolo IVF-RaBitQ 1b`) on `R@10` (`0.8250` vs. `0.45–0.81`) while returning full UTF-8 passages in `0.86 GiB` RAM (vs. `2.52 GiB` for `FAISS IVF-RaBitQ4` at `1.8×` slower latency).
+- **Build Time & Build RSS:** Streaming `mrl-index` builds in **`2.0 min`** at **`3.22 GiB` peak RSS** — **`5.0–7.9×` lower build RSS** than every `FAISS` (`16.0–24.3 GiB`) and `kANNolo` (`24.1–25.6 GiB`) config, and **`8.9–34×` faster** than HNSW builds (`18–69 min`).
+- **Honest HNSW Trade-Off:** When the full graph fits in RAM and static read-only vector IDs suffice, `FAISS HNSW32` and `kANNolo HNSW + RaBitQ(4) / Rerank(f16)` achieve sub-millisecond search (`0.22–1.06 ms`, `0.95–0.99 R@10`) at the cost of `18–69 min` builds, `24–26 GiB` build RSS, `3–17.5 s` cold opens, no live inserts, and no text store.
 
 ---
 
@@ -104,11 +144,11 @@ cargo build --release --features cli
 
 ## Canonical Benchmarks
 
-All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated, symmetric `self_id` filtering), clean-process Query RAM (`RSS_after_load_and_warmup - RSS_before_load`), and strictly separated hardware tables.
+All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated; `self_hit_filtered = false` for held-out queries in Tables 1 & 4, `self_hit_filtered = true` for in-corpus queries in Tables 2–3), clean-process Query RAM (`RSS_after_load_and_warmup - RSS_before_load`), and strictly separated hardware tables. Note: large cloud VM runs (Tables 2 & 4b, `kANNolo` Xeon note, and the `Q = 6,980` full MS MARCO `Q_init` rows in Table 1) were recorded on external hardware and their raw artifacts are excluded from git per `AGENTS.md` §3.
 
 ### Table 1 — 1M MS MARCO End-to-End (Vector Search + Full UTF-8 Text Return)
 
-> **Hardware:** Apple M3 Pro (`12` vCPUs, ARM64 NEON, `36.0 GiB` RAM, macOS) · **Dataset:** `BeIR/msmarco` (`google/embeddinggemma-2`, `N = 1,000,000`, `d = 768`, `Q = 1,000`, `nlist = 1024`, `nprobe = 128`) · **Text Parity:** **100% byte-exact (`10,000 / 10,000` top-10 passages)**.
+> **Hardware:** Apple M3 Pro (`12` vCPUs, ARM64 NEON, `36.0 GiB` RAM, macOS) · **Dataset:** `BeIR/msmarco` (`google/embeddinggemma-2`, `N = 1,000,000`, `d = 768`, `Q = 1,000` for FAISS & raw 768-d baseline; `Q = 6,980` full dev set for `Q_init + Int8 512-d` rows; `nlist = 1024`, `nprobe = 128`, `self_hit_filtered = false`) · **Text Parity:** **100% byte-exact (`10,000 / 10,000` top-10 passages)**. `Text Fetch (ms)` and `Query RAM` are measured at `12T`.
 
 | System | Config (Vector + Text Store) | `R@10` | `R@100` | `1T` E2E (ms) | `12T` E2E (ms) | `12T` QPS | Text Fetch (ms) | Query RAM (MiB) | Disk (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -186,20 +226,32 @@ All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated, sym
 
 ## On-Disk Layout
 
+### `LiveIvfIndex` / Python `MrlIndex` (Production IVF + Stage-2 Stack)
+
 | Path | Role |
 | :--- | :--- |
-| `manifest.json` | Config + segment bookkeeping |
+| `config.json` | Persisted `EngineConfig` (`MrlIndex.build` / `MrlIndex.open`) |
 | `rotation.f32` / `rotation.json` | Mandatory orthogonal SVD matrix `Q ∈ O(d)` + auto-rank `recommended_stage2_dims` |
 | `eden_prefix.json` | EDEN-prod prefix mean / seed / bit-depth |
 | `blocks.bin` / `ivf.json` | Contiguous 4 KiB `PaxBlock64` v2 slabs (`64 B/vec`) + IVF / o-means centroids |
 | `stage2.bin` | Auto-rank `Int8` Stage-2 codes (`516 B/vec` @ 512-d, `772 B/vec` @ 768-d) |
-| `passages.bin` / `.idx` | Native `FSST`-compressed UTF-8 passages + O(1) offset table |
+| `delta/delta.wal` | Append-only WAL for `<10 ms` TTFQ live inserts and durable tombstones |
+| `passages/` (`passages.bin`, `.idx`, `fsst.table`, `manifest.json`) | Native `FSST`-compressed UTF-8 passages + O(1) offset table (when texts are stored) |
+
+### Flat `IndexEngine` (`mrl-index` CLI / Unified Gemma-2 Text Rerank)
+
+| Path | Role |
+| :--- | :--- |
+| `manifest.json` | `EngineConfig`, segment bookkeeping, and preserved `PassageManifest` codec metadata |
+| `eden_prefix.json` | EDEN-prod prefix mean / seed / bit-depth |
+| `segments/000001.pax` | Flat 4 KiB `PaxBlock64` v2 macro-block slab |
+| `passages.bin` / `passages.idx` | Length-prefixed passages + optional `u16`/`u32` token spans |
 
 ---
 
 ## Explicit Overrides & Ablations
 
-Production builds (`default = []`) lock the opinionated stack above. Explicit overrides remain available on `EngineConfig` (`Stage2QuantMode::Residual4Bit`/`Full4Bit`/`Fp16`, `Stage2IoMode::Mmap`/`MmapPrefault`/`Auto`, `PassageCompression::ZstdDict`/`None`). Research ablations (`MidCodec::EdenB1`, `StrataDepth::L0Only`, and unrotated identity bypasses) require `--features ablation`.
+Production builds (`default = []`) lock the opinionated stack above. Explicit overrides remain available on `EngineConfig` (`Stage2QuantMode::Full4Bit`/`Residual4Bit`/`Residual2Bit`, `Stage2Bits::Bit2`/`Bit4`/`Bit8`, `Stage2IoMode::Mmap`/`MmapPrefault`/`IoUring`/`Auto`, `PassageCompression::ZstdDict`/`None`), alongside `Stage2Fp16Store` for raw-`f16` `ParallelPread` reranking and `LiveIvfIndex::query_vector_lookahead` for two-wave Linux `io_uring` overlap. Research ablations (`MidCodec::EdenB1`, `StrataDepth::L0Only`, and unrotated identity bypasses) require `--features ablation`.
 
 ## Docs
 

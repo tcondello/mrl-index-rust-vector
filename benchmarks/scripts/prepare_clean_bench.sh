@@ -13,12 +13,12 @@
 #   astr010/msmarco-gemma2-full-work  (177 shard intermediates)
 #
 # Usage:
-#   scripts/prepare_clean_bench.sh              # smoke + 1m bins + release build
-#   scripts/prepare_clean_bench.sh smoke        # smoke only
-#   scripts/prepare_clean_bench.sh 1m
-#   SCALE=full scripts/prepare_clean_bench.sh   # full bin (needs ~30Gi RAM or mmap later)
+#   benchmarks/scripts/prepare_clean_bench.sh              # smoke + 1m bins + release build
+#   benchmarks/scripts/prepare_clean_bench.sh smoke        # smoke only
+#   benchmarks/scripts/prepare_clean_bench.sh 1m
+#   SCALE=full benchmarks/scripts/prepare_clean_bench.sh   # full bin (needs ~30Gi RAM or mmap later)
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 SCALE="${1:-all}"
@@ -43,12 +43,13 @@ convert_one() {
     echo "skip convert $s → $dst (already present)"
   else
     echo "convert $s → $dst"
-    python3 scripts/parquet_to_bench_bin.py "$PARQUET_ROOT/$s" "$dst"
+    python3 benchmarks/scripts/parquet_to_bench_bin.py "$PARQUET_ROOT/$s" "$dst"
   fi
 }
 
-echo "== cargo release =="
-cargo build --release
+echo "== cargo release (cli + benchmarks) =="
+cargo build --release --features cli
+cargo build --release --manifest-path benchmarks/Cargo.toml
 
 case "$SCALE" in
   smoke) convert_one smoke ;;
@@ -65,15 +66,10 @@ case "$SCALE" in
 esac
 
 echo
-echo "Ready. Clean smoke (all queries):"
-echo "  ./target/release/mrl-index bench-retrieval --label smoke-clean \\"
-echo "    --data ${BIN_ROOT}/smoke_bin --shortlist 64 --strata l1_rabitq \\"
-echo "    --out reports/bench_smoke_clean.json"
-echo
-echo "Clean 1M (all ${BIN_ROOT}/1m_bin queries; expect ~20–40 min):"
-echo "  ./target/release/mrl-index bench-retrieval --label 1m-clean \\"
-echo "    --data ${BIN_ROOT}/1m_bin --shortlist 64 --strata l1_rabitq \\"
-echo "    --out reports/bench_1m_clean.json"
+echo "Ready. Clean corpora prepared under ${BIN_ROOT}/{smoke,1m}_bin."
+echo "Run retrieval benchmarks via the standalone benchmarks crate (shortlist >= 256, strata=full_64b):"
+echo "  cargo check --manifest-path benchmarks/Cargo.toml --all-targets"
+echo "  python3 benchmarks/scripts/bench_kannolo_vs_mrl.py --help"
 echo
 echo "Do NOT use: bench-suite --synthetic  (isotropic, not MRL)"
 echo "Do NOT omit neighbors/qrels  (self-retrieval is not a clean IR bench)"

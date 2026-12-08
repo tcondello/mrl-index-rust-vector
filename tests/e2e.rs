@@ -15,7 +15,7 @@ fn ingest_flush_query_roundtrip() {
     let cfg = EngineConfig {
         embed_dims: 256,
         strata_depth: StrataDepth::Full64b,
-        shortlist_cand: 32,
+        shortlist_cand: 256,
         final_top_k: 3,
         ring_buffer_size: 256,
         ..Default::default()
@@ -165,7 +165,7 @@ fn unified_gemma2_ingest_and_query_roundtrip() {
     let cfg = EngineConfig {
         embed_dims: 768,
         strata_depth: StrataDepth::Full64b,
-        shortlist_cand: 64,
+        shortlist_cand: 256,
         final_top_k: 5,
         ..Default::default()
     };

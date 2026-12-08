@@ -1,3 +1,5 @@
+> **Deprecated / Historical Snapshot:** Recorded on legacy v1 `l1_rabitq` / `shortlist=64` (before `PaxBlock64` v2 FastScan, mandatory SVD rotation, auto-rank `Int8` Stage-2, and the `shortlist >= 256` floor). See [`README.md`](../README.md) for current canonical benchmarks.
+
 # Clean MS MARCO + EmbeddingGemma-2 retrieval results
 
 Config: dims=768, strata=l1_rabitq, shortlist=64, no synthetic / no self-retrieval

@@ -17,6 +17,7 @@ exclude = [
     "benchmarks/",
     "python/",
     "notebooks/",
+    "formal/",
     ".github/",
     "AGENTS.md",
 ]
@@ -52,6 +53,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 zstd = { version = "0.13", features = ["zdict_builder"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
 
 [features]
 default = []

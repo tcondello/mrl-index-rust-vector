@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use half::f16;
+use rayon::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -601,6 +602,12 @@ fn load_centroids_f32(path: &Path, nlist: usize, dims: usize) -> Result<Vec<f32>
 
 fn save_centroids_f32(path: &Path, centroids: &[f32]) -> Result<(), String> {
     let mut f = File::create(path).map_err(|e| e.to_string())?;
+    #[cfg(target_endian = "little")]
+    {
+        f.write_all(bytemuck::cast_slice(centroids))
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_endian = "little"))]
     for &x in centroids {
         f.write_all(&x.to_le_bytes()).map_err(|e| e.to_string())?;
     }
@@ -1007,10 +1014,19 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
             corpus_f
                 .read_exact(&mut f16buf[..take * VEC_BYTES])
                 .map_err(|e| e.to_string())?;
-            for i in 0..take * NOMIC_DIMS {
-                let bits = u16::from_le_bytes([f16buf[i * 2], f16buf[i * 2 + 1]]);
-                f32buf[i] = f16::from_bits(bits).to_f32();
-            }
+            let f16_slice = &f16buf[..take * VEC_BYTES];
+            f32buf[..take * NOMIC_DIMS]
+                .par_chunks_mut(NOMIC_DIMS * 16)
+                .enumerate()
+                .for_each(|(ci, dst)| {
+                    let base = ci * NOMIC_DIMS * 16;
+                    for (j, out_v) in dst.iter_mut().enumerate() {
+                        let idx = base + j;
+                        let bits =
+                            u16::from_le_bytes([f16_slice[idx * 2], f16_slice[idx * 2 + 1]]);
+                        *out_v = f16::from_bits(bits).to_f32();
+                    }
+                });
             for chunk_start in (0..take).step_by(ASSIGN_BATCH) {
                 let sub = (take - chunk_start).min(ASSIGN_BATCH);
                 let off = chunk_start * NOMIC_DIMS;
@@ -1086,7 +1102,9 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
         ivf.active_per_block = active as f64 / n_blocks.max(1) as f64;
         let _ = ivf;
         eprintln!("Pack done in {:.1} s", pack_wall_s);
-        try_remove(&corpus_path);
+        if std::env::var("MRL_DELETE_CORPUS_AFTER_PACK").is_ok() {
+            try_remove(&corpus_path);
+        }
     } else {
         eprintln!("resume: reusing blocks.bin (skip pack)");
     }
@@ -1180,15 +1198,14 @@ fn pack_ivf_sequential_from_corpus(
         if n == 0 {
             return;
         }
+        static ZERO_SRC: [u32; VECTORS_PER_BLOCK] = [0u32; VECTORS_PER_BLOCK];
         let mut owned: Vec<&[f32]> = Vec::with_capacity(n);
         for i in 0..n {
             owned.push(&p.f32s[i * d..(i + 1) * d]);
         }
-        let ts = p.ids.clone();
-        let src = vec![0u32; n];
         let mut slot_rows = [u32::MAX; VECTORS_PER_BLOCK];
         slot_rows[..n].copy_from_slice(&p.ids);
-        let mut block = enc.encode_block(&owned, &ts, &src);
+        let mut block = enc.encode_block(&owned, &p.ids, &ZERO_SRC[..n]);
         block.header.coarse_cluster_id = c as u16;
         let radius = p.max_r2.sqrt();
         block.header.reserved_a[0..4].copy_from_slice(&radius.to_le_bytes());
@@ -1880,10 +1897,30 @@ pub fn run_omeans_e2e_ttfq(
     }
 
     let (_blocks, ivf_probe) = load_ivf_index(index_dir).map_err(|e| e.to_string())?;
+    // Ensure mandatory rotation.f32 exists (legacy USearchWiki indexes may not have written one).
+    if !index_dir.join("rotation.f32").is_file() {
+        let rot = mrl_index::rotation::OrthogonalRotation::fit_svd_from_sample(
+            queries,
+            n_q_file,
+            NOMIC_DIMS,
+        )
+        .map_err(|e| format!("fit fallback rotation.f32 for TTFQ: {e}"))?;
+        rot.save_dir(index_dir).map_err(|e| e.to_string())?;
+    }
+    let stage2_path = index_dir.join("stage2.bin");
+    let (has_s2, s2_bits, s2_dims) = if stage2_path.is_file() {
+        let s2 = Stage2Store::open_with_mode(&stage2_path, Stage2IoMode::ParallelPread, 0)
+            .map_err(|e| e.to_string())?;
+        (true, s2.meta().bits.as_u8(), Some(s2.stage2_dims()))
+    } else {
+        (false, 8, None)
+    };
     let cfg = EngineConfig {
         embed_dims: NOMIC_DIMS,
-        shortlist_cand: shortlist,
-        stage2_rerank: index_dir.join("stage2.bin").is_file(),
+        shortlist_cand: shortlist.max(256),
+        stage2_rerank: has_s2,
+        stage2_bits: s2_bits,
+        stage2_dims: s2_dims,
         stage2_top_k: 256,
         ivf_nlist: Some(ivf_probe.nlist),
         ivf_nprobe: Some(nprobe),
