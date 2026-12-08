@@ -25,7 +25,9 @@ data/msmarco_gemma2/full_modal_salvage/
 bench_indexes/
 
 # Local / generated bench result dumps (tracked milestones stay in index)
-bench_results/
+bench_results/*
+!bench_results/iouring_cold_nvme.json
+!bench_results/iouring_cold_nvme.md
 
 # Local Hub shard downloads
 bench_data/

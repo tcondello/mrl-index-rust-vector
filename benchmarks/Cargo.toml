@@ -25,6 +25,10 @@ path = "src/bin/stage2_iouring_bench.rs"
 name = "stage2_aligned_microbench"
 path = "src/bin/stage2_aligned_microbench.rs"
 
+[[bin]]
+name = "build_wiki_index"
+path = "src/bin/build_wiki_index.rs"
+
 [features]
 default = []
 ablation = ["mrl_index/ablation"]
