@@ -1,14 +1,15 @@
-//! Vertical bitplane scan with Cauchy–Schwarz early rejection (spec §2, §4).
+//! Vertical bitplane scan (v1) and branchless full-block SIMD FastScan (v2).
 //!
 //! Scoring reconstructs an approximate inner product from the **full** 4-bit
-//! MRL prefix (strata 0/2/3/5) plus a scaled RaBitQ mid-band (stratum 1).
-//! Progressive strata are used for *pruning bounds*; ranking always uses the
-//! best available reconstruction for the configured depth. Using MSB-only for
-//! ranking collapses shortlist recall (≈7% coverage of exact@10 on nomic MRL).
+//! MRL prefix (strata 0/2/3/5) plus a scaled RaBitQ mid-band (stratum 1) and
+//! folded tail (stratum 4).
 //!
-//! On x86_64 with AVX2, EDEN prefix scoring uses a quantized 1 KiB LUT +
-//! `vpshufb` FastScan kernel (same on-disk `PaxBlock64` layout). Portable
-//! scalar SWAR remains the fallback (non-AVX2 / MinMax4 / forced scalar).
+//! - **v2 `PaxBlock64` (`BLOCK_FLAG_V2_FASTSCAN`, production default):** branchless
+//!   full-block SIMD FastScan via 1 KiB nibble LUTs (`vpshufb` on x86_64 AVX2,
+//!   `vqtbl1q_u8` on aarch64 NEON, portable scalar fallback). Evaluates all active
+//!   vectors without per-stage CS/S4 pruning (`cs_tolerance` applies only to v1).
+//! - **v1 `PaxBlock64` (legacy):** progressive bitplane strata with Cauchy–Schwarz
+//!   and S4 abs-budget pruning.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -73,15 +74,16 @@ pub fn prefetch_block(block: &PaxBlock64) {
         unsafe {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             let p = (block as *const PaxBlock64) as *const i8;
-            // Touch header + the four 4-bit strata (each Bitplane64 is 512 B).
+            // Touch header (0), meta (64), stratum0_sign (512 = header(64) + meta(448)),
+            // stratum1_rabitq (1024), stratum2 (2048), stratum3 (2560), stratum4 (3072), stratum5 (3584).
             _mm_prefetch::<_MM_HINT_T0>(p);
             _mm_prefetch::<_MM_HINT_T0>(p.add(64));
-            // stratum0_sign ≈ offset after header(32)+meta(64*12=768) ≈ 800
-            _mm_prefetch::<_MM_HINT_T0>(p.add(768));
-            _mm_prefetch::<_MM_HINT_T0>(p.add(1280));
-            _mm_prefetch::<_MM_HINT_T0>(p.add(2304));
-            _mm_prefetch::<_MM_HINT_T0>(p.add(2816));
-            _mm_prefetch::<_MM_HINT_T0>(p.add(3328));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(512));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(1024));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(2048));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(2560));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(3072));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(3584));
             _mm_prefetch::<_MM_HINT_T0>(p.add(BLOCK_BYTES.saturating_sub(64)));
         }
     }
@@ -727,7 +729,7 @@ pub fn stage_prefix_ip_and_cs_split_scalar(ctx: &BlockScanCtx<'_>, state: &mut B
                 if weight == 0.0 {
                     continue;
                 }
-                let row = &bytes[local_d * 32..(local_d + 1) * 32];
+                let row: &[u8; 32] = bytes[local_d * 32..(local_d + 1) * 32].try_into().unwrap();
                 for j in 0..32 {
                     let b = row[j];
                     let lo = (b & 0x0f) as usize;
@@ -795,7 +797,7 @@ pub fn eden_prefix_code_dots_from_quant_lut(
             for local_d in 0..16 {
                 let d = bank * 16 + local_d;
                 let lut = &plan.eden_lut_u8[d];
-                let row = &bytes[local_d * 32..(local_d + 1) * 32];
+                let row: &[u8; 32] = bytes[local_d * 32..(local_d + 1) * 32].try_into().unwrap();
                 for j in 0..32 {
                     let b = row[j];
                     sums[j] = sums[j].wrapping_add(u16::from(lut[(b & 0x0f) as usize]));
@@ -1544,7 +1546,187 @@ unsafe fn scan_block_v2_avx2(
     }
 }
 
-/// Portable scalar v2 Full-Block FastScan (used on non-AVX2 targets, MinMax4, and ablation modes).
+/// aarch64 NEON v2 Full-Block FastScan (`vqtbl1q_u8` nibble LUTs + 4-row u8 groups).
+///
+/// Preserves exact `<= 4`-row `u8` sum groups (`4 * 63 = 252 <= 255`) before widening
+/// into `u16` via `vaddw_u8` / `vaddw_high_u8`, then dequantizes with `vfmaq_f32`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scan_block_v2_neon(
+    block: &PaxBlock64,
+    block_idx: u32,
+    plan: &QueryPlan,
+    scan: ScanConfig,
+    active: u64,
+    shortlist: &mut Shortlist,
+    stats: Option<&mut ScanStats>,
+) {
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn accum_4rows_neon(
+        rows_ptr: *const u8,
+        luts: &[[u8; 16]],
+        u16_acc: &mut [uint16x8_t; 8],
+        mask0f: uint8x16_t,
+    ) {
+        let mut s0 = vdupq_n_u8(0); // vecs 0..16
+        let mut s1 = vdupq_n_u8(0); // vecs 16..32
+        let mut s2 = vdupq_n_u8(0); // vecs 32..48
+        let mut s3 = vdupq_n_u8(0); // vecs 48..64
+        for r in 0..4 {
+            let lut = vld1q_u8(luts.get_unchecked(r).as_ptr());
+            let row = rows_ptr.add(r * 32);
+            let b_a = vld1q_u8(row);
+            let b_b = vld1q_u8(row.add(16));
+            let lo_a = vandq_u8(b_a, mask0f);
+            let hi_a = vshrq_n_u8::<4>(b_a);
+            let lo_b = vandq_u8(b_b, mask0f);
+            let hi_b = vshrq_n_u8::<4>(b_b);
+            s0 = vaddq_u8(s0, vqtbl1q_u8(lut, lo_a));
+            s1 = vaddq_u8(s1, vqtbl1q_u8(lut, lo_b));
+            s2 = vaddq_u8(s2, vqtbl1q_u8(lut, hi_a));
+            s3 = vaddq_u8(s3, vqtbl1q_u8(lut, hi_b));
+        }
+        u16_acc[0] = vaddw_u8(u16_acc[0], vget_low_u8(s0));
+        u16_acc[1] = vaddw_high_u8(u16_acc[1], s0);
+        u16_acc[2] = vaddw_u8(u16_acc[2], vget_low_u8(s1));
+        u16_acc[3] = vaddw_high_u8(u16_acc[3], s1);
+        u16_acc[4] = vaddw_u8(u16_acc[4], vget_low_u8(s2));
+        u16_acc[5] = vaddw_high_u8(u16_acc[5], s2);
+        u16_acc[6] = vaddw_u8(u16_acc[6], vget_low_u8(s3));
+        u16_acc[7] = vaddw_high_u8(u16_acc[7], s3);
+    }
+
+    #[inline(always)]
+    unsafe fn dequant_u16x64(
+        u16_acc: &[uint16x8_t; 8],
+        scale: f32,
+        bias: f32,
+        out: &mut [f32; VECTORS_PER_BLOCK],
+    ) {
+        let vscale = vdupq_n_f32(scale);
+        let vbias = vdupq_n_f32(bias);
+        let dst = out.as_mut_ptr();
+        for i in 0..8 {
+            let v = u16_acc[i];
+            let lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(v)));
+            let hi = vcvtq_f32_u32(vmovl_high_u16(v));
+            vst1q_f32(dst.add(i * 8), vfmaq_f32(vbias, lo, vscale));
+            vst1q_f32(dst.add(i * 8 + 4), vfmaq_f32(vbias, hi, vscale));
+        }
+    }
+
+    let mask0f = vdupq_n_u8(0x0f);
+    let zero16 = vdupq_n_u16(0);
+
+    // 1. Prefix: 4 banks × 16 dims (4 groups of 4 rows per bank)
+    let mut pref_u16 = [zero16; 8];
+    for bank in 0..4 {
+        let bytes = block.v2_prefix_bank(bank);
+        let base_d = bank * 16;
+        for grp in 0..4 {
+            let row_off = grp * 4;
+            accum_4rows_neon(
+                bytes.as_ptr().add(row_off * 32),
+                &plan.eden_lut_u8[base_d + row_off..base_d + row_off + 4],
+                &mut pref_u16,
+                mask0f,
+            );
+        }
+    }
+    let mut pref_code_dots = [0.0f32; VECTORS_PER_BLOCK];
+    dequant_u16x64(
+        &pref_u16,
+        plan.lut_scale,
+        plan.lut_bias * (MRL_PREFIX_DIMS as f32),
+        &mut pref_code_dots,
+    );
+
+    // 2. RaBitQ: 32 groups (8 groups of 4 rows)
+    let include_rabitq = scan.strata_depth.includes_rabitq();
+    let mut rab_dots = [0.0f32; VECTORS_PER_BLOCK];
+    if include_rabitq {
+        let rbytes = block.v2_rabitq_bytes();
+        let mut rab_u16 = [zero16; 8];
+        for grp in 0..8 {
+            let row_off = grp * 4;
+            accum_4rows_neon(
+                rbytes.as_ptr().add(row_off * 32),
+                &plan.rabitq_lut_u8[row_off..row_off + 4],
+                &mut rab_u16,
+                mask0f,
+            );
+        }
+        dequant_u16x64(
+            &rab_u16,
+            plan.rabitq_lut_scale,
+            plan.rabitq_base + plan.rabitq_lut_bias * ((RABITQ_DIMS / 4) as f32),
+            &mut rab_dots,
+        );
+    }
+
+    // 3. Tail-fold: 16 groups (4 groups of 4 rows)
+    let include_tail = scan.strata_depth.includes_tail_fold() && plan.has_tail_fold;
+    let mut tail_dots = [0.0f32; VECTORS_PER_BLOCK];
+    if include_tail {
+        let tbytes = block.v2_tail_bytes();
+        let mut tail_u16 = [zero16; 8];
+        for grp in 0..4 {
+            let row_off = grp * 4;
+            accum_4rows_neon(
+                tbytes.as_ptr().add(row_off * 32),
+                &plan.tail_lut_u8[row_off..row_off + 4],
+                &mut tail_u16,
+                mask0f,
+            );
+        }
+        dequant_u16x64(
+            &tail_u16,
+            plan.tail_lut_scale,
+            plan.tail_fold_base + plan.tail_lut_bias * ((TAIL_FOLD_DIMS / 4) as f32),
+            &mut tail_dots,
+        );
+    }
+
+    let w_s4 = scan.stratum4_weight;
+    let mut tau = shortlist.threshold();
+    let mut pushed = 0u64;
+    let mut bits = active;
+    while bits != 0 {
+        let v = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+
+        let meta = block.meta[v];
+        let prefix_ip = plan.eden_mean_ip + meta.scale_f32() * pref_code_dots[v];
+        let mut score = prefix_ip;
+        if include_rabitq {
+            score += rab_dots[v] * meta.mid_norm_f32().max(1e-6);
+        }
+        if include_tail {
+            score += tail_dots[v] * meta.high_tail_norm_f32().max(1e-6) * w_s4;
+        }
+        if score > tau {
+            shortlist.push(ScoredHit {
+                id: VectorId::new(block_idx, v as u16),
+                score,
+                prefix_ip,
+            });
+            tau = shortlist.threshold();
+            pushed += 1;
+        }
+    }
+
+    if let Some(s) = stats {
+        let n_active = active.count_ones() as u64;
+        s.after_prefix += n_active;
+        s.after_s1 += n_active;
+        s.after_s4_budget += n_active;
+        s.pushed += pushed;
+    }
+}
+
+/// Portable scalar v2 Full-Block FastScan (used on non-AVX2/NEON targets, MinMax4, and ablation modes).
 fn scan_block_v2_scalar(
     block: &PaxBlock64,
     block_idx: u32,
@@ -1571,7 +1753,7 @@ fn scan_block_v2_scalar(
                 if w == 0.0 {
                     continue;
                 }
-                let row = &bytes[local_d * 32..(local_d + 1) * 32];
+                let row: &[u8; 32] = bytes[local_d * 32..(local_d + 1) * 32].try_into().unwrap();
                 for j in 0..32 {
                     let b = row[j];
                     let lo = (b & 0x0f) as usize;
@@ -1851,6 +2033,18 @@ pub fn scan_block_stats(
             }
             return;
         }
+        #[cfg(target_arch = "aarch64")]
+        if plan.prefix_codec == PrefixCodec::EdenProd
+            && plan.has_quant_lut
+            && plan.mid_codec == MidCodec::Rabitq
+            && !force_scalar_prefix()
+        {
+            // SAFETY: NEON is mandatory on aarch64.
+            unsafe {
+                scan_block_v2_neon(block, block_idx, plan, scan, active, shortlist, stats);
+            }
+            return;
+        }
         scan_block_v2_scalar(block, block_idx, plan, scan, active, shortlist, stats);
         return;
     }
@@ -1935,7 +2129,7 @@ fn scan_blocks_into_stats(
     if cfg.numa_sharding && blocks.len() >= PAR_THRESHOLD {
         let want_stats = stats.is_some();
         let warmup = (cfg.shortlist_cand / VECTORS_PER_BLOCK + 1)
-            .min(32)
+            .clamp(4, 16)
             .min(blocks.len());
         for i in 0..warmup {
             scan_block_stats(

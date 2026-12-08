@@ -37,7 +37,11 @@ impl Embedder for HashingEmbedder {
 
 fn embed_one(text: &str, dims: usize) -> Vec<f32> {
     let mut v = vec![0.0f32; dims];
-    let tokens = tokenize(text);
+    let lower = text.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
     if tokens.is_empty() {
         // Non-zero tiny bias so norms stay well-defined.
         v[0] = 1e-3;
@@ -73,15 +77,6 @@ fn embed_one(text: &str, dims: usize) -> Vec<f32> {
     }
 
     l2_normalize(v)
-}
-
-fn tokenize(text: &str) -> Vec<String> {
-    let lower = text.to_lowercase();
-    lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect()
 }
 
 /// Hash whitespace/alnum tokens into stable `u16` IDs for `passages.bin` v2 storage.
@@ -128,32 +123,55 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-/// 8-way unrolled dot for EmbeddingGemma @768 (`24 × 32` floats, no remainder).
-///
-/// Independent accumulators keep Apple Silicon / x86 FMA pipelines fed.
+/// 8-way unrolled / SIMD dot for EmbeddingGemma @768 (`24 × 32` floats, no remainder).
 #[inline]
 pub fn dot_768(a: &[f32; 768], b: &[f32; 768]) -> f32 {
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
-    let mut acc4 = 0.0f32;
-    let mut acc5 = 0.0f32;
-    let mut acc6 = 0.0f32;
-    let mut acc7 = 0.0f32;
-    let mut i = 0usize;
-    while i < 768 {
-        acc0 += a[i] * b[i];
-        acc1 += a[i + 1] * b[i + 1];
-        acc2 += a[i + 2] * b[i + 2];
-        acc3 += a[i + 3] * b[i + 3];
-        acc4 += a[i + 4] * b[i + 4];
-        acc5 += a[i + 5] * b[i + 5];
-        acc6 += a[i + 6] * b[i + 6];
-        acc7 += a[i + 7] * b[i + 7];
-        i += 8;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            use std::arch::aarch64::*;
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let ap = a.as_ptr();
+            let bp = b.as_ptr();
+            let mut i = 0usize;
+            while i < 768 {
+                acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+                acc1 = vfmaq_f32(acc1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+                acc2 = vfmaq_f32(acc2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
+                acc3 = vfmaq_f32(acc3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
+                i += 16;
+            }
+            return vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+        }
     }
-    acc0 + acc1 + acc2 + acc3 + acc4 + acc5 + acc6 + acc7
+    #[allow(unreachable_code)]
+    {
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut acc2 = 0.0f32;
+        let mut acc3 = 0.0f32;
+        let mut acc4 = 0.0f32;
+        let mut acc5 = 0.0f32;
+        let mut acc6 = 0.0f32;
+        let mut acc7 = 0.0f32;
+        let mut i = 0usize;
+        while i < 768 {
+            acc0 += a[i] * b[i];
+            acc1 += a[i + 1] * b[i + 1];
+            acc2 += a[i + 2] * b[i + 2];
+            acc3 += a[i + 3] * b[i + 3];
+            acc4 += a[i + 4] * b[i + 4];
+            acc5 += a[i + 5] * b[i + 5];
+            acc6 += a[i + 6] * b[i + 6];
+            acc7 += a[i + 7] * b[i + 7];
+            i += 8;
+        }
+        acc0 + acc1 + acc2 + acc3 + acc4 + acc5 + acc6 + acc7
+    }
 }
 
 /// Dot `q` (fp32) against an `fp16` corpus vector with 8-way unrolled promote-mul-add.
@@ -187,25 +205,57 @@ pub fn dot_f16_768(q: &[f32; 768], v: &[half::f16; 768]) -> f32 {
 /// Dot `q` (fp32) against symmetric int8 codes: `⟨q, scale · codes⟩`.
 #[inline]
 pub fn dot_i8_768(q: &[f32; 768], codes: &[i8; 768], scale: f32) -> f32 {
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
-    let mut acc4 = 0.0f32;
-    let mut acc5 = 0.0f32;
-    let mut acc6 = 0.0f32;
-    let mut acc7 = 0.0f32;
-    let mut i = 0usize;
-    while i < 768 {
-        acc0 += q[i] * codes[i] as f32;
-        acc1 += q[i + 1] * codes[i + 1] as f32;
-        acc2 += q[i + 2] * codes[i + 2] as f32;
-        acc3 += q[i + 3] * codes[i + 3] as f32;
-        acc4 += q[i + 4] * codes[i + 4] as f32;
-        acc5 += q[i + 5] * codes[i + 5] as f32;
-        acc6 += q[i + 6] * codes[i + 6] as f32;
-        acc7 += q[i + 7] * codes[i + 7] as f32;
-        i += 8;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            use std::arch::aarch64::*;
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let qp = q.as_ptr();
+            let cp = codes.as_ptr();
+            let mut i = 0usize;
+            while i < 768 {
+                let c16 = vld1q_s8(cp.add(i));
+                let lo8 = vmovl_s8(vget_low_s8(c16));
+                let hi8 = vmovl_high_s8(c16);
+                let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo8)));
+                let f1 = vcvtq_f32_s32(vmovl_high_s16(lo8));
+                let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi8)));
+                let f3 = vcvtq_f32_s32(vmovl_high_s16(hi8));
+                acc0 = vfmaq_f32(acc0, vld1q_f32(qp.add(i)), f0);
+                acc1 = vfmaq_f32(acc1, vld1q_f32(qp.add(i + 4)), f1);
+                acc2 = vfmaq_f32(acc2, vld1q_f32(qp.add(i + 8)), f2);
+                acc3 = vfmaq_f32(acc3, vld1q_f32(qp.add(i + 12)), f3);
+                i += 16;
+            }
+            return vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3))) * scale;
+        }
     }
-    (acc0 + acc1 + acc2 + acc3 + acc4 + acc5 + acc6 + acc7) * scale
+    #[allow(unreachable_code)]
+    {
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut acc2 = 0.0f32;
+        let mut acc3 = 0.0f32;
+        let mut acc4 = 0.0f32;
+        let mut acc5 = 0.0f32;
+        let mut acc6 = 0.0f32;
+        let mut acc7 = 0.0f32;
+        let mut i = 0usize;
+        while i < 768 {
+            acc0 += q[i] * codes[i] as f32;
+            acc1 += q[i + 1] * codes[i + 1] as f32;
+            acc2 += q[i + 2] * codes[i + 2] as f32;
+            acc3 += q[i + 3] * codes[i + 3] as f32;
+            acc4 += q[i + 4] * codes[i + 4] as f32;
+            acc5 += q[i + 5] * codes[i + 5] as f32;
+            acc6 += q[i + 6] * codes[i + 6] as f32;
+            acc7 += q[i + 7] * codes[i + 7] as f32;
+            i += 8;
+        }
+        (acc0 + acc1 + acc2 + acc3 + acc4 + acc5 + acc6 + acc7) * scale
+    }
 }

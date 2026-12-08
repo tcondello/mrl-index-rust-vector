@@ -143,17 +143,23 @@ pub fn gemm_nt_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: u
 
     #[cfg(not(target_os = "macos"))]
     {
-        for i in 0..m {
-            let a_row = &a[i * k..(i + 1) * k];
-            let c_row = &mut c[i * n..(i + 1) * n];
-            for j in 0..n {
-                let b_row = &b[j * k..(j + 1) * k];
-                let mut sum = 0.0f32;
-                for p in 0..k {
-                    sum += a_row[p] * b_row[p];
-                }
-                c_row[j] = sum;
-            }
+        unsafe {
+            matrixmultiply::sgemm(
+                m,
+                k,
+                n,
+                1.0,
+                a.as_ptr(),
+                k as isize,
+                1,
+                b.as_ptr(),
+                1,
+                k as isize,
+                0.0,
+                c.as_mut_ptr(),
+                n as isize,
+                1,
+            );
         }
     }
 }
@@ -204,34 +210,28 @@ pub fn gemm_strided_f32(
 
     #[cfg(not(target_os = "macos"))]
     {
-        for i in 0..m {
-            let a_row = &a[i * lda..i * lda + k];
-            let c_row = &mut c[i * ldc..i * ldc + n];
-            if beta == 0.0 {
-                c_row.fill(0.0);
-            } else if beta != 1.0 {
-                for v in c_row.iter_mut() {
-                    *v *= beta;
-                }
-            }
-            if trans_b {
-                for j in 0..n {
-                    let b_row = &b[j * ldb..j * ldb + k];
-                    let mut sum = 0.0f32;
-                    for p in 0..k {
-                        sum += a_row[p] * b_row[p];
-                    }
-                    c_row[j] += alpha * sum;
-                }
-            } else {
-                for p in 0..k {
-                    let a_val = alpha * a_row[p];
-                    let b_row = &b[p * ldb..p * ldb + n];
-                    for j in 0..n {
-                        c_row[j] += a_val * b_row[j];
-                    }
-                }
-            }
+        let (rsb, csb) = if trans_b {
+            (1isize, ldb as isize)
+        } else {
+            (ldb as isize, 1isize)
+        };
+        unsafe {
+            matrixmultiply::sgemm(
+                m,
+                k,
+                n,
+                alpha,
+                a.as_ptr(),
+                lda as isize,
+                1,
+                b.as_ptr(),
+                rsb,
+                csb,
+                beta,
+                c.as_mut_ptr(),
+                ldc as isize,
+                1,
+            );
         }
     }
 }
@@ -599,6 +599,8 @@ pub struct Gemma2Embedder {
     vocab_map: HashMap<String, u32>,
     /// Optional BPE merge table `(id_a, id_b) -> (rank, merged_id)` (from `tokenizer.json`).
     bpe_merges: HashMap<(u32, u32), (u32, u32)>,
+    /// Precomputed `<0xXX>` byte-fallback token IDs (avoids `format!` per unknown byte).
+    byte_fallback: [u32; 256],
 }
 
 impl Gemma2Embedder {
@@ -685,6 +687,7 @@ impl Gemma2Embedder {
             query_prefix_cache: None,
             vocab_map: HashMap::new(),
             bpe_merges: HashMap::new(),
+            byte_fallback: [3u32; 256],
         };
         embedder.pin_query_prefix(DEFAULT_QUERY_TASK_PREFIX);
         embedder
@@ -818,6 +821,7 @@ impl Gemma2Embedder {
             query_prefix_cache: None,
             vocab_map: HashMap::new(),
             bpe_merges: HashMap::new(),
+            byte_fallback: [3u32; 256],
         };
         if embedder.ple_model_proj.is_none() {
             embedder.pin_query_prefix(DEFAULT_QUERY_TASK_PREFIX);
@@ -959,8 +963,17 @@ impl Gemma2Embedder {
             }
         }
 
+        let unk_id = vocab_map.get("<unk>").copied().unwrap_or(3);
+        let mut byte_fallback = [unk_id; 256];
+        for b in 0..256usize {
+            let hex = format!("<0x{b:02X}>");
+            if let Some(&id) = vocab_map.get(&hex) {
+                byte_fallback[b] = id;
+            }
+        }
         self.vocab_map = vocab_map;
         self.bpe_merges = bpe_merges;
+        self.byte_fallback = byte_fallback;
         Ok(())
     }
 
@@ -1657,7 +1670,7 @@ impl Gemma2Embedder {
             let k_ref: &[f32] = k;
             let v_ref: &[f32] = v;
 
-            let exec_seq_attn = |start: usize, end: usize, attn_out_seq: &mut [f32]| {
+            let exec_seq_attn = |start: usize, end: usize, attn_out_seq: &mut [f32], scores: &mut Vec<f32>| {
                 let seq_len = end.saturating_sub(start);
                 if seq_len == 0 {
                     return;
@@ -1665,7 +1678,7 @@ impl Gemma2Embedder {
                 let q_seq = &q_ref[start * q_dim..end * q_dim];
                 let k_seq = &k_ref[start * kv_dim..end * kv_dim];
                 let v_seq = &v_ref[start * kv_dim..end * kv_dim];
-                let mut scores = vec![0.0f32; seq_len * seq_len];
+                scores.resize(seq_len * seq_len, 0.0);
 
                 for h in 0..n_heads {
                     let kv_h = h / gqa_group;
@@ -1681,7 +1694,7 @@ impl Gemma2Embedder {
                         &k_seq[kv_h * hd..],
                         kv_dim,
                         0.0,
-                        &mut scores,
+                        scores,
                         seq_len,
                     );
 
@@ -1768,12 +1781,20 @@ impl Gemma2Embedder {
                 }
                 seq_slices
                     .into_par_iter()
-                    .for_each(|(start, end, slice)| exec_seq_attn(start, end, slice));
+                    .for_each_init(Vec::new, |scores, (start, end, slice)| {
+                        exec_seq_attn(start, end, slice, scores);
+                    });
             } else {
+                let mut scores = Vec::new();
                 for seq_idx in 0..num_seqs {
                     let start = batch.cu_seqlens[seq_idx] as usize;
                     let end = batch.cu_seqlens[seq_idx + 1] as usize;
-                    exec_seq_attn(start, end, &mut attn_out[start * q_dim..end * q_dim]);
+                    exec_seq_attn(
+                        start,
+                        end,
+                        &mut attn_out[start * q_dim..end * q_dim],
+                        &mut scores,
+                    );
                 }
             }
             t_attn += t0.elapsed().as_secs_f64();
@@ -1984,23 +2005,25 @@ impl Gemma2Embedder {
         let b = batch.num_sequences();
         let d = self.cfg.hidden_size;
         let mut pooled = vec![0.0f32; b * d];
-        for seq_idx in 0..b {
-            let start = batch.cu_seqlens[seq_idx] as usize;
-            let end = batch.cu_seqlens[seq_idx + 1] as usize;
-            let len = end.saturating_sub(start);
-            let dst = &mut pooled[seq_idx * d..(seq_idx + 1) * d];
-            if len == 0 {
-                dst[0] = 1e-3;
-                continue;
-            }
-            let inv_len = 1.0 / (len as f32);
-            for t in start..end {
-                let row = &normed_hidden[t * d..(t + 1) * d];
-                for c in 0..d {
-                    dst[c] += row[c] * inv_len;
+        pooled
+            .par_chunks_exact_mut(d)
+            .enumerate()
+            .for_each(|(seq_idx, dst)| {
+                let start = batch.cu_seqlens[seq_idx] as usize;
+                let end = batch.cu_seqlens[seq_idx + 1] as usize;
+                let len = end.saturating_sub(start);
+                if len == 0 {
+                    dst[0] = 1e-3;
+                    return;
                 }
-            }
-        }
+                let inv_len = 1.0 / (len as f32);
+                for t in start..end {
+                    let row = &normed_hidden[t * d..(t + 1) * d];
+                    for c in 0..d {
+                        dst[c] += row[c] * inv_len;
+                    }
+                }
+            });
         pooled
     }
 
@@ -2038,31 +2061,40 @@ impl Gemma2Embedder {
             d,
         );
 
-        let mut aug_vecs = Vec::with_capacity(b);
-        let mut base_vecs = Vec::with_capacity(b);
-        for i in 0..b {
-            let slice = &aug_flat[i * AUGMENTED_FULL_DIMS..(i + 1) * AUGMENTED_FULL_DIMS];
-            let mut n2 = 0.0f32;
-            for &x in &slice[..EMBED_DIMS_768] {
-                n2 += x * x;
-            }
-            let inv_norm = 1.0 / n2.sqrt().max(1e-12);
-            let mut arr = [0.0f32; AUGMENTED_FULL_DIMS];
-            for c in 0..AUGMENTED_FULL_DIMS {
-                arr[c] = slice[c] * inv_norm;
-            }
-            let mut v768 = [0.0f32; EMBED_DIMS_768];
-            v768.copy_from_slice(&arr[..EMBED_DIMS_768]);
-            aug_vecs.push(arr);
-            base_vecs.push(v768);
-        }
+        aug_flat
+            .par_chunks_exact_mut(AUGMENTED_FULL_DIMS)
+            .for_each(|slice| {
+                let mut n2 = 0.0f32;
+                for &x in &slice[..EMBED_DIMS_768] {
+                    n2 += x * x;
+                }
+                let inv_norm = 1.0 / n2.sqrt().max(1e-12);
+                for x in slice.iter_mut() {
+                    *x *= inv_norm;
+                }
+            });
+        let aug_vecs: &[[f32; AUGMENTED_FULL_DIMS]] = aug_flat.as_chunks::<AUGMENTED_FULL_DIMS>().0;
+        let base_vecs: Vec<[f32; EMBED_DIMS_768]> = aug_vecs
+            .iter()
+            .map(|arr| {
+                let mut v768 = [0.0f32; EMBED_DIMS_768];
+                v768.copy_from_slice(&arr[..EMBED_DIMS_768]);
+                v768
+            })
+            .collect();
 
-        for (blk_idx, chunk) in aug_vecs.chunks(VECTORS_PER_BLOCK).enumerate() {
-            let base = blk_idx * VECTORS_PER_BLOCK;
-            let end = base + chunk.len();
-            out_blocks[blk_idx] =
-                encode_block_from_augmented(chunk, &timestamps[base..end], &sources[base..end]);
-        }
+        out_blocks[..expected_blocks]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(blk_idx, dst)| {
+                let base = blk_idx * VECTORS_PER_BLOCK;
+                let end = (base + VECTORS_PER_BLOCK).min(b);
+                *dst = encode_block_from_augmented(
+                    &aug_vecs[base..end],
+                    &timestamps[base..end],
+                    &sources[base..end],
+                );
+            });
 
         base_vecs
     }
@@ -2090,47 +2122,94 @@ fn l2_normalize_slice(v: &mut [f32]) -> f32 {
 
 impl UnifiedEmbedder for Gemma2Embedder {
     fn tokenize_u32(&self, text: &str) -> Vec<u32> {
-        // When BPE merges from `tokenizer.json` are loaded, run exact SentencePiece BPE!
+        // When BPE merges from `tokenizer.json` are loaded, run exact O(L log L) SentencePiece BPE!
         if !self.bpe_merges.is_empty() && !self.vocab_map.is_empty() {
+            use std::cmp::Reverse;
+            use std::collections::BinaryHeap;
+
             let normalized = text.replace(' ', "\u{2581}");
-            let unk_id = self.vocab_map.get("<unk>").copied().unwrap_or(3);
-            let mut ids: Vec<u32> = Vec::with_capacity(normalized.len() + 2);
+            let mut vals: Vec<u32> = Vec::with_capacity(normalized.len() + 2);
             let mut ch_buf = [0u8; 4];
             for ch in normalized.chars() {
                 let s = ch.encode_utf8(&mut ch_buf);
                 if let Some(&id) = self.vocab_map.get(s) {
-                    ids.push(id);
+                    vals.push(id);
                 } else {
                     for &b in s.as_bytes() {
-                        let hex = format!("<0x{b:02X}>");
-                        ids.push(self.vocab_map.get(&hex).copied().unwrap_or(unk_id));
+                        vals.push(self.byte_fallback[b as usize]);
                     }
                 }
             }
 
-            while ids.len() >= 2 {
-                let mut best_rank = u32::MAX;
-                let mut best_idx = usize::MAX;
-                let mut best_merged = 0u32;
-                for i in 0..(ids.len() - 1) {
-                    if let Some(&(rank, merged_id)) = self.bpe_merges.get(&(ids[i], ids[i + 1])) {
-                        if rank < best_rank {
-                            best_rank = rank;
-                            best_idx = i;
-                            best_merged = merged_id;
+            let n = vals.len();
+            if n >= 2 {
+                let mut prev: Vec<usize> = (0..n)
+                    .map(|i| if i == 0 { usize::MAX } else { i - 1 })
+                    .collect();
+                let mut next: Vec<usize> = (0..n)
+                    .map(|i| if i + 1 == n { usize::MAX } else { i + 1 })
+                    .collect();
+                let mut alive = vec![true; n];
+                let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
+
+                for i in 0..(n - 1) {
+                    if let Some(&(rank, _)) = self.bpe_merges.get(&(vals[i], vals[i + 1])) {
+                        heap.push(Reverse((rank, i)));
+                    }
+                }
+
+                while let Some(Reverse((rank, left))) = heap.pop() {
+                    if !alive[left] {
+                        continue;
+                    }
+                    let right = next[left];
+                    if right == usize::MAX || !alive[right] {
+                        continue;
+                    }
+                    let Some(&(cur_rank, merged_id)) =
+                        self.bpe_merges.get(&(vals[left], vals[right]))
+                    else {
+                        continue;
+                    };
+                    if cur_rank != rank {
+                        continue;
+                    }
+
+                    vals[left] = merged_id;
+                    alive[right] = false;
+                    let next_r = next[right];
+                    next[left] = next_r;
+                    if next_r != usize::MAX {
+                        prev[next_r] = left;
+                    }
+
+                    let prev_l = prev[left];
+                    if prev_l != usize::MAX && alive[prev_l] {
+                        if let Some(&(r, _)) = self.bpe_merges.get(&(vals[prev_l], vals[left])) {
+                            heap.push(Reverse((r, prev_l)));
+                        }
+                    }
+                    if next_r != usize::MAX && alive[next_r] {
+                        if let Some(&(r, _)) = self.bpe_merges.get(&(vals[left], vals[next_r])) {
+                            heap.push(Reverse((r, left)));
                         }
                     }
                 }
-                if best_idx == usize::MAX {
-                    break;
+
+                let mut out = Vec::with_capacity(n + 2);
+                out.push(2); // <bos>
+                let mut cur = 0usize;
+                while cur != usize::MAX {
+                    out.push(vals[cur]);
+                    cur = next[cur];
                 }
-                ids[best_idx] = best_merged;
-                ids.remove(best_idx + 1);
+                out.push(1); // <eos>
+                return out;
             }
 
-            let mut out = Vec::with_capacity(ids.len() + 2);
+            let mut out = Vec::with_capacity(n + 2);
             out.push(2); // <bos>
-            out.extend_from_slice(&ids);
+            out.extend_from_slice(&vals);
             out.push(1); // <eos>
             return out;
         }
@@ -2323,28 +2402,32 @@ impl UnifiedEmbedder for Gemma2Embedder {
             d,
         );
 
-        let mut aug_vecs = Vec::with_capacity(b);
-        for i in 0..b {
-            let slice = &mut aug_flat[i * AUGMENTED_FULL_DIMS..(i + 1) * AUGMENTED_FULL_DIMS];
-            // Normalize by the 768-d base embedding norm
-            let mut n2 = 0.0f32;
-            for &x in &slice[..EMBED_DIMS_768] {
-                n2 += x * x;
-            }
-            let inv_norm = 1.0 / n2.sqrt().max(1e-12);
-            let mut arr = [0.0f32; AUGMENTED_FULL_DIMS];
-            for c in 0..AUGMENTED_FULL_DIMS {
-                arr[c] = slice[c] * inv_norm;
-            }
-            aug_vecs.push(arr);
-        }
-
-        for (blk_idx, chunk) in aug_vecs.chunks(VECTORS_PER_BLOCK).enumerate() {
-            let base = blk_idx * VECTORS_PER_BLOCK;
-            let end = base + chunk.len();
-            out_blocks[blk_idx] =
-                encode_block_from_augmented(chunk, &timestamps[base..end], &sources[base..end]);
-        }
+        aug_flat
+            .par_chunks_exact_mut(AUGMENTED_FULL_DIMS)
+            .for_each(|slice| {
+                // Normalize by the 768-d base embedding norm
+                let mut n2 = 0.0f32;
+                for &x in &slice[..EMBED_DIMS_768] {
+                    n2 += x * x;
+                }
+                let inv_norm = 1.0 / n2.sqrt().max(1e-12);
+                for x in slice.iter_mut() {
+                    *x *= inv_norm;
+                }
+            });
+        let aug_vecs: &[[f32; AUGMENTED_FULL_DIMS]] = aug_flat.as_chunks::<AUGMENTED_FULL_DIMS>().0;
+        out_blocks[..expected_blocks]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(blk_idx, dst)| {
+                let base = blk_idx * VECTORS_PER_BLOCK;
+                let end = (base + VECTORS_PER_BLOCK).min(b);
+                *dst = encode_block_from_augmented(
+                    &aug_vecs[base..end],
+                    &timestamps[base..end],
+                    &sources[base..end],
+                );
+            });
     }
 
     fn embed_packed(&self, batch: PackedTokenBatch<'_>) -> Vec<[f32; EMBED_DIMS_768]> {

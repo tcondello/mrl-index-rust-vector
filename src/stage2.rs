@@ -586,31 +586,59 @@ impl Stage2Store {
     #[inline]
     fn score_bytes(&self, query: &[f32], bytes: &[u8], prefix_ip: f32) -> f32 {
         debug_assert!(query.len() >= self.meta.dims);
-        let q = &query[..self.meta.dims];
-        if self.meta.bits == Stage2Bits::Bit8 {
-            let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-            let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
-            let codes = &bytes[4..];
-            return if self.meta.quant_mode.residual_encoding() {
-                prefix_ip + score_bit8(&q[MRL_PREFIX_DIMS..], codes, min_val, scale)
-            } else {
-                score_bit8(q, codes, min_val, scale)
-            };
-        }
-        let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-        let codes = &bytes[2..];
-        let half = self.meta.bits.half_levels();
-        match self.meta.quant_mode {
-            Stage2QuantMode::Full4Bit => match self.meta.bits {
-                Stage2Bits::Bit4 => score_bit4(q, codes, scale, half),
-                Stage2Bits::Bit2 => score_bit2(q, codes, scale, half),
-                Stage2Bits::Bit8 => unreachable!(),
-            },
-            Stage2QuantMode::Residual4Bit => {
-                prefix_ip + score_bit4(&q[MRL_PREFIX_DIMS..], codes, scale, half)
+        let q_full = &query[..self.meta.dims];
+        let q_eff = if self.meta.quant_mode.residual_encoding() {
+            &q_full[MRL_PREFIX_DIMS..]
+        } else {
+            q_full
+        };
+        let qsum: f32 = q_eff.iter().copied().sum();
+        self.score_bytes_with_qsum(q_eff, qsum, bytes, prefix_ip)
+    }
+
+    #[inline]
+    fn score_bytes_with_qsum(&self, q_eff: &[f32], qsum: f32, bytes: &[u8], prefix_ip: f32) -> f32 {
+        match (self.meta.quant_mode, self.meta.bits) {
+            (Stage2QuantMode::Full4Bit, Stage2Bits::Bit8) => {
+                let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
+                score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum)
             }
-            Stage2QuantMode::Residual2Bit => {
-                prefix_ip + score_bit2(&q[MRL_PREFIX_DIMS..], codes, scale, half)
+            (Stage2QuantMode::Full4Bit, Stage2Bits::Bit4) => {
+                let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                score_bit4_with_qsum(q_eff, &bytes[2..], scale, Stage2Bits::Bit4.half_levels(), qsum)
+            }
+            (Stage2QuantMode::Full4Bit, Stage2Bits::Bit2) => {
+                let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                score_bit2_with_qsum(q_eff, &bytes[2..], scale, Stage2Bits::Bit2.half_levels(), qsum)
+            }
+            (Stage2QuantMode::Residual4Bit, Stage2Bits::Bit8)
+            | (Stage2QuantMode::Residual2Bit, Stage2Bits::Bit8) => {
+                let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
+                prefix_ip + score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum)
+            }
+            (Stage2QuantMode::Residual4Bit, _) => {
+                let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                prefix_ip
+                    + score_bit4_with_qsum(
+                        q_eff,
+                        &bytes[2..],
+                        scale,
+                        Stage2Bits::Bit4.half_levels(),
+                        qsum,
+                    )
+            }
+            (Stage2QuantMode::Residual2Bit, _) => {
+                let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                prefix_ip
+                    + score_bit2_with_qsum(
+                        q_eff,
+                        &bytes[2..],
+                        scale,
+                        Stage2Bits::Bit2.half_levels(),
+                        qsum,
+                    )
             }
         }
     }
@@ -692,23 +720,27 @@ impl Stage2Store {
         pairs: &[(usize, f32)],
         k: usize,
     ) -> Vec<(usize, f32)> {
+        debug_assert!(query.len() >= self.meta.dims);
         let k = k.min(pairs.len()).max(1);
+        let q_full = &query[..self.meta.dims];
+        let q_eff = if self.meta.quant_mode.residual_encoding() {
+            &q_full[MRL_PREFIX_DIMS..]
+        } else {
+            q_full
+        };
+        let qsum: f32 = q_eff.iter().copied().sum();
+        let bpv = self.meta.bytes_per_vec;
+        let n = self.meta.n;
+        let mode = self.meta.quant_mode;
+        let bits = self.meta.bits;
+
         let scored = match &self.backing {
-            Stage2Backing::Mmap(mmap) => pairs
-                .par_iter()
-                .filter(|&&(id, _)| id < self.meta.n)
-                .map(|&(id, prefix_ip)| {
-                    let start = STAGE2_HEADER_BYTES + id * self.meta.bytes_per_vec;
-                    let bpv = self.meta.bytes_per_vec;
-                    let score = self.score_bytes(query, &mmap[start..start + bpv], prefix_ip);
-                    (id, score)
-                })
-                .collect::<Vec<_>>(),
+            Stage2Backing::Mmap(mmap) => {
+                score_mmap_monomorphic(mmap, pairs, n, bpv, q_eff, qsum, mode, bits)
+            }
             Stage2Backing::File(file) => {
                 #[cfg(target_os = "linux")]
                 if self.io_mode == Stage2IoMode::IoUring {
-                    let bpv = self.meta.bytes_per_vec;
-                    let n = self.meta.n;
                     let mut order: Vec<(usize, f32)> =
                         pairs.iter().copied().filter(|&(id, _)| id < n).collect();
                     order.sort_unstable_by_key(|&(id, _)| id);
@@ -722,21 +754,10 @@ impl Stage2Store {
                         return scored;
                     }
                 }
-                use std::os::unix::fs::FileExt;
-                let bpv = self.meta.bytes_per_vec;
-                let n = self.meta.n;
                 let mut order: Vec<(usize, f32)> =
                     pairs.iter().copied().filter(|&(id, _)| id < n).collect();
                 order.sort_unstable_by_key(|&(id, _)| id);
-                order
-                    .par_iter()
-                    .map(|&(id, prefix_ip)| {
-                        let mut buf = vec![0u8; bpv];
-                        file.read_exact_at(&mut buf, self.row_offset(id))
-                            .expect("stage2 parallel pread");
-                        (id, self.score_bytes(query, &buf, prefix_ip))
-                    })
-                    .collect::<Vec<_>>()
+                score_pread_monomorphic(file, &order, bpv, q_eff, qsum, mode, bits)
             }
         };
         let mut scored = scored;
@@ -1242,46 +1263,325 @@ pub fn encode_row(
     }
 }
 
-#[inline]
-fn score_bit8(query: &[f32], codes: &[u8], min_val: f32, scale: f32) -> f32 {
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
-    let mut qsum0 = 0.0f32;
-    let mut qsum1 = 0.0f32;
-    let mut qsum2 = 0.0f32;
-    let mut qsum3 = 0.0f32;
-    let chunks = query.len() / 4;
-    for i in 0..chunks {
-        let j = i * 4;
-        let q0 = query[j];
-        let q1 = query[j + 1];
-        let q2 = query[j + 2];
-        let q3 = query[j + 3];
-        acc0 += q0 * (codes[j] as f32);
-        acc1 += q1 * (codes[j + 1] as f32);
-        acc2 += q2 * (codes[j + 2] as f32);
-        acc3 += q3 * (codes[j + 3] as f32);
-        qsum0 += q0;
-        qsum1 += q1;
-        qsum2 += q2;
-        qsum3 += q3;
+#[allow(clippy::too_many_arguments)]
+fn score_mmap_monomorphic(
+    mmap: &[u8],
+    pairs: &[(usize, f32)],
+    n: usize,
+    bpv: usize,
+    q_eff: &[f32],
+    qsum: f32,
+    mode: Stage2QuantMode,
+    bits: Stage2Bits,
+) -> Vec<(usize, f32)> {
+    match (mode, bits) {
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit8) => pairs
+            .par_iter()
+            .filter(|&&(id, _)| id < n)
+            .map(|&(id, _)| {
+                let start = STAGE2_HEADER_BYTES + id * bpv;
+                let bytes = &mmap[start..start + bpv];
+                let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
+                (id, score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum))
+            })
+            .collect(),
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit4) => {
+            let half = Stage2Bits::Bit4.half_levels();
+            pairs
+                .par_iter()
+                .filter(|&&(id, _)| id < n)
+                .map(|&(id, _)| {
+                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let bytes = &mmap[start..start + bpv];
+                    let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                    (id, score_bit4_with_qsum(q_eff, &bytes[2..], scale, half, qsum))
+                })
+                .collect()
+        }
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit2) => {
+            let half = Stage2Bits::Bit2.half_levels();
+            pairs
+                .par_iter()
+                .filter(|&&(id, _)| id < n)
+                .map(|&(id, _)| {
+                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let bytes = &mmap[start..start + bpv];
+                    let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                    (id, score_bit2_with_qsum(q_eff, &bytes[2..], scale, half, qsum))
+                })
+                .collect()
+        }
+        (Stage2QuantMode::Residual4Bit, Stage2Bits::Bit8)
+        | (Stage2QuantMode::Residual2Bit, Stage2Bits::Bit8) => pairs
+            .par_iter()
+            .filter(|&&(id, _)| id < n)
+            .map(|&(id, prefix_ip)| {
+                let start = STAGE2_HEADER_BYTES + id * bpv;
+                let bytes = &mmap[start..start + bpv];
+                let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
+                (
+                    id,
+                    prefix_ip + score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum),
+                )
+            })
+            .collect(),
+        (Stage2QuantMode::Residual4Bit, _) => {
+            let half = Stage2Bits::Bit4.half_levels();
+            pairs
+                .par_iter()
+                .filter(|&&(id, _)| id < n)
+                .map(|&(id, prefix_ip)| {
+                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let bytes = &mmap[start..start + bpv];
+                    let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                    (
+                        id,
+                        prefix_ip + score_bit4_with_qsum(q_eff, &bytes[2..], scale, half, qsum),
+                    )
+                })
+                .collect()
+        }
+        (Stage2QuantMode::Residual2Bit, _) => {
+            let half = Stage2Bits::Bit2.half_levels();
+            pairs
+                .par_iter()
+                .filter(|&&(id, _)| id < n)
+                .map(|&(id, prefix_ip)| {
+                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let bytes = &mmap[start..start + bpv];
+                    let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+                    (
+                        id,
+                        prefix_ip + score_bit2_with_qsum(q_eff, &bytes[2..], scale, half, qsum),
+                    )
+                })
+                .collect()
+        }
     }
-    let mut acc = (acc0 + acc1) + (acc2 + acc3);
-    let mut qsum = (qsum0 + qsum1) + (qsum2 + qsum3);
-    for j in (chunks * 4)..query.len() {
-        acc += query[j] * (codes[j] as f32);
-        qsum += query[j];
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_pread_monomorphic(
+    file: &File,
+    order: &[(usize, f32)],
+    bpv: usize,
+    q_eff: &[f32],
+    qsum: f32,
+    mode: Stage2QuantMode,
+    bits: Stage2Bits,
+) -> Vec<(usize, f32)> {
+    use std::os::unix::fs::FileExt;
+    match (mode, bits) {
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit8) => order
+            .par_iter()
+            .map_init(
+                || vec![0u8; bpv],
+                |buf, &(id, _)| {
+                    file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                        .expect("stage2 parallel pread");
+                    let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                    let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
+                    (id, score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum))
+                },
+            )
+            .collect(),
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit4) => {
+            let half = Stage2Bits::Bit4.half_levels();
+            order
+                .par_iter()
+                .map_init(
+                    || vec![0u8; bpv],
+                    |buf, &(id, _)| {
+                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                            .expect("stage2 parallel pread");
+                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                        (id, score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum))
+                    },
+                )
+                .collect()
+        }
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit2) => {
+            let half = Stage2Bits::Bit2.half_levels();
+            order
+                .par_iter()
+                .map_init(
+                    || vec![0u8; bpv],
+                    |buf, &(id, _)| {
+                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                            .expect("stage2 parallel pread");
+                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                        (id, score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum))
+                    },
+                )
+                .collect()
+        }
+        (Stage2QuantMode::Residual4Bit, Stage2Bits::Bit8)
+        | (Stage2QuantMode::Residual2Bit, Stage2Bits::Bit8) => order
+            .par_iter()
+            .map_init(
+                || vec![0u8; bpv],
+                |buf, &(id, prefix_ip)| {
+                    file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                        .expect("stage2 parallel pread");
+                    let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                    let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
+                    (
+                        id,
+                        prefix_ip + score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum),
+                    )
+                },
+            )
+            .collect(),
+        (Stage2QuantMode::Residual4Bit, _) => {
+            let half = Stage2Bits::Bit4.half_levels();
+            order
+                .par_iter()
+                .map_init(
+                    || vec![0u8; bpv],
+                    |buf, &(id, prefix_ip)| {
+                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                            .expect("stage2 parallel pread");
+                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                        (
+                            id,
+                            prefix_ip + score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum),
+                        )
+                    },
+                )
+                .collect()
+        }
+        (Stage2QuantMode::Residual2Bit, _) => {
+            let half = Stage2Bits::Bit2.half_levels();
+            order
+                .par_iter()
+                .map_init(
+                    || vec![0u8; bpv],
+                    |buf, &(id, prefix_ip)| {
+                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                            .expect("stage2 parallel pread");
+                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                        (
+                            id,
+                            prefix_ip + score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum),
+                        )
+                    },
+                )
+                .collect()
+        }
     }
-    min_val * qsum + scale * acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_u8_neon(query: &[f32], codes: &[u8]) -> f32 {
+    use std::arch::aarch64::*;
+    let len = query.len();
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+    let qp = query.as_ptr();
+    let cp = codes.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let b16 = vld1q_u8(cp.add(i));
+        let lo8 = vmovl_u8(vget_low_u8(b16));
+        let hi8 = vmovl_high_u8(b16);
+        let f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo8)));
+        let f1 = vcvtq_f32_u32(vmovl_high_u16(lo8));
+        let f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi8)));
+        let f3 = vcvtq_f32_u32(vmovl_high_u16(hi8));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(qp.add(i)), f0);
+        acc1 = vfmaq_f32(acc1, vld1q_f32(qp.add(i + 4)), f1);
+        acc2 = vfmaq_f32(acc2, vld1q_f32(qp.add(i + 8)), f2);
+        acc3 = vfmaq_f32(acc3, vld1q_f32(qp.add(i + 12)), f3);
+        i += 16;
+    }
+    let sum4 = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+    let mut acc = vaddvq_f32(sum4);
+    while i < len {
+        acc += *qp.add(i) * (*cp.add(i) as f32);
+        i += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_u8_avx2(query: &[f32], codes: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = query.len();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let qp = query.as_ptr();
+    let cp = codes.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let b0 = _mm_loadl_epi64(cp.add(i) as *const __m128i);
+        let b1 = _mm_loadl_epi64(cp.add(i + 8) as *const __m128i);
+        let f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b0));
+        let f1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b1));
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), f0, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i + 8)), f1, acc1);
+        i += 16;
+    }
+    let sum = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps::<1>(sum);
+    let lo = _mm256_castps256_ps128(sum);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let mut acc = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(shuf, s2)));
+    while i < len {
+        acc += *qp.add(i) * (*cp.add(i) as f32);
+        i += 1;
+    }
+    acc
 }
 
 #[inline]
-fn score_bit4(query: &[f32], codes: &[u8], scale: f32, half: f32) -> f32 {
+fn score_bit8_with_qsum(query: &[f32], codes: &[u8], min_val: f32, scale: f32, qsum: f32) -> f32 {
+    debug_assert!(codes.len() >= query.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        let acc = unsafe { dot_f32_u8_neon(query, codes) };
+        return min_val * qsum + scale * acc;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: runtime-detected AVX2 + FMA.
+        let acc = unsafe { dot_f32_u8_avx2(query, codes) };
+        return min_val * qsum + scale * acc;
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut acc2 = 0.0f32;
+        let mut acc3 = 0.0f32;
+        let chunks = query.len() / 4;
+        for i in 0..chunks {
+            let j = i * 4;
+            acc0 += query[j] * (codes[j] as f32);
+            acc1 += query[j + 1] * (codes[j + 1] as f32);
+            acc2 += query[j + 2] * (codes[j + 2] as f32);
+            acc3 += query[j + 3] * (codes[j + 3] as f32);
+        }
+        let mut acc = (acc0 + acc1) + (acc2 + acc3);
+        for j in (chunks * 4)..query.len() {
+            acc += query[j] * (codes[j] as f32);
+        }
+        min_val * qsum + scale * acc
+    }
+}
+
+#[inline]
+fn score_bit4_with_qsum(query: &[f32], codes: &[u8], scale: f32, half: f32, qsum: f32) -> f32 {
     let dims = query.len();
     let mut acc = 0.0f32;
-    let mut qsum = 0.0f32;
     let n_full = dims / 2;
     for i in 0..n_full {
         let b = codes[i];
@@ -1289,28 +1589,24 @@ fn score_bit4(query: &[f32], codes: &[u8], scale: f32, half: f32) -> f32 {
         let c1 = ((b >> 4) & 0x0f) as f32;
         let j = i * 2;
         acc += query[j] * c0 + query[j + 1] * c1;
-        qsum += query[j] + query[j + 1];
     }
     if dims % 2 == 1 {
         let j = dims - 1;
         let c0 = (codes[n_full] & 0x0f) as f32;
         acc += query[j] * c0;
-        qsum += query[j];
     }
     scale * (acc - half * qsum)
 }
 
 #[inline]
-fn score_bit2(query: &[f32], codes: &[u8], scale: f32, half: f32) -> f32 {
+fn score_bit2_with_qsum(query: &[f32], codes: &[u8], scale: f32, half: f32, qsum: f32) -> f32 {
     let dims = query.len();
     let mut acc = 0.0f32;
-    let mut qsum = 0.0f32;
     for i in 0..dims {
         let b = codes[i / 4];
         let shift = (i % 4) * 2;
         let c = ((b >> shift) & 0x03) as f32;
         acc += query[i] * c;
-        qsum += query[i];
     }
     scale * (acc - half * qsum)
 }
@@ -1383,18 +1679,20 @@ impl Stage2Fp16Store {
         order.sort_unstable();
         let mut scored: Vec<(usize, f32)> = order
             .par_iter()
-            .map(|&id| {
-                let mut buf = vec![0u8; bpv];
-                self.file
-                    .read_exact_at(&mut buf, id as u64 * bpv as u64)
-                    .expect("stage2 fp16 parallel pread");
-                let mut dot = 0.0f32;
-                for d in 0..dims {
-                    let bits = u16::from_le_bytes([buf[d * 2], buf[d * 2 + 1]]);
-                    dot += query[d] * f16::from_bits(bits).to_f32();
-                }
-                (id, dot)
-            })
+            .map_init(
+                || vec![0u8; bpv],
+                |buf, &id| {
+                    self.file
+                        .read_exact_at(buf, id as u64 * bpv as u64)
+                        .expect("stage2 fp16 parallel pread");
+                    let mut dot = 0.0f32;
+                    for d in 0..dims {
+                        let bits = u16::from_le_bytes([buf[d * 2], buf[d * 2 + 1]]);
+                        dot += query[d] * f16::from_bits(bits).to_f32();
+                    }
+                    (id, dot)
+                },
+            )
             .collect();
         if scored.len() > k {
             scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));

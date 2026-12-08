@@ -253,13 +253,11 @@ pub fn encode_slice(fit: &EdenFit, x: &[f32]) -> EdenCode {
     structured_hadamard_inplace(&mut centered, fit.seed);
 
     let mut levels = vec![0u8; d];
-    let mut codeword = vec![0.0f32; d];
     let mut ip = 0.0f32;
     for i in 0..d {
         let level = nearest_centroid(codebook, centered[i] * sqrt_d);
         levels[i] = level as u8;
         let cw = codebook[level] * inv_sqrt_d;
-        codeword[i] = cw;
         ip += centered[i] * cw;
     }
     let scale_s = if ip.abs() > 1e-12 {
@@ -274,6 +272,43 @@ pub fn encode_slice(fit: &EdenFit, x: &[f32]) -> EdenCode {
         centered_norm,
         scale_s,
     }
+}
+
+/// Zero-allocation stack path for encoding the 64-d MRL prefix (`fit.dim == 64`).
+///
+/// Returns `(levels, alpha)` bit-identical to [`encode_slice`].
+#[inline]
+pub fn encode_prefix_64(fit: &EdenFit, x: &[f32]) -> ([u8; 64], f32) {
+    debug_assert_eq!(fit.dim, 64);
+    debug_assert!(x.len() >= 64);
+    let codebook = lloyd_max_normal(fit.bits);
+    const SQRT_64: f32 = 8.0;
+    const INV_SQRT_64: f32 = 0.125;
+
+    let mut centered = [0.0f32; 64];
+    let mut norm_sq = 0.0f32;
+    for i in 0..64 {
+        let v = x[i] - fit.mean[i];
+        centered[i] = v;
+        norm_sq += v * v;
+    }
+    let centered_norm = norm_sq.sqrt().max(1e-12);
+    let inv_norm = 1.0 / centered_norm;
+    for v in centered.iter_mut() {
+        *v *= inv_norm;
+    }
+
+    structured_hadamard_inplace(&mut centered, fit.seed);
+
+    let mut levels = [0u8; 64];
+    let mut ip = 0.0f32;
+    for i in 0..64 {
+        let level = nearest_centroid(codebook, centered[i] * SQRT_64);
+        levels[i] = level as u8;
+        ip += centered[i] * (codebook[level] * INV_SQRT_64);
+    }
+    let scale_s = if ip.abs() > 1e-12 { 1.0 / ip } else { 0.0 };
+    (levels, centered_norm * scale_s)
 }
 
 /// Forward structured Hadamard on a raw query slice (for recon-faithful scoring).

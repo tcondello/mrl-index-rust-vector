@@ -431,7 +431,7 @@ fn run_bench(blocks: usize, dims: usize) -> Result<()> {
         *x /= n;
     }
 
-    let plan = QueryPlan::from_query_with_eden(&q, dims, &eden);
+    let plan = QueryPlan::from_query_eden(&q, dims, &eden);
 
     // Warmup
     let _ = scan_blocks(&data, &plan, &cfg, None, None);

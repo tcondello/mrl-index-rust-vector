@@ -274,35 +274,43 @@ pub fn quantize_vector_eden_dual(
     [u8; RABITQ_DIMS],
     [u8; TAIL_FOLD_DIMS],
 ) {
-    let code = encode_slice(prefix_fit, vec);
-    let mut bits4 = [0u8; MRL_PREFIX_DIMS];
-    bits4.copy_from_slice(&code.levels[..MRL_PREFIX_DIMS]);
+    let (bits4, prefix_alpha) = if prefix_fit.dim == MRL_PREFIX_DIMS {
+        crate::eden::encode_prefix_64(prefix_fit, vec)
+    } else {
+        let code = encode_slice(prefix_fit, vec);
+        let mut b = [0u8; MRL_PREFIX_DIMS];
+        b.copy_from_slice(&code.levels[..MRL_PREFIX_DIMS]);
+        (b, code.alpha())
+    };
 
-    let (rabitq, mid_alpha) = if let Some(mf) = mid_fit {
+    let (rabitq, fold_bits, mid_alpha) = if let Some(mf) = mid_fit {
         assert_eq!(mf.dim, RABITQ_DIMS);
         assert_eq!(mf.bits, 1);
         let mid = &vec[MRL_PREFIX_DIMS..MRL_PREFIX_DIMS + RABITQ_DIMS];
         let mc = encode_slice(mf, mid);
         let mut bits = [0u8; RABITQ_DIMS];
         bits.copy_from_slice(&mc.levels[..RABITQ_DIMS]);
-        (bits, mc.alpha())
+        let (_, fold) = mid_and_fold_bits(vec);
+        (bits, fold, mc.alpha())
     } else {
-        (mid_and_fold_bits(vec).0, 0.0)
+        let (rab, fold) = mid_and_fold_bits(vec);
+        (rab, fold, 0.0)
     };
 
-    let fold_bits = mid_and_fold_bits(vec).1;
     let (rest_norm, _high_norm, flags) = residual_norms(vec);
-    let meta = VectorMeta::from_f32(code.alpha(), mid_alpha, rest_norm, flags);
+    let meta = VectorMeta::from_f32(prefix_alpha, mid_alpha, rest_norm, flags);
     (meta, bits4, rabitq, fold_bits)
 }
 
 fn write_4bit_nibbles_v2(block: &mut PaxBlock64, slot: usize, bits4: &[u8; MRL_PREFIX_DIMS]) {
     let lane = slot & 31;
     let shift = if slot < 32 { 0 } else { 4 };
-    for d in 0..MRL_PREFIX_DIMS {
-        let bank = d >> 4;
-        let row_off = (d & 15) * 32;
-        block.v2_prefix_bank_mut(bank)[row_off + lane] |= (bits4[d] & 0x0f) << shift;
+    for bank in 0..4 {
+        let dst = block.v2_prefix_bank_mut(bank);
+        let base_d = bank * 16;
+        for local_d in 0..16 {
+            dst[local_d * 32 + lane] |= (bits4[base_d + local_d] & 0x0f) << shift;
+        }
     }
 }
 

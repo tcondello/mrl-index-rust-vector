@@ -136,17 +136,12 @@ impl SegmentReader {
                 {
                     let _ = prefault_pax;
                 }
-                let mut owned = Vec::new();
                 if matches!(residency, SlabResidency::RamLocked) {
                     // Materialise into process heap (mlock alternative without privileges).
                     let n = (len as usize) / BLOCK_BYTES;
-                    owned.reserve(n);
-                    for i in 0..n {
-                        let start = i * BLOCK_BYTES;
-                        let block = *PaxBlock64::from_bytes(&mmap[start..start + BLOCK_BYTES])
-                            .expect("aligned block");
-                        owned.push(block);
-                    }
+                    let mut owned = vec![PaxBlock64::zeroed(); n];
+                    bytemuck::cast_slice_mut::<PaxBlock64, u8>(&mut owned)
+                        .copy_from_slice(&mmap[..n * BLOCK_BYTES]);
                     return Ok(Self {
                         path,
                         mmap: None,
@@ -162,19 +157,12 @@ impl SegmentReader {
                 })
             }
             SlabResidency::DirectNvme => {
-                // Portable fallback: read into owned buffer (true O_DIRECT is platform-specific).
-                let mut buf = vec![0u8; len as usize];
+                // Portable fallback: read directly into owned blocks (true O_DIRECT is platform-specific).
+                let n = (len as usize) / BLOCK_BYTES;
+                let mut owned = vec![PaxBlock64::zeroed(); n];
                 let mut f = file;
                 f.seek(SeekFrom::Start(0))?;
-                f.read_exact(&mut buf)?;
-                let n = buf.len() / BLOCK_BYTES;
-                let mut owned = Vec::with_capacity(n);
-                for i in 0..n {
-                    let start = i * BLOCK_BYTES;
-                    let block =
-                        *PaxBlock64::from_bytes(&buf[start..start + BLOCK_BYTES]).expect("block");
-                    owned.push(block);
-                }
+                f.read_exact(bytemuck::cast_slice_mut::<PaxBlock64, u8>(&mut owned))?;
                 Ok(Self {
                     path,
                     mmap: None,
@@ -242,13 +230,9 @@ impl SegmentReader {
         if self.owned.is_empty() {
             if let Some(mmap) = self.mmap.take() {
                 let n = mmap.len() / BLOCK_BYTES;
-                self.owned.reserve(n + 1);
-                for i in 0..n {
-                    let start = i * BLOCK_BYTES;
-                    let b = *PaxBlock64::from_bytes(&mmap[start..start + BLOCK_BYTES])
-                        .expect("aligned block");
-                    self.owned.push(b);
-                }
+                self.owned.resize(n, PaxBlock64::zeroed());
+                bytemuck::cast_slice_mut::<PaxBlock64, u8>(&mut self.owned)
+                    .copy_from_slice(&mmap[..n * BLOCK_BYTES]);
             }
         }
         self.owned.push(block);

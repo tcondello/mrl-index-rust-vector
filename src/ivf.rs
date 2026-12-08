@@ -418,7 +418,9 @@ pub fn scan_ivf_blocks_with_clusters(
     }
 
     // Warm up `tau` on the closest-centroid blocks before sharding across threads.
-    let warmup = (cfg.shortlist_cand / 32).clamp(16, 64).min(idxs.len());
+    let warmup = (cfg.shortlist_cand / VECTORS_PER_BLOCK)
+        .clamp(4, 16)
+        .min(idxs.len());
     let (head, tail) = idxs.split_at(warmup);
     for (i, &bi) in head.iter().enumerate() {
         if let Some(&next) = head.get(i + 1) {
@@ -438,7 +440,7 @@ pub fn scan_ivf_blocks_with_clusters(
     }
 
     let floor_tau = shortlist.threshold();
-    let chunk = tail.len().div_ceil(n_threads).max(1);
+    let chunk = tail.len().div_ceil((n_threads * 2).max(1)).max(1);
     let partials: Vec<Shortlist> = tail
         .par_chunks(chunk)
         .map(|chunk_idxs| {
@@ -859,27 +861,32 @@ pub fn assign_centroids_mrl_batch(
     sgemm_mrl_scores(&batch_mrl, bsz, centroids_mrl, nlist, &mut scores);
 
     let k = m_refine.min(nlist);
-    // Parallel Stage-B: top-M then full-dim refine per row.
+    let dot_fn = resolve_dot_full();
+    // Parallel Stage-B: top-M then full-dim refine per row (reusing worker scratch).
     let out: Vec<u16> = (0..bsz)
         .into_par_iter()
-        .map(|i| {
-            let mut row_scores: Vec<(f32, usize)> =
-                (0..nlist).map(|c| (scores[i * nlist + c], c)).collect();
-            if k < nlist {
-                row_scores.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
-            }
-            let row = &batch_full[i * d..i * d + d];
-            let mut best = 0usize;
-            let mut best_ip = f32::NEG_INFINITY;
-            for &(_, c) in row_scores.iter().take(k) {
-                let ip = dot_full(row, &centroids[c * d..c * d + d], d);
-                if ip > best_ip {
-                    best_ip = ip;
-                    best = c;
+        .map_init(
+            || Vec::<(f32, usize)>::with_capacity(nlist),
+            |row_scores, i| {
+                row_scores.clear();
+                let s_row = &scores[i * nlist..(i + 1) * nlist];
+                row_scores.extend((0..nlist).map(|c| (s_row[c], c)));
+                if k < nlist {
+                    row_scores.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
                 }
-            }
-            best as u16
-        })
+                let row = &batch_full[i * d..i * d + d];
+                let mut best = 0usize;
+                let mut best_ip = f32::NEG_INFINITY;
+                for &(_, c) in row_scores.iter().take(k) {
+                    let ip = dot_fn(row, &centroids[c * d..c * d + d], d);
+                    if ip > best_ip {
+                        best_ip = ip;
+                        best = c;
+                    }
+                }
+                best as u16
+            },
+        )
         .collect();
     out
 }
@@ -923,71 +930,75 @@ pub fn assign_centroids_omeans_batch(
         &mut cell_scores,
     );
 
+    let dot_fn = resolve_dot_full();
+    let fine_cap = probe.saturating_mul(OMEANS_CENTROIDS_PER_CELL + 8);
     (0..bsz)
         .into_par_iter()
-        .map(|i| {
-            let mut cells: Vec<(f32, usize)> = (0..n_coarse)
-                .map(|c| (cell_scores[i * n_coarse + c], c))
-                .collect();
-            if probe < n_coarse {
-                cells.select_nth_unstable_by(probe, |a, b| b.0.total_cmp(&a.0));
-            }
-            cells.truncate(probe);
+        .map_init(
+            || (Vec::<(f32, usize)>::with_capacity(n_coarse), Vec::<(f32, usize)>::with_capacity(fine_cap)),
+            |(cells, fine), i| {
+                cells.clear();
+                let cs_row = &cell_scores[i * n_coarse..(i + 1) * n_coarse];
+                cells.extend((0..n_coarse).map(|c| (cs_row[c], c)));
+                if probe < n_coarse {
+                    cells.select_nth_unstable_by(probe, |a, b| b.0.total_cmp(&a.0));
+                }
+                cells.truncate(probe);
 
-            // Stage B: score CSR-contiguous member MRL prefixes (gather-free,
-            // sequential reads — faster than tiny 1×Mc SGEMMs at Mc≈128).
-            let q_mrl = &batch_mrl[i * MRL_CENTROID_DIMS..(i + 1) * MRL_CENTROID_DIMS];
-            let mut fine: Vec<(f32, usize)> =
-                Vec::with_capacity(probe.saturating_mul(OMEANS_CENTROIDS_PER_CELL + 8));
-            for &(_, cell) in &cells {
-                let members = coarse.cell_members(cell);
-                let n_mem = members.len();
-                if n_mem == 0 {
-                    continue;
-                }
-                if use_packed {
-                    let mem_mrl = coarse.cell_members_mrl(cell);
-                    for (k, &cid) in members.iter().enumerate() {
-                        let ip = dot_full(
-                            q_mrl,
-                            &mem_mrl[k * MRL_CENTROID_DIMS..(k + 1) * MRL_CENTROID_DIMS],
-                            MRL_CENTROID_DIMS,
-                        );
-                        fine.push((ip, cid as usize));
+                // Stage B: score CSR-contiguous member MRL prefixes (gather-free,
+                // sequential reads — faster than tiny 1×Mc SGEMMs at Mc≈128).
+                let q_mrl = &batch_mrl[i * MRL_CENTROID_DIMS..(i + 1) * MRL_CENTROID_DIMS];
+                fine.clear();
+                for &(_, cell) in cells.iter() {
+                    let members = coarse.cell_members(cell);
+                    let n_mem = members.len();
+                    if n_mem == 0 {
+                        continue;
                     }
-                } else {
-                    for &cid in members {
-                        let c = cid as usize;
-                        let ip = dot_full(
-                            q_mrl,
-                            &centroids_mrl[c * MRL_CENTROID_DIMS..(c + 1) * MRL_CENTROID_DIMS],
-                            MRL_CENTROID_DIMS,
-                        );
-                        fine.push((ip, c));
+                    if use_packed {
+                        let mem_mrl = coarse.cell_members_mrl(cell);
+                        for (k, &cid) in members.iter().enumerate() {
+                            let ip = dot_fn(
+                                q_mrl,
+                                &mem_mrl[k * MRL_CENTROID_DIMS..(k + 1) * MRL_CENTROID_DIMS],
+                                MRL_CENTROID_DIMS,
+                            );
+                            fine.push((ip, cid as usize));
+                        }
+                    } else {
+                        for &cid in members {
+                            let c = cid as usize;
+                            let ip = dot_fn(
+                                q_mrl,
+                                &centroids_mrl[c * MRL_CENTROID_DIMS..(c + 1) * MRL_CENTROID_DIMS],
+                                MRL_CENTROID_DIMS,
+                            );
+                            fine.push((ip, c));
+                        }
                     }
                 }
-            }
-            if fine.is_empty() {
-                return 0;
-            }
-            let k = m_refine.min(fine.len());
-            if k < fine.len() {
-                fine.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
-            }
+                if fine.is_empty() {
+                    return 0;
+                }
+                let k = m_refine.min(fine.len());
+                if k < fine.len() {
+                    fine.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
+                }
 
-            // Stage C: exact full-d refine.
-            let row = &batch_full[i * d..i * d + d];
-            let mut best = fine[0].1;
-            let mut best_ip = f32::NEG_INFINITY;
-            for &(_, c) in fine.iter().take(k) {
-                let ip = dot_full(row, &centroids[c * d..c * d + d], d);
-                if ip > best_ip {
-                    best_ip = ip;
-                    best = c;
+                // Stage C: exact full-d refine.
+                let row = &batch_full[i * d..i * d + d];
+                let mut best = fine[0].1;
+                let mut best_ip = f32::NEG_INFINITY;
+                for &(_, c) in fine.iter().take(k) {
+                    let ip = dot_fn(row, &centroids[c * d..c * d + d], d);
+                    if ip > best_ip {
+                        best_ip = ip;
+                        best = c;
+                    }
                 }
-            }
-            best as u16
-        })
+                best as u16
+            },
+        )
         .collect()
 }
 
@@ -1095,48 +1106,66 @@ where
         buckets[c as usize].push(i as u32);
     }
 
-    let mut blocks = Vec::new();
-    let mut row_perm: Vec<u32> = Vec::new();
-    let mut cluster_ranges = Vec::with_capacity(nlist);
-    let mut cluster_radius = vec![0.0f32; nlist];
-    let mut active_sum = 0u64;
-    let mut block_count = 0u64;
-
-    for (c, bucket) in buckets.iter().enumerate() {
-        let start_block = blocks.len() as u32;
-        let mut max_r2 = 0.0f32;
-        let cbase = c * d;
-        for chunk in bucket.chunks(VECTORS_PER_BLOCK) {
-            let mut refs: Vec<&[f32]> = Vec::with_capacity(chunk.len());
-            let mut ts = Vec::with_capacity(chunk.len());
-            let mut src = Vec::with_capacity(chunk.len());
-            let mut slot_rows = [u32::MAX; VECTORS_PER_BLOCK];
-            for (s, &ri) in chunk.iter().enumerate() {
-                let row = rows(ri as usize);
-                let mut r2 = 0.0f32;
-                for i in 0..d {
-                    let diff = row[i] - centroids[cbase + i];
-                    r2 += diff * diff;
+    // Parallelize per-cluster block encoding across Rayon workers, preserving exact cluster order.
+    let per_cluster: Vec<(Vec<PaxBlock64>, Vec<u32>, f32, u64)> = buckets
+        .par_iter()
+        .enumerate()
+        .map(|(c, bucket)| {
+            let n_blk = bucket.len().div_ceil(VECTORS_PER_BLOCK);
+            let mut c_blocks = Vec::with_capacity(n_blk);
+            let mut c_perm = Vec::with_capacity(n_blk * VECTORS_PER_BLOCK);
+            let mut max_r2 = 0.0f32;
+            let mut c_active = 0u64;
+            let cbase = c * d;
+            let mut refs: Vec<&[f32]> = Vec::with_capacity(VECTORS_PER_BLOCK);
+            let mut ts: Vec<u32> = Vec::with_capacity(VECTORS_PER_BLOCK);
+            let mut src: Vec<u32> = Vec::with_capacity(VECTORS_PER_BLOCK);
+            for chunk in bucket.chunks(VECTORS_PER_BLOCK) {
+                refs.clear();
+                ts.clear();
+                src.clear();
+                let mut slot_rows = [u32::MAX; VECTORS_PER_BLOCK];
+                for (s, &ri) in chunk.iter().enumerate() {
+                    let row = rows(ri as usize);
+                    let mut r2 = 0.0f32;
+                    for i in 0..d {
+                        let diff = row[i] - centroids[cbase + i];
+                        r2 += diff * diff;
+                    }
+                    max_r2 = max_r2.max(r2);
+                    refs.push(row);
+                    ts.push(ri);
+                    src.push(default_source);
+                    slot_rows[s] = ri;
                 }
-                max_r2 = max_r2.max(r2);
-                refs.push(row);
-                ts.push(ri);
-                src.push(default_source);
-                slot_rows[s] = ri;
+                let mut block = encoder.encode_block(&refs, &ts, &src);
+                block.header.coarse_cluster_id = c as u16;
+                let radius = max_r2.sqrt();
+                block.header.reserved_a[0..4].copy_from_slice(&radius.to_le_bytes());
+                block.recompute_crc();
+                c_active += block.active_count() as u64;
+                c_blocks.push(block);
+                c_perm.extend_from_slice(&slot_rows);
             }
-            let mut block = encoder.encode_block(&refs, &ts, &src);
-            block.header.coarse_cluster_id = c as u16;
-            let radius = max_r2.sqrt();
-            block.header.reserved_a[0..4].copy_from_slice(&radius.to_le_bytes());
-            block.recompute_crc();
-            active_sum += block.active_count() as u64;
-            block_count += 1;
-            blocks.push(block);
-            row_perm.extend_from_slice(&slot_rows);
-        }
+            (c_blocks, c_perm, max_r2.sqrt(), c_active)
+        })
+        .collect();
+
+    let total_blocks: usize = per_cluster.iter().map(|(b, _, _, _)| b.len()).sum();
+    let mut blocks = Vec::with_capacity(total_blocks);
+    let mut row_perm: Vec<u32> = Vec::with_capacity(total_blocks * VECTORS_PER_BLOCK);
+    let mut cluster_ranges = Vec::with_capacity(nlist);
+    let mut cluster_radius = Vec::with_capacity(nlist);
+    let mut active_sum = 0u64;
+    for (c_blocks, c_perm, radius, c_active) in per_cluster {
+        let start_block = blocks.len() as u32;
+        blocks.extend(c_blocks);
+        row_perm.extend(c_perm);
         cluster_ranges.push((start_block, blocks.len() as u32));
-        cluster_radius[c] = max_r2.sqrt();
+        cluster_radius.push(radius);
+        active_sum += c_active;
     }
+    let block_count = blocks.len() as u64;
 
     let active_per_block = if block_count > 0 {
         active_sum as f64 / block_count as f64
@@ -1178,9 +1207,7 @@ pub fn save_ivf_index(
     let dir = dir.as_ref();
     fs::create_dir_all(dir)?;
     let mut f = File::create(dir.join("blocks.bin"))?;
-    for b in blocks {
-        f.write_all(b.as_bytes())?;
-    }
+    f.write_all(bytemuck::cast_slice(blocks))?;
     let meta = serde_json::to_vec_pretty(ivf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     fs::write(dir.join("ivf.json"), meta)?;
@@ -1360,21 +1387,64 @@ fn l2_normalize_inplace(v: &mut [f32]) {
 }
 
 #[inline]
-fn dot_full(a: &[f32], b: &[f32], d: usize) -> f32 {
-    debug_assert!(a.len() >= d && b.len() >= d);
+fn resolve_dot_full() -> fn(&[f32], &[f32], usize) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        |a, b, d| unsafe { dot_full_neon(a, b, d) }
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        // Prefer AVX-512 / AVX2 when available — Stage B/C dominate o-means assign.
         if is_x86_feature_detected!("avx512f") {
-            return unsafe { dot_full_avx512(a, b, d) };
+            return |a, b, d| unsafe { dot_full_avx512(a, b, d) };
         }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            return unsafe { dot_full_avx2(a, b, d) };
+            return |a, b, d| unsafe { dot_full_avx2(a, b, d) };
         }
+        dot_full_scalar
     }
-    dot_full_scalar(a, b, d)
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        dot_full_scalar
+    }
 }
 
+#[inline]
+fn dot_full(a: &[f32], b: &[f32], d: usize) -> f32 {
+    debug_assert!(a.len() >= d && b.len() >= d);
+    resolve_dot_full()(a, b, d)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_full_neon(a: &[f32], b: &[f32], d: usize) -> f32 {
+    use std::arch::aarch64::*;
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= d {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+        acc2 = vfmaq_f32(acc2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
+        acc3 = vfmaq_f32(acc3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
+        i += 16;
+    }
+    while i + 4 <= d {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+        i += 4;
+    }
+    let mut ip = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+    while i < d {
+        ip += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    ip
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn dot_full_scalar(a: &[f32], b: &[f32], d: usize) -> f32 {
     let mut ip = 0.0f32;

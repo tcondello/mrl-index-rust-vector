@@ -172,45 +172,49 @@ impl OrthogonalRotation {
         }
         let mean_f32: Vec<f32> = mean.iter().map(|&v| v as f32).collect();
 
-        // 2. Accumulate centered covariance C = (1/N) X_c^T X_c via chunked sgemm + Rayon.
+        // 2. Accumulate centered covariance C = (1/N) X_c^T X_c via chunked sgemm + Rayon fold
+        //    (reuses per-worker scratch & f64 accumulator instead of allocating 4.7 MiB per chunk).
         const CHUNK_ROWS: usize = 2048;
         let cov_f64: Vec<f64> = sample
             .par_chunks(CHUNK_ROWS * dims)
-            .map(|chunk| {
-                let m = chunk.len() / dims;
-                let mut centered = vec![0.0f32; m * dims];
-                for r in 0..m {
-                    let src = &chunk[r * dims..(r + 1) * dims];
-                    let dst = &mut centered[r * dims..(r + 1) * dims];
-                    for d in 0..dims {
-                        dst[d] = src[d] - mean_f32[d];
+            .fold(
+                || (Vec::<f32>::new(), vec![0.0f32; dims * dims], vec![0.0f64; dims * dims]),
+                |(mut centered, mut local_cov, mut acc), chunk| {
+                    let m = chunk.len() / dims;
+                    centered.resize(m * dims, 0.0);
+                    for r in 0..m {
+                        let src = &chunk[r * dims..(r + 1) * dims];
+                        let dst = &mut centered[r * dims..(r + 1) * dims];
+                        for d in 0..dims {
+                            dst[d] = src[d] - mean_f32[d];
+                        }
                     }
-                }
-                // local_cov[dims × dims] = centered^T[dims × m] · centered[m × dims]
-                let mut local_cov = vec![0.0f32; dims * dims];
-                unsafe {
-                    matrixmultiply::sgemm(
-                        dims,
-                        m,
-                        dims,
-                        1.0,
-                        centered.as_ptr(),
-                        1,
-                        dims as isize,
-                        centered.as_ptr(),
-                        dims as isize,
-                        1,
-                        0.0,
-                        local_cov.as_mut_ptr(),
-                        dims as isize,
-                        1,
-                    );
-                }
-                local_cov
-                    .into_iter()
-                    .map(|v| v as f64)
-                    .collect::<Vec<f64>>()
-            })
+                    // local_cov[dims × dims] = centered^T[dims × m] · centered[m × dims]
+                    unsafe {
+                        matrixmultiply::sgemm(
+                            dims,
+                            m,
+                            dims,
+                            1.0,
+                            centered.as_ptr(),
+                            1,
+                            dims as isize,
+                            centered.as_ptr(),
+                            dims as isize,
+                            1,
+                            0.0,
+                            local_cov.as_mut_ptr(),
+                            dims as isize,
+                            1,
+                        );
+                    }
+                    for (a, &v) in acc.iter_mut().zip(local_cov.iter()) {
+                        *a += v as f64;
+                    }
+                    (centered, local_cov, acc)
+                },
+            )
+            .map(|(_, _, acc)| acc)
             .reduce(
                 || vec![0.0f64; dims * dims],
                 |mut acc, part| {
@@ -442,8 +446,83 @@ impl OrthogonalRotation {
                 self.rotate_query_into_neon(q, out);
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                // SAFETY: runtime-detected AVX2 + FMA; slice bounds checked above.
+                unsafe {
+                    self.rotate_query_into_avx2(q, out);
+                }
+                return;
+            }
+            self.rotate_query_into_scalar(q, out);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         self.rotate_query_into_scalar(q, out);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn rotate_query_into_avx2(&self, q: &[f32], out: &mut [f32]) {
+        use std::arch::x86_64::*;
+
+        #[inline(always)]
+        unsafe fn hsum256_ps(v: __m256) -> f32 {
+            let hi = _mm256_extractf128_ps::<1>(v);
+            let lo = _mm256_castps256_ps128(v);
+            let s4 = _mm_add_ps(lo, hi);
+            let shuf = _mm_movehdup_ps(s4);
+            let s2 = _mm_add_ps(s4, shuf);
+            _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(shuf, s2)))
+        }
+
+        let cols = self.cols;
+        let q_ptr = q.as_ptr();
+        let data_ptr = self.data.as_ptr();
+        let r_blocks = self.rows / 4;
+        let c8 = cols / 8;
+        for rb in 0..r_blocks {
+            let r0 = rb * 4;
+            let p0 = data_ptr.add(r0 * cols);
+            let p1 = data_ptr.add((r0 + 1) * cols);
+            let p2 = data_ptr.add((r0 + 2) * cols);
+            let p3 = data_ptr.add((r0 + 3) * cols);
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            for c in 0..c8 {
+                let j = c * 8;
+                let qv = _mm256_loadu_ps(q_ptr.add(j));
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(j)), qv, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(j)), qv, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(j)), qv, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(j)), qv, a3);
+            }
+            let mut s0 = hsum256_ps(a0);
+            let mut s1 = hsum256_ps(a1);
+            let mut s2 = hsum256_ps(a2);
+            let mut s3 = hsum256_ps(a3);
+            for j in (c8 * 8)..cols {
+                let qv = *q_ptr.add(j);
+                s0 += *p0.add(j) * qv;
+                s1 += *p1.add(j) * qv;
+                s2 += *p2.add(j) * qv;
+                s3 += *p3.add(j) * qv;
+            }
+            out[r0] = s0;
+            out[r0 + 1] = s1;
+            out[r0 + 2] = s2;
+            out[r0 + 3] = s3;
+        }
+        for (r, dst) in out.iter_mut().enumerate().skip(r_blocks * 4) {
+            let row = &self.data[r * cols..(r + 1) * cols];
+            let mut sum = 0.0f32;
+            for j in 0..cols {
+                sum += row[j] * q[j];
+            }
+            *dst = sum;
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
