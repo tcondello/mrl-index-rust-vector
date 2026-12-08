@@ -3,7 +3,7 @@
 Mode A (model-level, general-purpose) Sequential MRL (SMEC) Adaptor at PaxBlock64
 exact byte boundaries {64, 192, 768}.
 
-Trains SmecPaxAdaptor (~2.16M params) on frozen 768-d embeddings in 3 sequential stages:
+Trains SmecPaxAdaptor (~0.59M params, exact O(768)) on frozen 768-d embeddings in 3 sequential stages:
   Stage 1 (Epochs 1..3):   768 -> 192 similarity preservation + 192-d energy target (>= 80%)
   Stage 2 (Epochs 4..8):   192 -> 64  similarity preservation + 64-d  energy target (>= 45%)
   Stage 3 (Epochs 9..12):  QAT fine-tune (STE 4-bit on 0..64, STE 1-bit sign on 64..768)

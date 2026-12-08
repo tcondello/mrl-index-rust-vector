@@ -255,8 +255,16 @@ pub fn run_passage_zstd_bench_ex(
             .map_err(|e| e.to_string())?;
         t0.elapsed().as_secs_f64() * 1000.0
     } else {
-        eprintln!("reusing zstd store at {}", out_zstd_dir.display());
-        0.0
+        let train_ms = fs::read_to_string(out_zstd_dir.join("manifest.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<mrl_index::passage::PassageManifest>(&s).ok())
+            .and_then(|m| m.zstd_train_ms)
+            .unwrap_or(0.0);
+        eprintln!(
+            "reusing zstd store at {} (train_ms={train_ms:.2})",
+            out_zstd_dir.display()
+        );
+        train_ms
     };
 
     let raw = PassageStore::open(out_raw_dir).map_err(|e| e.to_string())?;
@@ -382,7 +390,16 @@ pub fn run_passage_fsst_bench_ex(
             .map_err(|e| e.to_string())?;
         t0.elapsed().as_secs_f64() * 1000.0
     } else {
-        0.0
+        let train_ms = fs::read_to_string(out_zstd_dir.join("manifest.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<mrl_index::passage::PassageManifest>(&s).ok())
+            .and_then(|m| m.zstd_train_ms)
+            .unwrap_or(0.0);
+        eprintln!(
+            "reusing zstd store at {} (train_ms={train_ms:.2})",
+            out_zstd_dir.display()
+        );
+        train_ms
     };
 
     let fsst_train_ms = if !out_fsst_dir.join("passages.bin").exists()
@@ -456,7 +473,9 @@ pub fn run_passage_fsst_bench_ex(
 
     let mut notes = Vec::new();
     let gate_parity = f_pok == f_pn;
-    let gate_ratio = f_cell.compression_ratio >= 1.8 && f_cell.passages_bin_mb <= 195.0;
+    // Scale the absolute MB budget proportionally to the corpus size (195 MB @ 1M passages).
+    let max_fsst_mb = 195.0 * (n as f64 / 1_000_000.0).max(0.01);
+    let gate_ratio = f_cell.compression_ratio >= 1.8 && f_cell.passages_bin_mb <= max_fsst_mb;
     let gate_lat = f_cell.fetch_128_p99_ms <= 0.60;
     let gate_train = fsst_train_ms < 100.0;
     if !gate_parity {
@@ -464,8 +483,8 @@ pub fn run_passage_fsst_bench_ex(
     }
     if !gate_ratio {
         notes.push(format!(
-            "FSST ratio {:.3}× / {:.1} MB (need ≥1.8× and ≤195 MB)",
-            f_cell.compression_ratio, f_cell.passages_bin_mb
+            "FSST ratio {:.3}× / {:.1} MB (need ≥1.8× and ≤{:.1} MB)",
+            f_cell.compression_ratio, f_cell.passages_bin_mb, max_fsst_mb
         ));
     }
     if !gate_lat {

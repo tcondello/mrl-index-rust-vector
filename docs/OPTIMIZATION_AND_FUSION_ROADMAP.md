@@ -1,3 +1,5 @@
+> **Archival Status (Historical Roadmap):** This document captures early v3.5 kernel-fusion and zero-vector design ideas. Current production builds use `PaxBlock64` v2 (`64 B/vec`) + mandatory `OrthogonalRotation` SVD (`rotation.f32`) + auto-rank `Int8` `ParallelPread` Stage-2 + `FSST` passages; see [`README.md`](../README.md) and [`AGENTS.md`](../AGENTS.md).
+
 # Optimization Roadmap, Apple Silicon Kernel Fusion & System Identity
 
 ## 1. What Is This System, and What Should It Be Named?

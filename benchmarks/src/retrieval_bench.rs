@@ -242,17 +242,25 @@ impl RetrievalBenchData {
 
 fn read_f32_matrix(path: &Path, rows: usize, dims: usize) -> Result<Vec<f32>, CorpusError> {
     let expected = rows * dims * 4;
-    let mut buf = Vec::new();
-    File::open(path)?.read_to_end(&mut buf)?;
-    if buf.len() != expected {
+    let actual_len = std::fs::metadata(path)?.len() as usize;
+    if actual_len != expected {
         return Err(CorpusError::CorruptSize {
             expected,
-            got: buf.len(),
+            got: actual_len,
         });
     }
     let mut out = vec![0.0f32; rows * dims];
-    for (i, chunk) in buf.as_chunks::<4>().0.iter().enumerate() {
-        out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    #[cfg(target_endian = "little")]
+    {
+        File::open(path)?.read_exact(bytemuck::cast_slice_mut(&mut out))?;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = vec![0u8; expected];
+        File::open(path)?.read_exact(&mut buf)?;
+        for (i, chunk) in buf.as_chunks::<4>().0.iter().enumerate() {
+            out[i] = f32::from_le_bytes(*chunk);
+        }
     }
     Ok(out)
 }
@@ -415,6 +423,9 @@ pub struct RetrievalBenchReport {
     pub stage2_bits: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage2_bytes_per_vec: Option<usize>,
+    /// Outer end-to-end wall-clock query latency (plan + centroid + scan + remap + stage2), ms/q.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_total_ms: Option<f64>,
     /// Mean vectors in probed IVF clusters per query (cluster-balance proxy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_vecs_scanned: Option<f64>,
@@ -442,7 +453,11 @@ pub struct RetrievalBenchParams {
     pub stage2_rerank: bool,
     pub stage2_top_k: usize,
     pub stage2_bits: u8,
+    pub stage2_dims: Option<usize>,
     pub stage2_io_mode: mrl_index::config::Stage2IoMode,
+    /// When `stage2_rerank` is true, whether to run an additional exact fp32 rerank after Stage-2
+    /// (default `false` so Stage-2 recall is reported directly without overwriting it).
+    pub exact_rerank_after_stage2: bool,
 }
 
 impl Default for RetrievalBenchParams {
@@ -459,8 +474,10 @@ impl Default for RetrievalBenchParams {
             ivf_cluster_dims: None,
             stage2_rerank: false,
             stage2_top_k: 128,
-            stage2_bits: 4,
-            stage2_io_mode: mrl_index::config::Stage2IoMode::Auto,
+            stage2_bits: 8,
+            stage2_dims: None,
+            stage2_io_mode: mrl_index::config::Stage2IoMode::ParallelPread,
+            exact_rerank_after_stage2: false,
         }
     }
 }
@@ -552,7 +569,7 @@ pub fn run_retrieval_bench_params_ex(
         }
         if let Some(ref fit) = eden_fit {
             if let Ok(s) = serde_json::to_string(fit) {
-                let _ = std::fs::write(dir.join("eden_fit.json"), s);
+                let _ = std::fs::write(dir.join("eden_prefix.json"), s);
             }
         }
         data.corpus_embeddings.advise_random();
@@ -573,14 +590,18 @@ pub fn run_retrieval_bench_params_ex(
                 );
                 let fit = match prefix_codec {
                     PrefixCodec::EdenProd => {
-                        let eden_path = dir.join("eden_fit.json");
+                        let eden_path = if dir.join("eden_prefix.json").exists() {
+                            dir.join("eden_prefix.json")
+                        } else {
+                            dir.join("eden_fit.json")
+                        };
                         match std::fs::read_to_string(&eden_path)
                             .ok()
                             .and_then(|s| serde_json::from_str::<EdenFit>(&s).ok())
                         {
                             Some(fit) => Some(fit),
                             None => {
-                                eprintln!("re-fitting EdenProd (no eden_fit.json cache) …");
+                                eprintln!("re-fitting EdenProd (no eden_prefix.json cache) …");
                                 Some(EdenFit::fit_prefix(
                                     (0..data.corpus_embeddings.rows())
                                         .map(|i| data.corpus_embeddings.row(i)),
@@ -639,9 +660,10 @@ pub fn run_retrieval_bench_params_ex(
         let bits = Stage2Bits::from_u8(params.stage2_bits).ok_or_else(|| {
             CorpusError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("stage2_bits must be 2 or 4, got {}", params.stage2_bits),
+                format!("stage2_bits must be 2, 4, or 8, got {}", params.stage2_bits),
             ))
         })?;
+        let target_s2_dims = params.stage2_dims.unwrap_or(dims).clamp(64.min(dims), dims);
         let path_buf = stage2_path
             .map(Path::to_path_buf)
             .or_else(|| ivf_index_dir.map(|d| d.join("stage2.bin")))
@@ -656,11 +678,16 @@ pub fn run_retrieval_bench_params_ex(
             params.stage2_io_mode,
             2 * 1024 * 1024 * 1024,
         ) {
-            Ok(s) if s.meta().n == n && s.meta().dims == dims && s.meta().bits == bits => {
+            Ok(s)
+                if s.meta().n == n
+                    && s.meta().dims == target_s2_dims
+                    && s.meta().bits == bits =>
+            {
                 eprintln!(
-                    "loaded Stage-2 from {} (n={}, bits={:?}, {} B/vec, io={:?})",
+                    "loaded Stage-2 from {} (n={}, dims={}, bits={:?}, {} B/vec, io={:?})",
                     path_buf.display(),
                     s.meta().n,
+                    s.meta().dims,
                     s.meta().bits,
                     s.bytes_per_vec(),
                     s.io_mode()
@@ -668,14 +695,19 @@ pub fn run_retrieval_bench_params_ex(
                 s
             }
             Ok(_) | Err(_) => {
-                eprintln!("building Stage-2 ({bits:?}) → {} …", path_buf.display());
+                eprintln!(
+                    "building Stage-2 ({bits:?}, {target_s2_dims}-d) → {} …",
+                    path_buf.display()
+                );
                 data.corpus_embeddings.advise_sequential();
                 let t0 = Instant::now();
-                let s = Stage2Store::build_from_f32(
+                let s = Stage2Store::build_from_f32_with_dims(
                     &path_buf,
                     |i| data.corpus_embeddings.row(i),
                     n,
                     dims,
+                    Some(target_s2_dims),
+                    mrl_index::stage2::Stage2QuantMode::Full4Bit,
                     bits,
                 )
                 .map_err(CorpusError::Io)?;
@@ -685,7 +717,12 @@ pub fn run_retrieval_bench_params_ex(
                     s.bytes_per_vec()
                 );
                 data.corpus_embeddings.advise_random();
-                s
+                Stage2Store::open_with_mode(
+                    &path_buf,
+                    params.stage2_io_mode,
+                    2 * 1024 * 1024 * 1024,
+                )
+                .map_err(CorpusError::Io)?
             }
         };
         Some(store)
@@ -796,6 +833,7 @@ pub fn run_retrieval_sweep_ex(
                     stage2_top_k: 128,
                     stage2_bits: 4,
                     stage2_io_mode: mrl_index::config::Stage2IoMode::Auto,
+                    ..RetrievalBenchParams::default()
                 };
                 let report = eval_retrieval_on_blocks(EvalRetrievalArgs {
                     label: &label,
@@ -875,6 +913,8 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
         stage2_rerank: params.stage2_rerank && stage2.is_some(),
         stage2_top_k: params.stage2_top_k,
         stage2_bits: params.stage2_bits,
+        stage2_dims: params.stage2_dims,
+        stage2_io_mode: params.stage2_io_mode,
         ..EngineConfig::default()
     };
 
@@ -887,6 +927,7 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
     let mut qrels_n = 0usize;
     let mut scan_ms_sum = 0.0;
     let mut plan_ms_sum = 0.0;
+    let mut total_ms_sum = 0.0;
     let mut exact_rerank_ms_sum = 0.0;
     let mut centroid_ms_sum = 0.0;
     let mut stage2_ms_sum = 0.0;
@@ -906,12 +947,12 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
         let truth100: HashSet<usize> = data.neighbors[qi].iter().take(100).copied().collect();
         let truth256: HashSet<usize> = data.neighbors[qi].iter().take(256).copied().collect();
 
+        let t_total = Instant::now();
         let t_plan = Instant::now();
         let plan = pipe.build_plan(q);
         let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
         plan_ms_sum += plan_ms;
 
-        let t_scan = Instant::now();
         let hits = if let (Some(ivf_idx), Some(nprobe)) = (ivf, params.ivf_nprobe) {
             let (clusters, centroid_ms) = ivf_idx.select_clusters_timed(q, nprobe);
             centroid_ms_sum += centroid_ms;
@@ -927,16 +968,30 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
                 let v: u64 = clusters.iter().map(|&c| counts[c] as u64).sum();
                 vecs_scanned_sum += v as f64;
             }
-            scan_ivf_blocks_with_clusters(blocks, &plan, &cfg, ivf_idx, &clusters)
+            let t_scan = Instant::now();
+            let h = scan_ivf_blocks_with_clusters(blocks, &plan, &cfg, ivf_idx, &clusters);
+            scan_ms_sum += t_scan.elapsed().as_secs_f64() * 1000.0;
+            h
         } else if params.collect_scan_stats {
             blocks_probed_sum += blocks.len() as f64;
-            mrl_index::scan::scan_blocks_stats(blocks, &plan, &cfg, None, None, Some(&mut scan_stats))
+            let t_scan = Instant::now();
+            let h = mrl_index::scan::scan_blocks_stats(
+                blocks,
+                &plan,
+                &cfg,
+                None,
+                None,
+                Some(&mut scan_stats),
+            );
+            scan_ms_sum += t_scan.elapsed().as_secs_f64() * 1000.0;
+            h
         } else {
             blocks_probed_sum += blocks.len() as f64;
-            mrl_index::scan::scan_blocks(blocks, &plan, &cfg, None, None)
+            let t_scan = Instant::now();
+            let h = mrl_index::scan::scan_blocks(blocks, &plan, &cfg, None, None);
+            scan_ms_sum += t_scan.elapsed().as_secs_f64() * 1000.0;
+            h
         };
-        let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
-        scan_ms_sum += scan_ms;
         let mut ids = if let Some(ivf_idx) = ivf {
             ivf_idx.remap_hits(&hits)
         } else {
@@ -952,11 +1007,16 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
             stage2_ms_sum += t_s2.elapsed().as_secs_f64() * 1000.0;
             ids = top.into_iter().map(|(i, _)| i).collect();
         }
+        total_ms_sum += t_total.elapsed().as_secs_f64() * 1000.0;
 
-        let t_rr = Instant::now();
-        let reranked = QueryPipeline::rerank_exact_rows(q, &ids, |i| data.corpus_vector(i));
-        exact_rerank_ms_sum += t_rr.elapsed().as_secs_f64() * 1000.0;
-        let rerank_ids: Vec<usize> = reranked.into_iter().map(|(i, _)| i).collect();
+        let rerank_ids: Vec<usize> = if stage2.is_none() || params.exact_rerank_after_stage2 {
+            let t_rr = Instant::now();
+            let reranked = QueryPipeline::rerank_exact_rows(q, &ids, |i| data.corpus_vector(i));
+            exact_rerank_ms_sum += t_rr.elapsed().as_secs_f64() * 1000.0;
+            reranked.into_iter().map(|(i, _)| i).collect()
+        } else {
+            ids
+        };
 
         rerank10 += recall_at_k(&truth10, &rerank_ids, 10);
         rerank100 += recall_at_k(&truth100, &rerank_ids, 100);
@@ -1018,6 +1078,7 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
         mvecs_per_sec: mvecs,
         encode_ms,
         mean_plan_ms: Some(plan_ms_sum / n_queries as f64),
+        mean_total_ms: Some(total_ms_sum / n_queries as f64),
         mean_exact_rerank_ms: Some(exact_rerank_ms_sum / n_queries as f64),
         keep_prefix,
         keep_s1,

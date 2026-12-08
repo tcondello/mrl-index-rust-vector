@@ -25,6 +25,10 @@ path = "src/bin/stage2_iouring_bench.rs"
 name = "stage2_aligned_microbench"
 path = "src/bin/stage2_aligned_microbench.rs"
 
+[features]
+default = []
+ablation = ["mrl_index/ablation"]
+
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }

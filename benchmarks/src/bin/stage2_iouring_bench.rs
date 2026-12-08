@@ -112,15 +112,22 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn load_eval_queries(index_dir: &Path, dims: usize) -> (Vec<Vec<f32>>, Vec<Vec<usize>>) {
     let eval_dir = index_dir.join("eval");
-    let raw =
-        fs::read(eval_dir.join("query_embeddings.bin")).expect("read eval/query_embeddings.bin");
+    let q_path = eval_dir.join("query_embeddings.bin");
+    let nb_path = eval_dir.join("neighbors.jsonl");
+    if !q_path.is_file() || !nb_path.is_file() {
+        eprintln!(
+            "[warn] eval/query_embeddings.bin or eval/neighbors.jsonl missing under {}; skipping recall eval",
+            index_dir.display()
+        );
+        return (Vec::new(), Vec::new());
+    }
+    let raw = fs::read(&q_path).expect("read eval/query_embeddings.bin");
     let floats: &[f32] = bytemuck::cast_slice(&raw);
     let nq = floats.len() / dims;
     let queries: Vec<Vec<f32>> = (0..nq)
         .map(|i| floats[i * dims..(i + 1) * dims].to_vec())
         .collect();
-    let nb_txt =
-        fs::read_to_string(eval_dir.join("neighbors.jsonl")).expect("read eval/neighbors.jsonl");
+    let nb_txt = fs::read_to_string(&nb_path).expect("read eval/neighbors.jsonl");
     let neighbors: Vec<Vec<usize>> = nb_txt
         .lines()
         .filter(|l| !l.trim().is_empty())

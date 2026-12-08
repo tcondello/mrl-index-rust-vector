@@ -26,8 +26,11 @@ DIMS = 768
 
 
 def rss_mb() -> float:
-    # Linux: ru_maxrss is KiB
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # macOS reports ru_maxrss in bytes; Linux reports KiB.
+    if sys.platform == "darwin":
+        return raw / (1024.0 * 1024.0)
+    return raw / 1024.0
 
 
 def hardware_specs() -> dict[str, Any]:
@@ -215,7 +218,7 @@ def run_kannolo_1m(
         idx.save(str(path))
         build_s = time.perf_counter() - t0
     else:
-        build_s = float("nan")
+        build_s = None
     disk_mib = path.stat().st_size / (1024 * 1024)
     # Clean-ish query RSS delta after load
     rss_after = rss_mb()
@@ -515,13 +518,19 @@ def main() -> None:
     args = ap.parse_args()
     with_rerank = args.with_rerank and not args.no_rerank
 
+    import importlib.metadata
     import kannolo
+
+    try:
+        kannolo_ver = importlib.metadata.version("kannolo")
+    except Exception:
+        kannolo_ver = getattr(kannolo, "__version__", "unknown")
 
     hw = hardware_specs()
     meta = {
         **hw,
         "git_sha": git_sha(args.repo),
-        "kannolo_version": "0.19.0 (sdist native)",
+        "kannolo_version": kannolo_ver,
         "kannolo_features": sorted(kannolo.compiled_features()),
         "kannolo_file": kannolo.__file__,
         "self_hit": False,
@@ -588,7 +597,7 @@ def main() -> None:
         "faiss_61m": faiss_61m,
     }
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(payload, indent=2) + "\n")
+    args.out_json.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
     write_report(
         args.out_md,
         meta=meta,

@@ -360,6 +360,8 @@ fn compute_local_gt(
     if let Some(p) = out_path.parent() {
         fs::create_dir_all(p)?;
     }
+    // Headerless raw little-endian u32 matrix (`nq * GT_K * 4` bytes; distinct from FAISS `.ibin`
+    // which prepends an 8-byte `(n, k)` header).
     let mut out_bytes = Vec::with_capacity(nq * GT_K * 4);
     for heap in heaps {
         let mut items: Vec<MinHeapItem> = heap.into_vec();

@@ -1,3 +1,5 @@
+> **Archival Status (Historical Design Doc):** This document captures the original v3.5 architectural design exploration (pre-`PaxBlock64` v2, pre-`Int8` Stage-2, and pre-`FSST`). For the current locked production stack, on-disk layouts, and verified defaults, see [`README.md`](../README.md) and [`AGENTS.md`](../AGENTS.md).
+
 # Local Gemma Embedding 2 Integration on Apple Silicon for `mrl-index`
 ## Architectural Research, Pipeline Fusion, and System Design Report
 

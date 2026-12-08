@@ -1,9 +1,9 @@
 //! USearchWiki 61.55M o-means / e-means end-to-end harness (build + bench + TTFQ).
 //!
 //! ```text
-//! cargo run --release --example omeans_usearchwiki_e2e -- --build
-//! cargo run --release --example omeans_usearchwiki_e2e -- --bench
-//! cargo run --release --example omeans_usearchwiki_e2e -- --ttfq
+//! cargo run --release --manifest-path benchmarks/Cargo.toml --bin omeans_usearchwiki_e2e -- --build
+//! cargo run --release --manifest-path benchmarks/Cargo.toml --bin omeans_usearchwiki_e2e -- --bench
+//! cargo run --release --manifest-path benchmarks/Cargo.toml --bin omeans_usearchwiki_e2e -- --ttfq
 //! ```
 
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ fn main() -> anyhow::Result<()> {
     let mut resume_corpus = false;
     let mut force_nlist: Option<usize> = None;
     let mut ttfq_trials = 50usize;
-    let mut stage2_mode = Stage2BenchMode::Full4Bit;
+    let mut stage2_mode = Stage2BenchMode::Int8;
     let mut report_out: Option<PathBuf> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -193,9 +193,12 @@ fn print_help() {
         r#"omeans_usearchwiki_e2e — USearchWiki o-means e2e harness
 
   --build              Stream/download shards, e-means fit, o-means assign, pack
+  --encode-stage2-int8 Encode Stage-2 affine Int8 store (`stage2_int8.bin`) from corpus.f16
   --bench              Warm/cold query cells (np64/sl1024, np64/sl2048, np128/sl1024, cold pread)
   --ttfq               LiveIvf insert+query latency ({DEFAULT_INDEX_DIR}, 50 trials default)
 
+  --stage2-mode MODE   int8 (default) | full_4bit | fp16
+  --report-out PATH    override output JSON report path (default <index-dir>/bench_report.json)
   --data-dir PATH      default {DEFAULT_DATA_DIR}
   --index-dir PATH     default {DEFAULT_INDEX_DIR}
   --legacy-queries-dir PATH   copy queries from full build (default {DEFAULT_LEGACY_QUERIES})

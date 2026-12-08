@@ -104,11 +104,11 @@ cargo build --release --features cli
 
 ## Canonical Benchmarks
 
-All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated, symmetric `self_id` filtering), clean-process Query RAM (`RSS_after_load_and_warmup - RSS_before_load`), and strictly separated hardware tables.
+All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated; `self_hit_filtered = false` for held-out queries in Tables 1 & 4, `self_hit_filtered = true` for in-corpus queries in Tables 2–3), clean-process Query RAM (`RSS_after_load_and_warmup - RSS_before_load`), and strictly separated hardware tables. Note: large cloud VM runs (Tables 2 & 4b, `kANNolo` Xeon note, and the `Q = 6,980` full MS MARCO `Q_init` rows in Table 1) were recorded on external hardware and their raw artifacts are excluded from git per `AGENTS.md` §3.
 
 ### Table 1 — 1M MS MARCO End-to-End (Vector Search + Full UTF-8 Text Return)
 
-> **Hardware:** Apple M3 Pro (`12` vCPUs, ARM64 NEON, `36.0 GiB` RAM, macOS) · **Dataset:** `BeIR/msmarco` (`google/embeddinggemma-2`, `N = 1,000,000`, `d = 768`, `Q = 1,000`, `nlist = 1024`, `nprobe = 128`) · **Text Parity:** **100% byte-exact (`10,000 / 10,000` top-10 passages)**.
+> **Hardware:** Apple M3 Pro (`12` vCPUs, ARM64 NEON, `36.0 GiB` RAM, macOS) · **Dataset:** `BeIR/msmarco` (`google/embeddinggemma-2`, `N = 1,000,000`, `d = 768`, `Q = 1,000` for FAISS & raw 768-d baseline; `Q = 6,980` full dev set for `Q_init + Int8 512-d` rows; `nlist = 1024`, `nprobe = 128`, `self_hit_filtered = false`) · **Text Parity:** **100% byte-exact (`10,000 / 10,000` top-10 passages)**. `Text Fetch (ms)` and `Query RAM` are measured at `12T`.
 
 | System | Config (Vector + Text Store) | `R@10` | `R@100` | `1T` E2E (ms) | `12T` E2E (ms) | `12T` QPS | Text Fetch (ms) | Query RAM (MiB) | Disk (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -186,20 +186,32 @@ All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated, sym
 
 ## On-Disk Layout
 
+### `LiveIvfIndex` / Python `MrlIndex` (Production IVF + Stage-2 Stack)
+
 | Path | Role |
 | :--- | :--- |
-| `manifest.json` | Config + segment bookkeeping |
+| `config.json` | Persisted `EngineConfig` (`MrlIndex.build` / `MrlIndex.open`) |
 | `rotation.f32` / `rotation.json` | Mandatory orthogonal SVD matrix `Q ∈ O(d)` + auto-rank `recommended_stage2_dims` |
 | `eden_prefix.json` | EDEN-prod prefix mean / seed / bit-depth |
 | `blocks.bin` / `ivf.json` | Contiguous 4 KiB `PaxBlock64` v2 slabs (`64 B/vec`) + IVF / o-means centroids |
 | `stage2.bin` | Auto-rank `Int8` Stage-2 codes (`516 B/vec` @ 512-d, `772 B/vec` @ 768-d) |
-| `passages.bin` / `.idx` | Native `FSST`-compressed UTF-8 passages + O(1) offset table |
+| `delta/delta.wal` | Append-only WAL for `<10 ms` TTFQ live inserts and durable tombstones |
+| `passages/` (`passages.bin`, `.idx`, `fsst.table`, `manifest.json`) | Native `FSST`-compressed UTF-8 passages + O(1) offset table (when texts are stored) |
+
+### Flat `IndexEngine` (`mrl-index` CLI / Unified Gemma-2 Text Rerank)
+
+| Path | Role |
+| :--- | :--- |
+| `manifest.json` | `EngineConfig`, segment bookkeeping, and preserved `PassageManifest` codec metadata |
+| `eden_prefix.json` | EDEN-prod prefix mean / seed / bit-depth |
+| `segments/000001.pax` | Flat 4 KiB `PaxBlock64` v2 macro-block slab |
+| `passages.bin` / `passages.idx` | Length-prefixed passages + optional `u16`/`u32` token spans |
 
 ---
 
 ## Explicit Overrides & Ablations
 
-Production builds (`default = []`) lock the opinionated stack above. Explicit overrides remain available on `EngineConfig` (`Stage2QuantMode::Residual4Bit`/`Full4Bit`/`Fp16`, `Stage2IoMode::Mmap`/`MmapPrefault`/`Auto`, `PassageCompression::ZstdDict`/`None`). Research ablations (`MidCodec::EdenB1`, `StrataDepth::L0Only`, and unrotated identity bypasses) require `--features ablation`.
+Production builds (`default = []`) lock the opinionated stack above. Explicit overrides remain available on `EngineConfig` (`Stage2QuantMode::Full4Bit`/`Residual4Bit`/`Residual2Bit`, `Stage2Bits::Bit2`/`Bit4`/`Bit8`, `Stage2IoMode::Mmap`/`MmapPrefault`/`IoUring`/`Auto`, `PassageCompression::ZstdDict`/`None`), alongside `Stage2Fp16Store` for raw-`f16` `ParallelPread` reranking and `LiveIvfIndex::query_vector_lookahead` for two-wave Linux `io_uring` overlap. Research ablations (`MidCodec::EdenB1`, `StrataDepth::L0Only`, and unrotated identity bypasses) require `--features ablation`.
 
 ## Docs
 
