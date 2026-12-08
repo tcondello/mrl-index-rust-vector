@@ -367,8 +367,7 @@ impl IndexEngine {
                 )?;
                 ids.push(id);
 
-                let pending =
-                    PendingVector::new(id, embedding.to_vec(), *ts, src, text.clone());
+                let pending = PendingVector::new(id, embedding.to_vec(), *ts, src, text.clone());
                 let maybe_block = {
                     let fit = self.eden_fit.get_mut();
                     if let Some(f) = fit.as_mut() {
@@ -511,11 +510,8 @@ impl IndexEngine {
                 .as_ref()
                 .expect("unified_embedder attached")
                 .embed_packed(packed_tail);
-            for (((text, ts, _), (id, src)), embedding) in
-                tail.iter().zip(tail_ids).zip(embeds)
-            {
-                let pending =
-                    PendingVector::new(id, embedding.to_vec(), *ts, src, text.clone());
+            for (((text, ts, _), (id, src)), embedding) in tail.iter().zip(tail_ids).zip(embeds) {
+                let pending = PendingVector::new(id, embedding.to_vec(), *ts, src, text.clone());
                 let maybe_block = {
                     let fit = self.eden_fit.get_mut();
                     if let Some(f) = fit.as_mut() {

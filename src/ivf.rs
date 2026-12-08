@@ -935,7 +935,12 @@ pub fn assign_centroids_omeans_batch(
     (0..bsz)
         .into_par_iter()
         .map_init(
-            || (Vec::<(f32, usize)>::with_capacity(n_coarse), Vec::<(f32, usize)>::with_capacity(fine_cap)),
+            || {
+                (
+                    Vec::<(f32, usize)>::with_capacity(n_coarse),
+                    Vec::<(f32, usize)>::with_capacity(fine_cap),
+                )
+            },
             |(cells, fine), i| {
                 cells.clear();
                 let cs_row = &cell_scores[i * n_coarse..(i + 1) * n_coarse];

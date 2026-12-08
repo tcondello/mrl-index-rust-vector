@@ -178,7 +178,13 @@ impl OrthogonalRotation {
         let cov_f64: Vec<f64> = sample
             .par_chunks(CHUNK_ROWS * dims)
             .fold(
-                || (Vec::<f32>::new(), vec![0.0f32; dims * dims], vec![0.0f64; dims * dims]),
+                || {
+                    (
+                        Vec::<f32>::new(),
+                        vec![0.0f32; dims * dims],
+                        vec![0.0f64; dims * dims],
+                    )
+                },
                 |(mut centered, mut local_cov, mut acc), chunk| {
                     let m = chunk.len() / dims;
                     centered.resize(m * dims, 0.0);

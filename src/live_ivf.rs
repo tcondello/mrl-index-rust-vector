@@ -250,11 +250,8 @@ impl LiveIvfIndex {
         let d = self.dims;
         let mut ids = Vec::with_capacity(n);
         for i in 0..n {
-            let id = self.insert_rotated_single(
-                &rotated[i * d..(i + 1) * d],
-                timestamp,
-                source_mask,
-            )?;
+            let id =
+                self.insert_rotated_single(&rotated[i * d..(i + 1) * d], timestamp, source_mask)?;
             ids.push(id);
         }
         Ok(ids)
@@ -317,12 +314,8 @@ impl LiveIvfIndex {
         nprobe: usize,
         shortlist_cand: usize,
     ) -> Result<QueryVectorResult, LiveIvfError> {
-        let res = self.query_vector_scored(
-            query,
-            nprobe,
-            shortlist_cand,
-            self.config.stage2_top_k,
-        )?;
+        let res =
+            self.query_vector_scored(query, nprobe, shortlist_cand, self.config.stage2_top_k)?;
         Ok(QueryVectorResult {
             ids: res.hits.into_iter().map(|(id, _)| id).collect(),
             scan_ms: res.scan_ms,
@@ -420,10 +413,7 @@ impl LiveIvfIndex {
                 );
                 for h in open_sl.into_sorted() {
                     shortlist.push(ScoredHit {
-                        id: crate::block::VectorId::new(
-                            delta_base + sealed_count,
-                            h.id.slot,
-                        ),
+                        id: crate::block::VectorId::new(delta_base + sealed_count, h.id.slot),
                         score: h.score,
                         prefix_ip: h.prefix_ip,
                     });

@@ -855,7 +855,7 @@ impl PassageStore {
                 // One Zstd frame per passage: token_len = compressed length.
                 let clen = entry.token_len as usize;
                 let compressed = self.read_range(entry.file_offset, clen)?;
-                let plain = match zstd_dec.as_deref_mut() {
+                let plain = match zstd_dec {
                     Some(dec) => {
                         ZstdCodec::decompress_with(dec, &compressed, entry.text_len as usize)?
                     }
@@ -1172,15 +1172,10 @@ impl PassageStore {
                 .par_iter()
                 .enumerate()
                 .map_init(
-                    || {
-                        self.zstd
-                            .as_ref()
-                            .and_then(|z| z.new_decompressor().ok())
-                    },
+                    || self.zstd.as_ref().and_then(|z| z.new_decompressor().ok()),
                     |zstd_dec, (orig_idx, &id)| {
                         let entry = self.entry(id)?;
-                        let text =
-                            self.decode_text_entry_with_zstd(entry, zstd_dec.as_mut())?;
+                        let text = self.decode_text_entry_with_zstd(entry, zstd_dec.as_mut())?;
                         Ok((orig_idx, id, text))
                     },
                 )

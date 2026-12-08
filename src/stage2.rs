@@ -606,11 +606,23 @@ impl Stage2Store {
             }
             (Stage2QuantMode::Full4Bit, Stage2Bits::Bit4) => {
                 let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-                score_bit4_with_qsum(q_eff, &bytes[2..], scale, Stage2Bits::Bit4.half_levels(), qsum)
+                score_bit4_with_qsum(
+                    q_eff,
+                    &bytes[2..],
+                    scale,
+                    Stage2Bits::Bit4.half_levels(),
+                    qsum,
+                )
             }
             (Stage2QuantMode::Full4Bit, Stage2Bits::Bit2) => {
                 let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-                score_bit2_with_qsum(q_eff, &bytes[2..], scale, Stage2Bits::Bit2.half_levels(), qsum)
+                score_bit2_with_qsum(
+                    q_eff,
+                    &bytes[2..],
+                    scale,
+                    Stage2Bits::Bit2.half_levels(),
+                    qsum,
+                )
             }
             (Stage2QuantMode::Residual4Bit, Stage2Bits::Bit8)
             | (Stage2QuantMode::Residual2Bit, Stage2Bits::Bit8) => {
@@ -1283,7 +1295,10 @@ fn score_mmap_monomorphic(
                 let bytes = &mmap[start..start + bpv];
                 let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
                 let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
-                (id, score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum))
+                (
+                    id,
+                    score_bit8_with_qsum(q_eff, &bytes[4..], min_val, scale, qsum),
+                )
             })
             .collect(),
         (Stage2QuantMode::Full4Bit, Stage2Bits::Bit4) => {
@@ -1295,7 +1310,10 @@ fn score_mmap_monomorphic(
                     let start = STAGE2_HEADER_BYTES + id * bpv;
                     let bytes = &mmap[start..start + bpv];
                     let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-                    (id, score_bit4_with_qsum(q_eff, &bytes[2..], scale, half, qsum))
+                    (
+                        id,
+                        score_bit4_with_qsum(q_eff, &bytes[2..], scale, half, qsum),
+                    )
                 })
                 .collect()
         }
@@ -1308,7 +1326,10 @@ fn score_mmap_monomorphic(
                     let start = STAGE2_HEADER_BYTES + id * bpv;
                     let bytes = &mmap[start..start + bpv];
                     let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-                    (id, score_bit2_with_qsum(q_eff, &bytes[2..], scale, half, qsum))
+                    (
+                        id,
+                        score_bit2_with_qsum(q_eff, &bytes[2..], scale, half, qsum),
+                    )
                 })
                 .collect()
         }
@@ -1383,7 +1404,10 @@ fn score_pread_monomorphic(
                         .expect("stage2 parallel pread");
                     let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
                     let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
-                    (id, score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum))
+                    (
+                        id,
+                        score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum),
+                    )
                 },
             )
             .collect(),
@@ -1397,7 +1421,10 @@ fn score_pread_monomorphic(
                         file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
                             .expect("stage2 parallel pread");
                         let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
-                        (id, score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum))
+                        (
+                            id,
+                            score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum),
+                        )
                     },
                 )
                 .collect()
@@ -1412,7 +1439,10 @@ fn score_pread_monomorphic(
                         file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
                             .expect("stage2 parallel pread");
                         let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
-                        (id, score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum))
+                        (
+                            id,
+                            score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum),
+                        )
                     },
                 )
                 .collect()

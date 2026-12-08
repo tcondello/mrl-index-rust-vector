@@ -1670,96 +1670,97 @@ impl Gemma2Embedder {
             let k_ref: &[f32] = k;
             let v_ref: &[f32] = v;
 
-            let exec_seq_attn = |start: usize, end: usize, attn_out_seq: &mut [f32], scores: &mut Vec<f32>| {
-                let seq_len = end.saturating_sub(start);
-                if seq_len == 0 {
-                    return;
-                }
-                let q_seq = &q_ref[start * q_dim..end * q_dim];
-                let k_seq = &k_ref[start * kv_dim..end * kv_dim];
-                let v_seq = &v_ref[start * kv_dim..end * kv_dim];
-                scores.resize(seq_len * seq_len, 0.0);
-
-                for h in 0..n_heads {
-                    let kv_h = h / gqa_group;
-                    // S = attn_scale * Q_h * K_{kv_h}^T  ([seq_len, seq_len])
-                    gemm_strided_f32(
-                        true,
-                        seq_len,
-                        seq_len,
-                        hd,
-                        attn_scale,
-                        &q_seq[h * hd..],
-                        q_dim,
-                        &k_seq[kv_h * hd..],
-                        kv_dim,
-                        0.0,
-                        scores,
-                        seq_len,
-                    );
-
-                    for local_t in 0..seq_len {
-                        let row = &mut scores[local_t * seq_len..(local_t + 1) * seq_len];
-                        let (s_lo, s_hi) = if let Some(win) = sliding_win {
-                            (
-                                local_t.saturating_sub(win),
-                                (local_t + win + 1).min(seq_len),
-                            )
-                        } else {
-                            (0, seq_len)
-                        };
-                        if s_lo > 0 {
-                            row[..s_lo].fill(0.0);
-                        }
-                        if s_hi < seq_len {
-                            row[s_hi..].fill(0.0);
-                        }
-                        let active = &mut row[s_lo..s_hi];
-                        let mut max_score = f32::NEG_INFINITY;
-                        if let Some(cap) = softcap {
-                            let inv_cap = 1.0 / cap;
-                            for sc in active.iter_mut() {
-                                *sc = (*sc * inv_cap).tanh() * cap;
-                                if *sc > max_score {
-                                    max_score = *sc;
-                                }
-                            }
-                        } else {
-                            for &sc in active.iter() {
-                                if sc > max_score {
-                                    max_score = sc;
-                                }
-                            }
-                        }
-                        let mut exp_sum = 0.0f32;
-                        for sc in active.iter_mut() {
-                            let e = (*sc - max_score).exp();
-                            *sc = e;
-                            exp_sum += e;
-                        }
-                        let inv_sum = 1.0 / exp_sum.max(1e-12);
-                        for sc in active.iter_mut() {
-                            *sc *= inv_sum;
-                        }
+            let exec_seq_attn =
+                |start: usize, end: usize, attn_out_seq: &mut [f32], scores: &mut Vec<f32>| {
+                    let seq_len = end.saturating_sub(start);
+                    if seq_len == 0 {
+                        return;
                     }
+                    let q_seq = &q_ref[start * q_dim..end * q_dim];
+                    let k_seq = &k_ref[start * kv_dim..end * kv_dim];
+                    let v_seq = &v_ref[start * kv_dim..end * kv_dim];
+                    scores.resize(seq_len * seq_len, 0.0);
 
-                    // Out_h = S * V_{kv_h}  ([seq_len, hd], written at stride q_dim)
-                    gemm_strided_f32(
-                        false,
-                        seq_len,
-                        hd,
-                        seq_len,
-                        1.0,
-                        &scores,
-                        seq_len,
-                        &v_seq[kv_h * hd..],
-                        kv_dim,
-                        0.0,
-                        &mut attn_out_seq[h * hd..],
-                        q_dim,
-                    );
-                }
-            };
+                    for h in 0..n_heads {
+                        let kv_h = h / gqa_group;
+                        // S = attn_scale * Q_h * K_{kv_h}^T  ([seq_len, seq_len])
+                        gemm_strided_f32(
+                            true,
+                            seq_len,
+                            seq_len,
+                            hd,
+                            attn_scale,
+                            &q_seq[h * hd..],
+                            q_dim,
+                            &k_seq[kv_h * hd..],
+                            kv_dim,
+                            0.0,
+                            scores,
+                            seq_len,
+                        );
+
+                        for local_t in 0..seq_len {
+                            let row = &mut scores[local_t * seq_len..(local_t + 1) * seq_len];
+                            let (s_lo, s_hi) = if let Some(win) = sliding_win {
+                                (
+                                    local_t.saturating_sub(win),
+                                    (local_t + win + 1).min(seq_len),
+                                )
+                            } else {
+                                (0, seq_len)
+                            };
+                            if s_lo > 0 {
+                                row[..s_lo].fill(0.0);
+                            }
+                            if s_hi < seq_len {
+                                row[s_hi..].fill(0.0);
+                            }
+                            let active = &mut row[s_lo..s_hi];
+                            let mut max_score = f32::NEG_INFINITY;
+                            if let Some(cap) = softcap {
+                                let inv_cap = 1.0 / cap;
+                                for sc in active.iter_mut() {
+                                    *sc = (*sc * inv_cap).tanh() * cap;
+                                    if *sc > max_score {
+                                        max_score = *sc;
+                                    }
+                                }
+                            } else {
+                                for &sc in active.iter() {
+                                    if sc > max_score {
+                                        max_score = sc;
+                                    }
+                                }
+                            }
+                            let mut exp_sum = 0.0f32;
+                            for sc in active.iter_mut() {
+                                let e = (*sc - max_score).exp();
+                                *sc = e;
+                                exp_sum += e;
+                            }
+                            let inv_sum = 1.0 / exp_sum.max(1e-12);
+                            for sc in active.iter_mut() {
+                                *sc *= inv_sum;
+                            }
+                        }
+
+                        // Out_h = S * V_{kv_h}  ([seq_len, hd], written at stride q_dim)
+                        gemm_strided_f32(
+                            false,
+                            seq_len,
+                            hd,
+                            seq_len,
+                            1.0,
+                            scores,
+                            seq_len,
+                            &v_seq[kv_h * hd..],
+                            kv_dim,
+                            0.0,
+                            &mut attn_out_seq[h * hd..],
+                            q_dim,
+                        );
+                    }
+                };
 
             if num_seqs > 1 && total_tokens >= 256 {
                 let mut seq_slices: Vec<(usize, usize, &mut [f32])> = Vec::with_capacity(num_seqs);
@@ -1779,11 +1780,12 @@ impl Gemma2Embedder {
                     prev_end = end;
                     seq_slices.push((start, end, seq_slice));
                 }
-                seq_slices
-                    .into_par_iter()
-                    .for_each_init(Vec::new, |scores, (start, end, slice)| {
+                seq_slices.into_par_iter().for_each_init(
+                    Vec::new,
+                    |scores, (start, end, slice)| {
                         exec_seq_attn(start, end, slice, scores);
-                    });
+                    },
+                );
             } else {
                 let mut scores = Vec::new();
                 for seq_idx in 0..num_seqs {
