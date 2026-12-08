@@ -1,3 +1,4 @@
+// ARCHIVED: Historical v1 bitplane + MinMax4 Metal prototype (uncompiled/unused by PaxBlock64 v2).
 // ============================================================================
 // Apple Silicon Metal 3 Fused Kernels for mrl-index + EmbeddingGemma-2
 // ============================================================================

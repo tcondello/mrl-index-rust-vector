@@ -15,7 +15,7 @@ Most vector engines treat the embedding model, index layout, reranker, and text 
 1. **Vertical Model Alignment (`google/embeddinggemma-2`, 768-d output, structural rank-512 hidden width):**
    - **Mandatory Zero-Mean Covariance SVD Rotation (`Q_init ∈ O(768)`):** Fitted automatically from the Pass-1 reservoir sample (`OrthogonalRotation::fit_svd_from_sample`) or loaded from `rotation.f32`. Exact inner-product invariance `(Q q)·(Q d) == q·d` across in-domain and unseen zero-shot corpora, with a `0.054 ms` 4-row × 8-lane blocked query GEMV. Unrotated/identity bypasses are gated strictly behind `feature = "ablation"`.
 2. **Stage-1 Compact Bitplane Scan (`PaxBlock64` v2, `64 B/vec`):**
-   - 64 vectors packed into each 4 KiB page-aligned `PaxBlock64` macro-block: **EDEN-prod** 4-bit prefix (`0..64`), 1-bit **RaBitQ** mid-band (`64..192`), and folded 1-bit tail (`192..768`), scanned with AVX2/NEON Full-Block FastScan.
+   - 64 vectors packed into each 4 KiB page-aligned `PaxBlock64` macro-block: **EDEN-prod** 4-bit prefix (`0..64`), 1-bit **RaBitQ** mid-band (`64..192`), and folded 1-bit tail (`192..768`), scanned with AVX2 Full-Block FastScan (`x86_64`) + portable scalar v2 (`aarch64`, with NEON query rotation).
 3. **Auto-Rank Stage-2 NVMe Refine (`Int8` `ParallelPread`, `0 GiB` extra RAM):**
    - Automatically derives `stage2_dims` from the SVD singular-value spectrum (`>= 99.9%` cumulative variance, rounded up to a multiple of `64`):
      - Automatically selects **`512`** (**`516 B/vec`**, **`-33%` disk & NVMe I/O**) on `google/embeddinggemma-2` (rank-512 invariant).

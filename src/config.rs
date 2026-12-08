@@ -239,7 +239,7 @@ pub struct EngineConfig {
     /// Zstd dictionary size in bytes when `passages_zstd` (64–112 KiB typical).
     #[serde(default = "default_passages_zstd_dict_bytes")]
     pub passages_zstd_dict_bytes: usize,
-    /// Passage text compression mode (default [`PassageCompression::None`]).
+    /// Passage text compression mode (default [`PassageCompression::Fsst`]).
     /// When `passages_zstd` is true and this is `None`, behaves as `ZstdDict`.
     #[serde(default)]
     pub passage_compression: PassageCompression,
@@ -249,7 +249,7 @@ pub struct EngineConfig {
     /// Promote flat delta-only (0-centroid) indexes to IVF past this row count.
     #[serde(default = "default_ivf_auto_promote_threshold")]
     pub ivf_auto_promote_threshold: usize,
-    /// Stage-2 I/O / residency policy (default [`Stage2IoMode::Auto`]).
+    /// Stage-2 I/O / residency policy (default [`Stage2IoMode::ParallelPread`]).
     #[serde(default)]
     pub stage2_io_mode: Stage2IoMode,
     /// Auto threshold: prefer `MmapPrefault` at or below this Stage-2 file size.
@@ -302,6 +302,11 @@ fn default_omeans_probe_cells() -> usize {
 }
 
 impl Default for EngineConfig {
+    /// Base engine defaults for flat / unit usage (`ivf_nlist = None`, `stage2_rerank = false`),
+    /// locking `embed_dims = 768`, `Full64b`, `EdenProd`, `Stage2Bits::Bit8`,
+    /// `Stage2IoMode::ParallelPread`, and `PassageCompression::Fsst`.
+    ///
+    /// For full IVF + Stage-2 reranking, use [`EngineConfig::embedding_gemma2_profile()`].
     fn default() -> Self {
         Self {
             // Full64b matches the historical production path (S4 scored under the

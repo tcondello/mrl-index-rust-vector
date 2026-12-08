@@ -73,11 +73,18 @@ impl LiveIvfIndex {
         let stage2 = if config.stage2_rerank {
             let p = dir.join("stage2.bin");
             if p.exists() {
-                Some(Stage2Store::open_with_mode(
+                let s2 = Stage2Store::open_with_mode(
                     p,
                     config.stage2_io_mode,
                     config.stage2_auto_mmap_bytes,
-                )?)
+                )?;
+                if s2.meta().quant_mode.residual_encoding() {
+                    return Err(LiveIvfError::Msg(format!(
+                        "LiveIvfIndex does not support residual Stage-2 mode {:?} (requires full-width Stage-2 such as Int8/Full4Bit)",
+                        s2.meta().quant_mode
+                    )));
+                }
+                Some(s2)
             } else {
                 None
             }
@@ -342,6 +349,12 @@ impl LiveIvfIndex {
         let mut stage2_ms = 0.0;
         if self.config.stage2_rerank {
             if let Some(s2) = self.stage2.as_ref() {
+                if s2.meta().quant_mode.residual_encoding() {
+                    return Err(LiveIvfError::Msg(format!(
+                        "LiveIvfIndex does not support residual Stage-2 mode {:?}",
+                        s2.meta().quant_mode
+                    )));
+                }
                 let t1 = Instant::now();
                 let n_s2 = s2.meta().n;
                 // Rows beyond Stage-2 (fresh delta inserts) keep scan order and
@@ -805,5 +818,40 @@ mod tests {
             .err()
             .expect("production open must reject missing rotation.f32");
         assert!(err.to_string().contains("rotation.f32"));
+    }
+
+    #[test]
+    fn open_rejects_residual_stage2_mode() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let rot = test_orthogonal(dims);
+        {
+            let mut live =
+                LiveIvfIndex::create_bootstrap(dir.path(), unit_cfg(dims), eden.clone(), rot)
+                    .unwrap();
+            let emb = rand_emb(dims, 11);
+            live.insert_vector(&emb, 0, 0).unwrap();
+        }
+        // Write a Residual4Bit stage2.bin into the index directory.
+        let rows: Vec<Vec<f32>> = (0..4).map(|i| rand_emb(dims, i + 1)).collect();
+        Stage2Store::build_from_f32_quant(
+            dir.path().join("stage2.bin"),
+            |i| rows[i].as_slice(),
+            rows.len(),
+            dims,
+            crate::stage2::Stage2QuantMode::Residual4Bit,
+        )
+        .unwrap();
+
+        let mut cfg = unit_cfg(dims);
+        cfg.stage2_rerank = true;
+        let err = LiveIvfIndex::open(dir.path(), cfg, eden)
+            .err()
+            .expect("LiveIvfIndex::open must reject Residual4Bit Stage-2");
+        assert!(
+            err.to_string().contains("residual Stage-2"),
+            "unexpected error: {err}"
+        );
     }
 }

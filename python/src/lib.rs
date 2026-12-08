@@ -246,7 +246,7 @@ impl PyMrlIndex {
                 stage2_bits: 8,
                 stage2_dims: Some(stage2_dims),
                 stage2_top_k: 256,
-                stage2_io_mode: Stage2IoMode::Auto,
+                stage2_io_mode: Stage2IoMode::ParallelPread,
                 passage_compression: PassageCompression::Fsst,
                 temporal_filter_enable: false,
                 ..EngineConfig::default()
