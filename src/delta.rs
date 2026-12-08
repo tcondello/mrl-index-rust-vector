@@ -37,13 +37,20 @@ pub struct DeltaBuffer {
     blocks: Vec<PaxBlock64>,
     /// Corpus / row ids for every live-or-tombstoned delta slot (block-major).
     slot_ids: Vec<u64>,
+    /// Per-slot timestamps (block-major, aligned with `slot_ids`).
+    slot_ts: Vec<u32>,
+    /// Per-slot source masks (block-major, aligned with `slot_ids`).
+    slot_src: Vec<u32>,
     /// Full-dim embeddings for every delta slot (block-major, `dims` each); zeros if tombstoned.
     embeddings: Vec<f32>,
-    /// Open (partial) block being filled.
-    open_emb: Vec<Vec<f32>>,
+    /// Open (partial) block being filled (flat `open_ids.len() * dims`).
+    open_emb: Vec<f32>,
     open_ids: Vec<u64>,
     open_ts: Vec<u32>,
     open_src: Vec<u32>,
+    /// Tombstones targeting IDs outside this delta (e.g. main IVF slab), persisted in WAL
+    /// until the next compaction/save_main + `clear_atomic`.
+    external_tombstones: Vec<u64>,
     wal: File,
     len: usize,
 }
@@ -66,11 +73,14 @@ impl DeltaBuffer {
             eden,
             blocks: Vec::new(),
             slot_ids: Vec::new(),
+            slot_ts: Vec::new(),
+            slot_src: Vec::new(),
             embeddings: Vec::new(),
             open_emb: Vec::new(),
             open_ids: Vec::new(),
             open_ts: Vec::new(),
             open_src: Vec::new(),
+            external_tombstones: Vec::new(),
             wal,
             len: 0,
         })
@@ -117,11 +127,14 @@ impl DeltaBuffer {
             eden: eden.clone(),
             blocks: Vec::new(),
             slot_ids: Vec::new(),
+            slot_ts: Vec::new(),
+            slot_src: Vec::new(),
             embeddings: Vec::new(),
             open_emb: Vec::new(),
             open_ids: Vec::new(),
             open_ts: Vec::new(),
             open_src: Vec::new(),
+            external_tombstones: Vec::new(),
             wal: File::create(dir.join("delta.wal.replay"))?,
             len: 0,
         };
@@ -164,17 +177,23 @@ impl DeltaBuffer {
                         break;
                     }
                     let id = u64::from_le_bytes(body[1..9].try_into().unwrap());
-                    let _ = buf.tombstone_in_memory(id);
+                    if !buf.tombstone_in_memory(id) {
+                        buf.external_tombstones.push(id);
+                    }
                 }
                 _ => break,
             }
         }
-        // Rewrite durable WAL from live rows.
+        // Rewrite durable WAL from live rows (preserving timestamp/source) and external tombstones.
         let mut fresh = Self::create(&dir, dims, eden)?;
-        let (ids, embs) = buf.live_rows();
+        let (ids, embs, ts_vec, src_vec) = buf.live_rows_with_meta();
         for (i, &id) in ids.iter().enumerate() {
             let emb = &embs[i * dims..(i + 1) * dims];
-            fresh.append(id, emb, 0, 0)?;
+            fresh.append(id, emb, ts_vec[i], src_vec[i])?;
+        }
+        for id in buf.external_tombstones {
+            fresh.write_wal_tombstone(id)?;
+            fresh.external_tombstones.push(id);
         }
         let _ = std::fs::remove_file(dir.join("delta.wal.replay"));
         Ok(fresh)
@@ -196,15 +215,34 @@ impl DeltaBuffer {
         self.dims
     }
 
-    /// Sealed blocks only (query also merges an ephemeral open block via [`Self::query_blocks`]).
+    /// Sealed blocks only (query also merges an ephemeral open block via [`Self::encode_open_block_opt`]).
     pub fn sealed_blocks(&self) -> &[PaxBlock64] {
         &self.blocks
+    }
+
+    /// Encode the partial open block if non-empty, without cloning sealed blocks.
+    pub fn encode_open_block_opt(&self) -> Option<PaxBlock64> {
+        if self.open_ids.is_empty() {
+            None
+        } else {
+            Some(self.encode_open_block())
+        }
+    }
+
+    /// Corpus IDs in the open partial block (slot `0..open_ids.len()`).
+    pub fn open_ids(&self) -> &[u64] {
+        &self.open_ids
+    }
+
+    /// External tombstones replayed from WAL (IDs not present in delta, e.g. main IVF slab).
+    pub fn external_tombstones(&self) -> &[u64] {
+        &self.external_tombstones
     }
 
     /// All Pax blocks visible to scan (sealed + optional open partial).
     pub fn query_blocks(&self) -> Vec<PaxBlock64> {
         let mut out = self.blocks.clone();
-        if !self.open_emb.is_empty() {
+        if !self.open_ids.is_empty() {
             out.push(self.encode_open_block());
         }
         out
@@ -213,7 +251,7 @@ impl DeltaBuffer {
     /// Block-major corpus ids aligned with [`Self::query_blocks`] (`u64::MAX` = tombstone).
     pub fn query_id_map(&self) -> Vec<u64> {
         let mut out = self.slot_ids.clone();
-        if !self.open_emb.is_empty() {
+        if !self.open_ids.is_empty() {
             for i in 0..VECTORS_PER_BLOCK {
                 if i < self.open_ids.len() {
                     out.push(self.open_ids[i]);
@@ -223,6 +261,17 @@ impl DeltaBuffer {
             }
         }
         out
+    }
+
+    /// Look up the full-dim rotated embedding for a live delta ID (for exact scoring).
+    pub fn embedding_for_id(&self, id: u64) -> Option<&[f32]> {
+        if let Some(pos) = self.open_ids.iter().position(|&x| x == id) {
+            return Some(&self.open_emb[pos * self.dims..(pos + 1) * self.dims]);
+        }
+        if let Some(pos) = self.slot_ids.iter().position(|&x| x == id) {
+            return Some(&self.embeddings[pos * self.dims..(pos + 1) * self.dims]);
+        }
+        None
     }
 
     /// Block-major slot → corpus id (`u64::MAX` = tombstone).
@@ -256,20 +305,31 @@ impl DeltaBuffer {
     }
 
     /// Tombstone by corpus id across sealed + open slots.
+    ///
+    /// If `id` is not present in this delta, the tombstone is still recorded in the WAL and
+    /// tracked in [`Self::external_tombstones`] so callers (e.g. `LiveIvfIndex`) can replay
+    /// main-slab deletes on reopen.
     pub fn tombstone(&mut self, id: u64) -> Result<bool, DeltaError> {
         self.write_wal_tombstone(id)?;
-        Ok(self.tombstone_in_memory(id))
+        let found = self.tombstone_in_memory(id);
+        if !found {
+            self.external_tombstones.push(id);
+        }
+        Ok(found)
     }
 
     /// Clear all in-memory state and truncate WAL (after successful compaction).
     pub fn clear_atomic(&mut self) -> Result<(), DeltaError> {
         self.blocks.clear();
         self.slot_ids.clear();
+        self.slot_ts.clear();
+        self.slot_src.clear();
         self.embeddings.clear();
         self.open_emb.clear();
         self.open_ids.clear();
         self.open_ts.clear();
         self.open_src.clear();
+        self.external_tombstones.clear();
         self.len = 0;
         self.wal = File::create(self.dir.join("delta.wal"))?;
         write_wal_header(&mut self.wal, self.dims)?;
@@ -279,8 +339,16 @@ impl DeltaBuffer {
 
     /// Collect live (id, embedding) pairs for compaction.
     pub fn live_rows(&self) -> (Vec<u64>, Vec<f32>) {
-        let mut ids = Vec::new();
-        let mut embs = Vec::new();
+        let (ids, embs, _, _) = self.live_rows_with_meta();
+        (ids, embs)
+    }
+
+    /// Collect live `(ids, flat_embeddings, timestamps, sources)` for compaction and WAL replay.
+    pub fn live_rows_with_meta(&self) -> (Vec<u64>, Vec<f32>, Vec<u32>, Vec<u32>) {
+        let mut ids = Vec::with_capacity(self.len);
+        let mut embs = Vec::with_capacity(self.len * self.dims);
+        let mut ts = Vec::with_capacity(self.len);
+        let mut src = Vec::with_capacity(self.len);
         for i in 0..self.slot_ids.len() {
             let id = self.slot_ids[i];
             if id == u64::MAX {
@@ -288,39 +356,46 @@ impl DeltaBuffer {
             }
             ids.push(id);
             embs.extend_from_slice(&self.embeddings[i * self.dims..(i + 1) * self.dims]);
+            ts.push(self.slot_ts[i]);
+            src.push(self.slot_src[i]);
         }
-        // Open slots are already mirrored into slot_ids/embeddings on seal only —
-        // include open live rows too.
-        for (j, id) in self.open_ids.iter().enumerate() {
-            ids.push(*id);
-            embs.extend_from_slice(&self.open_emb[j]);
+        for (j, &id) in self.open_ids.iter().enumerate() {
+            ids.push(id);
+            embs.extend_from_slice(&self.open_emb[j * self.dims..(j + 1) * self.dims]);
+            ts.push(self.open_ts[j]);
+            src.push(self.open_src[j]);
         }
-        (ids, embs)
+        (ids, embs, ts, src)
     }
 
     fn append_in_memory(&mut self, id: u64, emb: &[f32], timestamp: u32, source: u32) {
-        self.open_emb.push(emb.to_vec());
+        self.open_emb.extend_from_slice(emb);
         self.open_ids.push(id);
         self.open_ts.push(timestamp);
         self.open_src.push(source);
         self.len += 1;
-        if self.open_emb.len() == VECTORS_PER_BLOCK {
+        if self.open_ids.len() == VECTORS_PER_BLOCK {
             self.seal_open_block();
         }
     }
 
     fn seal_open_block(&mut self) {
-        if self.open_emb.is_empty() {
+        if self.open_ids.is_empty() {
             return;
         }
         let block = self.encode_open_block();
-        let n = self.open_emb.len();
+        let n = self.open_ids.len();
         for i in 0..VECTORS_PER_BLOCK {
             if i < n {
                 self.slot_ids.push(self.open_ids[i]);
-                self.embeddings.extend_from_slice(&self.open_emb[i]);
+                self.slot_ts.push(self.open_ts[i]);
+                self.slot_src.push(self.open_src[i]);
+                self.embeddings
+                    .extend_from_slice(&self.open_emb[i * self.dims..(i + 1) * self.dims]);
             } else {
                 self.slot_ids.push(u64::MAX);
+                self.slot_ts.push(0);
+                self.slot_src.push(0);
                 self.embeddings.extend(std::iter::repeat_n(0.0, self.dims));
             }
         }
@@ -332,7 +407,10 @@ impl DeltaBuffer {
     }
 
     fn encode_open_block(&self) -> PaxBlock64 {
-        let refs: Vec<&[f32]> = self.open_emb.iter().map(|v| v.as_slice()).collect();
+        let mut refs: Vec<&[f32]> = Vec::with_capacity(self.open_ids.len());
+        for i in 0..self.open_ids.len() {
+            refs.push(&self.open_emb[i * self.dims..(i + 1) * self.dims]);
+        }
         encode_block_with_fit(
             &refs,
             &self.open_ts,
@@ -360,17 +438,17 @@ impl DeltaBuffer {
             }
         }
         // Open partial
-        let mut keep_emb = Vec::new();
-        let mut keep_ids = Vec::new();
-        let mut keep_ts = Vec::new();
-        let mut keep_src = Vec::new();
+        let mut keep_emb = Vec::with_capacity(self.open_emb.len());
+        let mut keep_ids = Vec::with_capacity(self.open_ids.len());
+        let mut keep_ts = Vec::with_capacity(self.open_ts.len());
+        let mut keep_src = Vec::with_capacity(self.open_src.len());
         for i in 0..self.open_ids.len() {
             if self.open_ids[i] == id {
                 self.len = self.len.saturating_sub(1);
                 found = true;
                 continue;
             }
-            keep_emb.push(self.open_emb[i].clone());
+            keep_emb.extend_from_slice(&self.open_emb[i * self.dims..(i + 1) * self.dims]);
             keep_ids.push(self.open_ids[i]);
             keep_ts.push(self.open_ts[i]);
             keep_src.push(self.open_src[i]);
@@ -389,30 +467,35 @@ impl DeltaBuffer {
         timestamp: u32,
         source: u32,
     ) -> Result<(), DeltaError> {
-        let mut body = Vec::with_capacity(1 + 8 + 4 + 4 + emb.len() * 4);
-        body.push(1u8); // kind=append
-        body.extend_from_slice(&id.to_le_bytes());
-        body.extend_from_slice(&timestamp.to_le_bytes());
-        body.extend_from_slice(&source.to_le_bytes());
+        let body_len = 1 + 8 + 4 + 4 + emb.len() * 4;
+        let mut frame = Vec::with_capacity(8 + body_len);
+        frame.extend_from_slice(&((4 + body_len) as u32).to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+        frame.push(1u8); // kind=append
+        frame.extend_from_slice(&id.to_le_bytes());
+        frame.extend_from_slice(&timestamp.to_le_bytes());
+        frame.extend_from_slice(&source.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        frame.extend_from_slice(bytemuck::cast_slice(emb));
+        #[cfg(not(target_endian = "little"))]
         for &x in emb {
-            body.extend_from_slice(&x.to_le_bytes());
+            frame.extend_from_slice(&x.to_le_bytes());
         }
-        self.write_wal_frame(&body)
+        let crc = crc32fast::hash(&frame[8..]);
+        frame[4..8].copy_from_slice(&crc.to_le_bytes());
+        self.wal.write_all(&frame)?;
+        self.wal.flush()?;
+        Ok(())
     }
 
     fn write_wal_tombstone(&mut self, id: u64) -> Result<(), DeltaError> {
-        let mut body = Vec::with_capacity(1 + 8);
-        body.push(2u8);
-        body.extend_from_slice(&id.to_le_bytes());
-        self.write_wal_frame(&body)
-    }
-
-    fn write_wal_frame(&mut self, body: &[u8]) -> Result<(), DeltaError> {
-        let crc = crc32fast::hash(body);
-        let rec_len = (4 + body.len()) as u32;
-        self.wal.write_all(&rec_len.to_le_bytes())?;
-        self.wal.write_all(&crc.to_le_bytes())?;
-        self.wal.write_all(body)?;
+        let mut frame = [0u8; 8 + 1 + 8];
+        frame[0..4].copy_from_slice(&((4 + 9) as u32).to_le_bytes());
+        frame[8] = 2u8;
+        frame[9..17].copy_from_slice(&id.to_le_bytes());
+        let crc = crc32fast::hash(&frame[8..]);
+        frame[4..8].copy_from_slice(&crc.to_le_bytes());
+        self.wal.write_all(&frame)?;
         self.wal.flush()?;
         Ok(())
     }
@@ -449,7 +532,10 @@ mod tests {
         drop(d);
         let d2 = DeltaBuffer::open_or_create(dir.path(), 768, Some(eden)).unwrap();
         assert_eq!(d2.len(), 1);
-        assert_eq!(d2.live_rows().0, vec![42]);
+        let (ids, _, ts, src) = d2.live_rows_with_meta();
+        assert_eq!(ids, vec![42]);
+        assert_eq!(ts, vec![1]);
+        assert_eq!(src, vec![1]);
     }
 
     #[test]

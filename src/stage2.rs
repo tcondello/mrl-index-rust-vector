@@ -32,7 +32,9 @@ pub const STAGE2_HEADER_BYTES: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage2QuantMode {
-    /// Existing layout: 4-bit (or 2-bit) on dims `0..dims`, header version 1 or 2 with mode 0.
+    /// Non-residual full-dims layout (`0..stage2_dims`): supports 2-, 4-, or 8-bit codes
+    /// selected by `Stage2Bits` (header version 1 for legacy 4-bit, version 2 for 2-/8-bit).
+    /// Variant name kept as `Full4Bit` for serde and API compatibility.
     #[default]
     Full4Bit,
     /// 4-bit on dims `64..dims` only (~354 B/vec @768).
@@ -172,7 +174,8 @@ pub struct Stage2Meta {
     pub n: usize,
     /// Encoded/scored dimensions (equals `stage2_dims`; may be `< embed_dims` when truncated).
     pub dims: usize,
-    /// Explicit Stage-2 dimensions persisted in header bytes `32..36` (same as `dims`).
+    /// Explicit Stage-2 dimensions persisted in v2 header bytes `32..36` (same as `dims`).
+    /// Legacy v1 headers (`Full4Bit + Bit4`) omit bytes `28..36` and infer `stage2_dims = dims`.
     #[serde(default)]
     pub stage2_dims: usize,
     pub bits: Stage2Bits,

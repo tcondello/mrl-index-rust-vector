@@ -167,9 +167,14 @@ impl IvfIndex {
         self.centroids_mrl = extract_mrl_prefixes(&self.centroids, self.nlist, self.cluster_dims);
     }
 
-    /// Build / refresh o-means coarse cells when `nlist` exceeds the threshold.
+    /// Build / refresh o-means coarse cells when `nlist` exceeds `OMEANS_NLIST_THRESHOLD`.
     pub fn ensure_omeans(&mut self, seed: u64) {
-        if self.nlist <= OMEANS_NLIST_THRESHOLD {
+        self.ensure_omeans_with_threshold(seed, OMEANS_NLIST_THRESHOLD);
+    }
+
+    /// Build / refresh o-means coarse cells when `nlist` exceeds `threshold`.
+    pub fn ensure_omeans_with_threshold(&mut self, seed: u64, threshold: usize) {
+        if self.nlist <= threshold {
             self.omeans = None;
             return;
         }
@@ -182,8 +187,7 @@ impl IvfIndex {
 
     /// Whether query/assign should use the o-means coarse-cell filter.
     pub fn uses_omeans(&self) -> bool {
-        self.nlist > OMEANS_NLIST_THRESHOLD
-            && self.omeans.as_ref().is_some_and(|c| c.is_valid(self.nlist))
+        self.omeans.as_ref().is_some_and(|c| c.is_valid(self.nlist))
     }
 
     pub fn nprobe_clamped(&self, nprobe: usize) -> usize {
@@ -205,6 +209,16 @@ impl IvfIndex {
     /// scores all centroids on the 64-d MRL prefix first, then refines the top
     /// `M = (nprobe * 4).clamp(256, nlist)` at full width.
     pub fn select_clusters_timed(&self, query: &[f32], nprobe: usize) -> (Vec<usize>, f64) {
+        self.select_clusters_timed_with_probe(query, nprobe, OMEANS_PROBE_CELLS)
+    }
+
+    /// Like [`Self::select_clusters_timed`], honoring a caller-specified `omeans_probe_cells`.
+    pub fn select_clusters_timed_with_probe(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        omeans_probe_cells: usize,
+    ) -> (Vec<usize>, f64) {
         let t0 = Instant::now();
         if self.nlist == 0 {
             return (Vec::new(), t0.elapsed().as_secs_f64() * 1000.0);
@@ -234,7 +248,7 @@ impl IvfIndex {
                 coarse,
                 nprobe,
                 m_refine,
-                OMEANS_PROBE_CELLS,
+                omeans_probe_cells.max(1),
             )
         } else if self.nlist > QUERY_TWOSTAGE_NLIST && m_refine * 2 < self.nlist {
             // Flat two-stage when the refine shortlist is a proper subset of nlist.
@@ -800,7 +814,7 @@ pub fn assign_centroids_auto_batch(
     probe_cells: usize,
 ) -> Vec<u16> {
     if let Some(coarse) = omeans {
-        if coarse.is_valid(nlist) && nlist > OMEANS_NLIST_THRESHOLD {
+        if coarse.is_valid(nlist) {
             return assign_centroids_omeans_batch(
                 batch_full,
                 bsz,
@@ -1031,6 +1045,33 @@ pub fn encode_ivf_packed<'a, F>(
 where
     F: Sync + Fn(usize) -> &'a [f32],
 {
+    encode_ivf_packed_with_opts(
+        encoder,
+        rows,
+        n_rows,
+        nlist,
+        cluster_dims,
+        seed,
+        default_source,
+        FitEmeansOpts::default(),
+    )
+}
+
+/// Like [`encode_ivf_packed`], honoring caller-configured [`FitEmeansOpts`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ivf_packed_with_opts<'a, F>(
+    encoder: &dyn Encoder,
+    rows: F,
+    n_rows: usize,
+    nlist: usize,
+    cluster_dims: usize,
+    seed: u64,
+    default_source: u32,
+    opts: FitEmeansOpts,
+) -> (Vec<PaxBlock64>, IvfIndex)
+where
+    F: Sync + Fn(usize) -> &'a [f32],
+{
     let row0 = rows(0);
     let d = cluster_dims
         .min(row0.len())
@@ -1041,7 +1082,7 @@ where
         "IVF cluster_dims {d} < mandatory MRL {MRL_CENTROID_DIMS}"
     );
     eprintln!("IVF e-means fit: nlist={nlist} dims={d} n_rows={n_rows} …");
-    let fit = fit_emeans_assign(&rows, n_rows, nlist, d, EMEANS_EPOCHS, seed);
+    let fit = fit_emeans_assign_opts(&rows, n_rows, nlist, d, seed, opts);
     let nlist = fit.centroids.len() / d;
     let centroids = fit.centroids;
     let centroids_mrl = fit.centroids_mrl;

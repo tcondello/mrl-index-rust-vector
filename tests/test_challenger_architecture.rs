@@ -81,7 +81,7 @@ fn simulate_metal_shader_threadgroup(
                 let coord = features[local_v][d];
                 let offset = meta[local_v].offset_f32();
                 let scale = meta[local_v].scale_f32();
-                let q_val = ((coord - offset) * scale).round().clamp(0.0, 15.0) as u8;
+                let q_val = ((coord - offset) / scale).round().clamp(0.0, 15.0) as u8;
 
                 if (q_val & 0x8) != 0 {
                     b3 |= 1 << lane;
@@ -171,7 +171,7 @@ fn test_metal_shader_disjoint_indexing_and_endianness() {
             let coord = features[v][d];
             let offset = meta[v].offset_f32();
             let scale = meta[v].scale_f32();
-            let q_val = ((coord - offset) * scale).round().clamp(0.0, 15.0) as u8;
+            let q_val = ((coord - offset) / scale).round().clamp(0.0, 15.0) as u8;
 
             let b3 = ((s0 >> v) & 1) as u8;
             let b2 = ((s2 >> v) & 1) as u8;
@@ -359,14 +359,14 @@ fn test_quantitative_msmarco_footprint_and_bandwidth_claims() {
         "FP16 total GB should be 13.58 GB"
     );
 
-    // 3. INT8 Scaled Codes (768 bytes + 2 bytes scale = 770 B)
-    let int8_bytes_per_vec = 768 + 2;
+    // 3. Stage-2 Affine INT8 Codes (f16 min + f16 scale + 768 bytes = 772 B/vec)
+    let int8_bytes_per_vec = 768 + 4;
     let int8_total_bytes = n_passages as u64 * int8_bytes_per_vec as u64;
     let int8_gb = int8_total_bytes as f64 / 1e9;
-    assert_eq!(int8_bytes_per_vec, 770);
+    assert_eq!(int8_bytes_per_vec, 772);
     assert!(
-        (int8_gb - 6.808).abs() < 0.01,
-        "INT8 total GB should be 6.81 GB"
+        (int8_gb - 6.826).abs() < 0.01,
+        "INT8 total GB should be 6.83 GB"
     );
 
     // 4. PaxBlock64 Macro-Blocks (4096 B / 64 vecs = 64 B/vec)
@@ -390,7 +390,7 @@ fn test_quantitative_msmarco_footprint_and_bandwidth_claims() {
 
     assert!((fp32_bw - 130.25).abs() < 0.1, "FP32 bandwidth: 130.3 GB/s");
     assert!((fp16_bw - 65.13).abs() < 0.1, "FP16 bandwidth: 65.1 GB/s");
-    assert!((int8_bw - 32.65).abs() < 0.1, "INT8 bandwidth: 32.6 GB/s");
+    assert!((int8_bw - 32.73).abs() < 0.1, "INT8 bandwidth: 32.7 GB/s");
     assert!(
         (pax_bw - 2.71).abs() < 0.02,
         "PaxBlock64 bandwidth: 2.71 GB/s"

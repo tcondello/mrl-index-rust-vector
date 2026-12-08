@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence, overload
+from typing import Sequence
 import numpy as np
 import numpy.typing as npt
 
@@ -39,19 +39,6 @@ class MrlIndex:
     ) -> list[int]:
         """Live-append a 2D (M, D) float32/float16 batch into the WAL delta buffer."""
         ...
-
-    @overload
-    def search(
-        self,
-        query: npt.NDArray[np.float32] | npt.NDArray[np.float16],
-        k: int = 10,
-        nprobe: int = 64,
-        shortlist: int = 1024,
-    ) -> (
-        tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]
-        | tuple[npt.NDArray[np.int64], npt.NDArray[np.float32], list[str]]
-        | tuple[npt.NDArray[np.int64], npt.NDArray[np.float32], list[list[str]]]
-    ): ...
 
     def search(
         self,

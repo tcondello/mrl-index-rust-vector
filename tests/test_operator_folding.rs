@@ -9,7 +9,9 @@
 use mrl_index::block::{
     MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_BLOCKS, TAIL_FOLD_DIMS, TAIL_START,
 };
-use mrl_index::rotate::{fwht_inplace, rotate_mid_band, rotate_tail_fold, tail_rademacher};
+use mrl_index::rotate::{
+    fold_projection_weights, fwht_inplace, rotate_mid_band, rotate_tail_fold, tail_rademacher,
+};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -491,4 +493,58 @@ fn test_flop_reduction_calculation() {
     );
 
     assert!(overall_reduction > 0.666);
+}
+
+#[test]
+fn test_library_fold_projection_weights_matches_sequential_transform() {
+    let d_model = 128usize;
+    let mut rng = StdRng::seed_from_u64(2026);
+    let mut w_proj = vec![0.0f32; 768 * d_model];
+    for x in &mut w_proj {
+        *x = rng.gen_range(-0.1..0.1);
+    }
+    let w_folded = fold_projection_weights(&w_proj, d_model);
+    assert_eq!(w_folded.len(), 256 * d_model);
+
+    let mut h = vec![0.0f32; d_model];
+    for x in &mut h {
+        *x = rng.gen_range(-1.0..1.0);
+    }
+
+    // Sequential: z = W_proj * h, then apply prefix identity + mid FWHT + tail fold.
+    let mut z = vec![0.0f32; 768];
+    for r in 0..768 {
+        let mut acc = 0.0f32;
+        for c in 0..d_model {
+            acc += w_proj[r * d_model + c] * h[c];
+        }
+        z[r] = acc;
+    }
+    let mut seq = [0.0f32; 256];
+    seq[..64].copy_from_slice(&z[..64]);
+    seq[64..192].copy_from_slice(&rotate_mid_band(&z[64..192]));
+    let inv_sqrt_b = 1.0 / (TAIL_FOLD_BLOCKS as f32).sqrt();
+    for (dst, &v) in seq[192..256].iter_mut().zip(rotate_tail_fold(&z).iter()) {
+        *dst = v * inv_sqrt_b;
+    }
+
+    // Folded: y = W_folded * h.
+    let mut folded = [0.0f32; 256];
+    for r in 0..256 {
+        let mut acc = 0.0f32;
+        for c in 0..d_model {
+            acc += w_folded[r * d_model + c] * h[c];
+        }
+        folded[r] = acc;
+    }
+
+    let max_err = seq
+        .iter()
+        .zip(folded.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 1e-5,
+        "fold_projection_weights diverged from sequential transform: max_err={max_err}"
+    );
 }

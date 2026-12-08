@@ -28,10 +28,11 @@
 //! Segment / token slabs may be padded to Apple Silicon's 16 KiB VM page size
 //! via [`align_page`] / [`PAGE_ALIGN`].
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use fsst::{Compressor as FsstCompressor, Symbol as FsstSymbol};
@@ -203,6 +204,9 @@ pub struct PassageManifest {
     /// Number of symbols in the FSST table (≤ 255).
     #[serde(default)]
     pub fsst_n_symbols: Option<usize>,
+    /// Wall time to train the Zstd dictionary (milliseconds), when applicable.
+    #[serde(default)]
+    pub zstd_train_ms: Option<f64>,
 }
 
 fn default_dict_file() -> String {
@@ -239,12 +243,16 @@ impl ZstdCodec {
             .map_err(|e| PassageError::Zstd(e.to_string()))
     }
 
-    fn decompress(
-        &self,
+    fn new_decompressor(&self) -> Result<Decompressor<'static>, PassageError> {
+        Decompressor::with_dictionary(&self.dict_bytes)
+            .map_err(|e| PassageError::Zstd(e.to_string()))
+    }
+
+    fn decompress_with(
+        dec: &mut Decompressor<'static>,
         compressed: &[u8],
         uncompressed_len: usize,
     ) -> Result<Vec<u8>, PassageError> {
-        let mut dec = self.decoder.lock().unwrap();
         let out = dec
             .decompress(compressed, uncompressed_len.max(1))
             .map_err(|e| PassageError::Zstd(e.to_string()))?;
@@ -255,6 +263,15 @@ impl ZstdCodec {
             )));
         }
         Ok(out)
+    }
+
+    fn decompress(
+        &self,
+        compressed: &[u8],
+        uncompressed_len: usize,
+    ) -> Result<Vec<u8>, PassageError> {
+        let mut dec = self.decoder.lock().unwrap();
+        Self::decompress_with(&mut dec, compressed, uncompressed_len)
     }
 }
 
@@ -530,6 +547,11 @@ impl PassageStore {
         mut record: PassageRecord,
         tokens: &[u16],
     ) -> Result<u64, PassageError> {
+        if self.zstd.is_some() {
+            return Err(PassageError::Zstd(
+                "append_with_tokens is unsupported on Zstd-compressed passage stores; rebuild via build_zstd_texts_chunked".into(),
+            ));
+        }
         let id = self.entries.len() as u64;
         record.id = id;
 
@@ -609,6 +631,11 @@ impl PassageStore {
         mut record: PassageRecord,
         tokens: &[u32],
     ) -> Result<u64, PassageError> {
+        if self.zstd.is_some() {
+            return Err(PassageError::Zstd(
+                "append_with_tokens_u32 is unsupported on Zstd-compressed passage stores; rebuild via build_zstd_texts_chunked".into(),
+            ));
+        }
         let id = self.entries.len() as u64;
         record.id = id;
 
@@ -730,9 +757,61 @@ impl PassageStore {
     }
 
     #[inline]
+    fn read_range_into(&self, offset: u64, buf: &mut [u8]) -> Result<(), PassageError> {
+        let len = buf.len();
+        if offset >= self.flushed_offset {
+            let local_start = (offset - self.flushed_offset) as usize;
+            let local_end = local_start + len;
+            if local_end <= self.unflushed_data.len() {
+                buf.copy_from_slice(&self.unflushed_data[local_start..local_end]);
+                return Ok(());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.data.read_exact_at(buf, offset)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = &self.data;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(buf)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn decode_text_entry(&self, entry: PassageIndexEntry) -> Result<String, PassageError> {
+        self.decode_text_entry_with_zstd(entry, None)
+    }
+
+    #[inline]
+    fn decode_text_entry_with_zstd(
+        &self,
+        entry: PassageIndexEntry,
+        mut zstd_dec: Option<&mut Decompressor<'static>>,
+    ) -> Result<String, PassageError> {
         if let Some(fsst) = &self.fsst {
             // Per-passage FSST: file_offset → [comp_len:u32][fsst…]; text_len = unc len.
+            // Speculative single stack pread (coalesces 2 syscalls into 1 for <= 2044 B payloads).
+            #[cfg(unix)]
+            if entry.file_offset < self.flushed_offset {
+                use std::os::unix::fs::FileExt;
+                let mut stack = [0u8; 2048];
+                let n = self.data.read_at(&mut stack, entry.file_offset)?;
+                if n >= 4 {
+                    let comp_len = u32::from_le_bytes(stack[0..4].try_into().unwrap()) as usize;
+                    if 4 + comp_len <= n {
+                        let plain =
+                            fsst.decompress(&stack[4..4 + comp_len], entry.text_len as usize)?;
+                        return Ok(String::from_utf8(plain)?);
+                    }
+                    let compressed = self.read_range(entry.file_offset + 4, comp_len)?;
+                    let plain = fsst.decompress(&compressed, entry.text_len as usize)?;
+                    return Ok(String::from_utf8(plain)?);
+                }
+            }
             let header = self.read_range(entry.file_offset, 4)?;
             let comp_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
             let compressed = self.read_range(entry.file_offset + 4, comp_len)?;
@@ -748,12 +827,17 @@ impl PassageStore {
                 let unc_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
                 let comp_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
                 let plain = {
-                    let mut cache = self.chunk_cache.lock().unwrap();
+                    let cache = self.chunk_cache.lock().unwrap();
                     if let Some(p) = cache.get(&entry.file_offset) {
                         p.clone()
                     } else {
+                        drop(cache);
                         let compressed = self.read_range(entry.file_offset + 8, comp_len)?;
-                        let p = zstd.decompress(&compressed, unc_len)?;
+                        let p = match zstd_dec.as_deref_mut() {
+                            Some(dec) => ZstdCodec::decompress_with(dec, &compressed, unc_len)?,
+                            None => zstd.decompress(&compressed, unc_len)?,
+                        };
+                        let mut cache = self.chunk_cache.lock().unwrap();
                         if cache.len() > 256 {
                             cache.clear();
                         }
@@ -771,7 +855,12 @@ impl PassageStore {
                 // One Zstd frame per passage: token_len = compressed length.
                 let clen = entry.token_len as usize;
                 let compressed = self.read_range(entry.file_offset, clen)?;
-                let plain = zstd.decompress(&compressed, entry.text_len as usize)?;
+                let plain = match zstd_dec.as_deref_mut() {
+                    Some(dec) => {
+                        ZstdCodec::decompress_with(dec, &compressed, entry.text_len as usize)?
+                    }
+                    None => zstd.decompress(&compressed, entry.text_len as usize)?,
+                };
                 Ok(String::from_utf8(plain)?)
             }
         } else {
@@ -902,9 +991,31 @@ impl PassageStore {
         }
         reqs.sort_unstable_by_key(|r| r.2.token_offset);
 
+        let mut scratch: Vec<u8> = Vec::new();
         let mut results: Vec<(usize, u64, Vec<u32>)> = Vec::with_capacity(reqs.len());
         for (orig_idx, id, entry) in reqs {
-            let toks = self.read_entry_tokens_u32(id, entry)?;
+            let count = entry.token_count();
+            let toks = if count == 0 {
+                Vec::new()
+            } else if entry.is_u32_tokens() {
+                let nbytes = count * 4;
+                scratch.resize(nbytes, 0);
+                self.read_range_into(entry.token_offset, &mut scratch)?;
+                let mut out = Vec::with_capacity(count);
+                for chunk in scratch.as_chunks::<4>().0 {
+                    out.push(u32::from_le_bytes(*chunk));
+                }
+                out
+            } else {
+                let nbytes = count * 2;
+                scratch.resize(nbytes, 0);
+                self.read_range_into(entry.token_offset, &mut scratch)?;
+                let mut out = Vec::with_capacity(count);
+                for chunk in scratch.as_chunks::<2>().0 {
+                    out.push(u16::from_le_bytes(*chunk) as u32);
+                }
+                out
+            };
             results.push((orig_idx, id, toks));
         }
         results.sort_unstable_by_key(|r| r.0);
@@ -928,6 +1039,68 @@ impl PassageStore {
 
     pub fn fetch_record(&self, id: u64) -> Result<PassageRecord, PassageError> {
         let entry = self.entry(id)?;
+        // Text-only Zstd stores have no 28 B record header; decode text directly.
+        if self.zstd.is_some() {
+            return Ok(PassageRecord {
+                id,
+                text: self.decode_text_entry(entry)?,
+                timestamp: 0,
+                source: 0,
+                meta: serde_json::json!({}),
+                tokens: Vec::new(),
+            });
+        }
+        // Text-only FSST stores (`build_fsst_texts`) also omit 28 B record headers,
+        // whereas WAL-appended FSST records include a 28 B header with FLAG_TEXT_FSST.
+        if self.fsst.is_some() {
+            let has_header = entry
+                .file_offset
+                .checked_sub(RECORD_HEADER_BYTES)
+                .and_then(|off| self.read_range(off, RECORD_HEADER_BYTES as usize).ok())
+                .filter(|hdr| {
+                    let rec_id = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+                    let flags = u16::from_le_bytes(hdr[26..28].try_into().unwrap());
+                    rec_id == id && (flags & FLAG_TEXT_FSST) != 0
+                });
+            let Some(header) = has_header else {
+                return Ok(PassageRecord {
+                    id,
+                    text: self.decode_text_entry(entry)?,
+                    timestamp: 0,
+                    source: 0,
+                    meta: serde_json::json!({}),
+                    tokens: Vec::new(),
+                });
+            };
+            let timestamp = u32::from_le_bytes(header[8..12].try_into().unwrap());
+            let source = u32::from_le_bytes(header[12..16].try_into().unwrap());
+            let meta_len = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
+            let text = self.decode_text_entry(entry)?;
+            let meta = if meta_len == 0 {
+                serde_json::json!({})
+            } else {
+                let comp_hdr = self.read_range(entry.file_offset, 4)?;
+                let comp_len = u32::from_le_bytes(comp_hdr[0..4].try_into().unwrap()) as u64;
+                let meta_buf = self.read_range(entry.file_offset + 4 + comp_len, meta_len)?;
+                serde_json::from_slice(&meta_buf)?
+            };
+            // Do not silently truncate u32 SentencePiece tokens to u16; callers needing
+            // u32 tokens should use `fetch_tokens_u32`.
+            let tokens = if entry.token_count() == 0 || entry.is_u32_tokens() {
+                Vec::new()
+            } else {
+                self.fetch_tokens(id)?
+            };
+            return Ok(PassageRecord {
+                id,
+                text,
+                timestamp,
+                source,
+                meta,
+                tokens,
+            });
+        }
+
         let record_offset = entry
             .file_offset
             .checked_sub(RECORD_HEADER_BYTES)
@@ -938,7 +1111,6 @@ impl PassageStore {
         let source = u32::from_le_bytes(header[12..16].try_into().unwrap());
         let text_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
         let meta_len = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
-        let token_len = u16::from_le_bytes(header[24..26].try_into().unwrap()) as usize;
 
         let payload = self.read_range(entry.file_offset, text_len + meta_len)?;
         let text = String::from_utf8(payload[..text_len].to_vec())?;
@@ -947,7 +1119,8 @@ impl PassageStore {
         } else {
             serde_json::from_slice(&payload[text_len..text_len + meta_len])?
         };
-        let tokens = if token_len == 0 {
+        // Avoid silently truncating u32 tokens to u16; use `fetch_tokens_u32` for u32 spans.
+        let tokens = if entry.token_count() == 0 || entry.is_u32_tokens() {
             Vec::new()
         } else {
             self.fetch_tokens(id)?
@@ -984,25 +1157,33 @@ impl PassageStore {
     }
 
     /// Parallel batch fetch using `workers` threads (maps to `EngineConfig::io_read_workers`).
+    ///
+    /// Reuses a cached per-worker-count Rayon pool (instead of spawning threads per query)
+    /// and initializes per-worker Zstd decompressors via `map_init` to avoid `Mutex` contention.
     pub fn fetch_many_parallel(
         &self,
         ids: &[u64],
         workers: usize,
     ) -> Result<Vec<(u64, String)>, PassageError> {
         let workers = workers.max(1);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .build()
-            .map_err(|e| PassageError::Io(std::io::Error::other(e)))?;
+        let pool = cached_io_pool(workers)?;
         pool.install(|| {
             let out: Result<Vec<(usize, u64, String)>, PassageError> = ids
                 .par_iter()
                 .enumerate()
-                .map(|(orig_idx, &id)| {
-                    let entry = self.entry(id)?;
-                    let text = self.decode_text_entry(entry)?;
-                    Ok((orig_idx, id, text))
-                })
+                .map_init(
+                    || {
+                        self.zstd
+                            .as_ref()
+                            .and_then(|z| z.new_decompressor().ok())
+                    },
+                    |zstd_dec, (orig_idx, &id)| {
+                        let entry = self.entry(id)?;
+                        let text =
+                            self.decode_text_entry_with_zstd(entry, zstd_dec.as_mut())?;
+                        Ok((orig_idx, id, text))
+                    },
+                )
                 .collect();
             let mut ok = out?;
             ok.sort_unstable_by_key(|r| r.0);
@@ -1060,6 +1241,7 @@ impl PassageStore {
             chunk_target: None,
             fsst_train_ms: None,
             fsst_n_symbols: None,
+            zstd_train_ms: None,
         };
         std::fs::write(
             dir.join("manifest.json"),
@@ -1112,27 +1294,35 @@ impl PassageStore {
             chunk_target: None,
             fsst_train_ms: Some(train_ms),
             fsst_n_symbols: Some(codec.n_symbols()),
+            zstd_train_ms: None,
         };
         std::fs::write(
             dir.join("manifest.json"),
             serde_json::to_string_pretty(&manifest)?,
         )?;
 
-        let mut data_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(dir.join("passages.bin"))?;
-        let mut idx_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(dir.join("passages.idx"))?;
+        let mut data_file = BufWriter::with_capacity(
+            8 * 1024 * 1024,
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("passages.bin"))?,
+        );
+        let mut idx_file = BufWriter::with_capacity(
+            8 * 1024 * 1024,
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("passages.idx"))?,
+        );
 
         // Text-only FSST layout: contiguous `[comp_len:u32][fsst…]` blobs (no 28 B
         // record headers). `passages.idx` provides O(1) (offset, unc_len); WAL
         // append still writes full headers when tokens/meta are needed.
         let mut file_offset = 0u64;
+        let mut entries_buf: Vec<PassageIndexEntry> = Vec::with_capacity(texts.len());
         let progress = (texts.len() / 20).max(1);
         for (i, text) in texts.iter().enumerate() {
             let plain = text.as_bytes();
@@ -1141,13 +1331,12 @@ impl PassageStore {
             let text_len = plain.len() as u32;
             data_file.write_all(&comp_len.to_le_bytes())?;
             data_file.write_all(&compressed)?;
-            let entry = PassageIndexEntry {
+            entries_buf.push(PassageIndexEntry {
                 file_offset,
                 text_len,
                 token_len: 0,
                 token_offset: 0,
-            };
-            idx_file.write_all(bytemuck::bytes_of(&entry))?;
+            });
             file_offset += 4 + compressed.len() as u64;
             if (i + 1) % progress == 0 || i + 1 == texts.len() {
                 eprintln!(
@@ -1158,8 +1347,11 @@ impl PassageStore {
                 );
             }
         }
-        data_file.sync_all()?;
-        idx_file.sync_all()?;
+        idx_file.write_all(bytemuck::cast_slice(&entries_buf))?;
+        data_file.flush()?;
+        idx_file.flush()?;
+        data_file.get_ref().sync_all()?;
+        idx_file.get_ref().sync_all()?;
         drop(data_file);
         drop(idx_file);
         drop(codec);
@@ -1223,7 +1415,9 @@ impl PassageStore {
         eprintln!(
             "training Zstd dict: samples={sample_n} dict_bytes={dict_bytes} level={level} chunk={chunk_target} …"
         );
+        let t_dict = std::time::Instant::now();
         let dict = Self::train_zstd_dict(&samples, dict_bytes)?;
+        let zstd_train_ms = t_dict.elapsed().as_secs_f64() * 1000.0;
         std::fs::write(dir.join("zstd.dict"), &dict)?;
 
         let manifest = PassageManifest {
@@ -1237,6 +1431,7 @@ impl PassageStore {
             chunk_target: Some(chunk_target),
             fsst_train_ms: None,
             fsst_n_symbols: None,
+            zstd_train_ms: Some(zstd_train_ms),
         };
         std::fs::write(
             dir.join("manifest.json"),
@@ -1245,16 +1440,22 @@ impl PassageStore {
 
         let codec = ZstdCodec::from_dict_bytes(dict, level)?;
 
-        let mut data_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(dir.join("passages.bin"))?;
-        let mut idx_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(dir.join("passages.idx"))?;
+        let mut data_file = BufWriter::with_capacity(
+            8 * 1024 * 1024,
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("passages.bin"))?,
+        );
+        let mut idx_file = BufWriter::with_capacity(
+            8 * 1024 * 1024,
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("passages.idx"))?,
+        );
 
         let mut file_offset = 0u64;
         let mut chunk_plain = Vec::with_capacity(chunk_target + 1024);
@@ -1267,7 +1468,7 @@ impl PassageStore {
                            chunk_meta: &mut Vec<(u32, u32)>,
                            pending_ids: &mut Vec<usize>,
                            entries_buf: &mut Vec<PassageIndexEntry>,
-                           data_file: &mut File,
+                           data_file: &mut BufWriter<File>,
                            file_offset: &mut u64,
                            codec: &ZstdCodec|
          -> Result<(), PassageError> {
@@ -1333,17 +1534,34 @@ impl PassageStore {
         )?;
 
         // Write index in passage-id order (entries_buf already sequential).
-        for entry in &entries_buf {
-            idx_file.write_all(bytemuck::bytes_of(entry))?;
-        }
-        data_file.sync_all()?;
-        idx_file.sync_all()?;
+        idx_file.write_all(bytemuck::cast_slice(&entries_buf))?;
+        data_file.flush()?;
+        idx_file.flush()?;
+        data_file.get_ref().sync_all()?;
+        idx_file.get_ref().sync_all()?;
         drop(data_file);
         drop(idx_file);
         drop(codec);
 
         Self::open(dir)
     }
+}
+
+fn cached_io_pool(workers: usize) -> Result<Arc<rayon::ThreadPool>, PassageError> {
+    static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+    let map = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    if let Some(p) = guard.get(&workers) {
+        return Ok(Arc::clone(p));
+    }
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .map_err(|e| PassageError::Io(std::io::Error::other(e)))?,
+    );
+    guard.insert(workers, Arc::clone(&pool));
+    Ok(pool)
 }
 
 #[cfg(test)]
@@ -1478,5 +1696,34 @@ mod tests {
             store.fetch_text(new_id).unwrap(),
             "wal ingested passage the quick brown fox"
         );
+        // Codec-aware fetch_record works for both text-only FSST and WAL-appended FSST.
+        assert_eq!(store.fetch_record(0).unwrap().text, train_texts[0]);
+        let wal_rec = store.fetch_record(new_id).unwrap();
+        assert_eq!(wal_rec.text, "wal ingested passage the quick brown fox");
+        assert_eq!(wal_rec.timestamp, 9);
+        assert_eq!(wal_rec.source, 1);
+    }
+
+    #[test]
+    fn zstd_rejects_append_and_supports_fetch_record() {
+        let texts: Vec<String> = (0..32)
+            .map(|i| format!("zstd passage {i} quick brown fox"))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let zdir = dir.path().join("zstd_cross");
+        let mut store =
+            PassageStore::build_zstd_texts(&zdir, &texts, 32 * 1024, 16, DEFAULT_ZSTD_LEVEL)
+                .unwrap();
+        assert_eq!(store.fetch_record(0).unwrap().text, texts[0]);
+        assert!(store
+            .append(PassageRecord {
+                id: 0,
+                text: "fail".into(),
+                timestamp: 0,
+                source: 0,
+                meta: serde_json::json!({}),
+                tokens: Vec::new(),
+            })
+            .is_err());
     }
 }

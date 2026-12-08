@@ -819,7 +819,9 @@ impl Gemma2Embedder {
             vocab_map: HashMap::new(),
             bpe_merges: HashMap::new(),
         };
-        embedder.pin_query_prefix(DEFAULT_QUERY_TASK_PREFIX);
+        if embedder.ple_model_proj.is_none() {
+            embedder.pin_query_prefix(DEFAULT_QUERY_TASK_PREFIX);
+        }
         Ok(embedder)
     }
 
@@ -901,7 +903,9 @@ impl Gemma2Embedder {
         let tok_path = dir.join("tokenizer.json");
         if tok_path.exists() {
             embedder.load_tokenizer_json(&tok_path)?;
-            embedder.pin_query_prefix(DEFAULT_QUERY_TASK_PREFIX);
+            if embedder.ple_model_proj.is_none() {
+                embedder.pin_query_prefix(DEFAULT_QUERY_TASK_PREFIX);
+            }
         }
         Ok(embedder)
     }

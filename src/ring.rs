@@ -9,7 +9,7 @@ use crate::block::{source, PaxBlock64, VECTORS_PER_BLOCK};
 use crate::eden::EdenFit;
 use crate::embed::dot;
 use crate::encoder::encode_pending_embeddings_eden;
-use crate::lowprec::{Fp16Vec768, Int8Vec768, EMBED_DIMS_768};
+use crate::lowprec::{Int8Vec768, EMBED_DIMS_768};
 
 #[derive(Debug, Clone)]
 pub struct PendingVector {
@@ -32,18 +32,11 @@ impl PendingVector {
         source: u32,
         text: String,
     ) -> Self {
-        let (embedding_f16, embedding_i8) = if embedding.len() == EMBED_DIMS_768 {
-            let f16v = Fp16Vec768::from_f32(&embedding);
-            let i8v = Int8Vec768::from_f32(&embedding);
-            (Some(Box::new(f16v.data)), Some(Box::new(i8v)))
-        } else {
-            (None, None)
-        };
         Self {
             passage_id,
             embedding,
-            embedding_f16,
-            embedding_i8,
+            embedding_f16: None,
+            embedding_i8: None,
             timestamp,
             source,
             text,

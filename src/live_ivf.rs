@@ -56,7 +56,7 @@ impl LiveIvfIndex {
         eden: EdenFit,
     ) -> Result<Self, LiveIvfError> {
         let dir = dir.as_ref().to_path_buf();
-        let (blocks, mut ivf) = if dir.join("ivf.json").exists() {
+        let (mut blocks, mut ivf) = if dir.join("ivf.json").exists() {
             crate::ivf::load_ivf_index(&dir)?
         } else {
             (
@@ -85,6 +85,20 @@ impl LiveIvfIndex {
             None
         };
         let delta = DeltaBuffer::open_or_create(dir.join("delta"), dims, Some(eden.clone()))?;
+        // Replay durable main-slab tombstones persisted in delta WAL.
+        if !delta.external_tombstones().is_empty() && !ivf.row_perm.is_empty() {
+            let ext: HashSet<u64> = delta.external_tombstones().iter().copied().collect();
+            for (packed, rid) in ivf.row_perm.iter_mut().enumerate() {
+                if *rid != u32::MAX && ext.contains(&(*rid as u64)) {
+                    *rid = u32::MAX;
+                    let bi = packed / VECTORS_PER_BLOCK;
+                    let slot = packed % VECTORS_PER_BLOCK;
+                    if let Some(b) = blocks.get_mut(bi) {
+                        b.set_tombstone(slot);
+                    }
+                }
+            }
+        }
         let rotation = match OrthogonalRotation::load_dir(&dir)? {
             Some(rot) => {
                 if rot.rows() != dims {
@@ -193,6 +207,10 @@ impl LiveIvfIndex {
     }
 
     /// Insert a precomputed embedding (TTFQ path — excludes text embedding time).
+    ///
+    /// Durably appends to the WAL-backed delta buffer (immediately queryable with exact
+    /// fp32 scoring for fresh rows). Stage-2 file appends are batched at `compact_delta`
+    /// to avoid per-vector `sync_all` + mmap reopen overhead.
     pub fn insert_vector(
         &mut self,
         emb: &[f32],
@@ -208,6 +226,46 @@ impl LiveIvfIndex {
             )));
         }
         let emb_rot = self.rotation.rotate_query(emb);
+        self.insert_rotated_single(&emb_rot, timestamp, source_mask)
+    }
+
+    /// Insert a batch of precomputed (unrotated) embeddings using batched rotation.
+    pub fn insert_vectors_batch(
+        &mut self,
+        embs: &[f32],
+        n: usize,
+        timestamp: u32,
+        source_mask: u32,
+    ) -> Result<Vec<u64>, LiveIvfError> {
+        let in_dims = self.rotation.cols();
+        if embs.len() != n * in_dims {
+            return Err(LiveIvfError::Msg(format!(
+                "batch len {} != {} * {}",
+                embs.len(),
+                n,
+                in_dims
+            )));
+        }
+        let rotated = self.rotation.rotate_batch(embs, n);
+        let d = self.dims;
+        let mut ids = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = self.insert_rotated_single(
+                &rotated[i * d..(i + 1) * d],
+                timestamp,
+                source_mask,
+            )?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    fn insert_rotated_single(
+        &mut self,
+        emb_rot: &[f32],
+        timestamp: u32,
+        source_mask: u32,
+    ) -> Result<u64, LiveIvfError> {
         let id = self.next_id;
         self.next_id += 1;
         let src = if source_mask == 0 {
@@ -215,18 +273,7 @@ impl LiveIvfIndex {
         } else {
             source_mask
         };
-        self.delta.append(id, &emb_rot, timestamp, src)?;
-        // Keep Stage-2 contiguous for ids that continue from `meta.n`.
-        if self.config.stage2_rerank {
-            if let Some(s2) = self.stage2.as_mut() {
-                if id == s2.meta().n as u64 {
-                    let bits = Stage2Bits::from_u8(self.config.stage2_bits).ok_or_else(|| {
-                        LiveIvfError::Msg(format!("bad stage2 bits {}", self.config.stage2_bits))
-                    })?;
-                    s2.append_rows(|_| emb_rot.as_slice(), 1, bits)?;
-                }
-            }
-        }
+        self.delta.append(id, emb_rot, timestamp, src)?;
         if self.ivf.nlist == 0 {
             if self.live_count() >= self.config.ivf_auto_promote_threshold {
                 let nlist = self
@@ -270,6 +317,32 @@ impl LiveIvfIndex {
         nprobe: usize,
         shortlist_cand: usize,
     ) -> Result<QueryVectorResult, LiveIvfError> {
+        let res = self.query_vector_scored(
+            query,
+            nprobe,
+            shortlist_cand,
+            self.config.stage2_top_k,
+        )?;
+        Ok(QueryVectorResult {
+            ids: res.hits.into_iter().map(|(id, _)| id).collect(),
+            scan_ms: res.scan_ms,
+            stage2_ms: res.stage2_ms,
+            centroid_ms: res.centroid_ms,
+        })
+    }
+
+    /// Scan IVF + delta; optional Stage-2; return `(corpus_id, score)` pairs + timers.
+    ///
+    /// Wires `prefix_ip` into `rerank_top_k_with_prefix` (supporting `Residual4Bit`/`Residual2Bit`)
+    /// and scores fresh un-compacted delta rows (`id >= stage2.meta().n`) via exact fp32 dot
+    /// product against the rotated query.
+    pub fn query_vector_scored(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        shortlist_cand: usize,
+        stage2_top_k: usize,
+    ) -> Result<ScoredQueryResult, LiveIvfError> {
         let q_rot = self.rotation.rotate_query(query);
         let query: &[f32] = &q_rot;
         let mut cfg = self.config.clone();
@@ -279,20 +352,38 @@ impl LiveIvfIndex {
 
         // Scan timer matches retrieval-bench: excludes plan build, includes centroid select.
         let t_scan = Instant::now();
-        let (ids, centroid_ms) = if self.delta.is_empty() {
+        // (corpus_id, scan_score, prefix_ip)
+        let (candidates, centroid_ms): (Vec<(usize, f32, f32)>, f64) = if self.delta.is_empty() {
             // Fast path: identical to retrieval-bench IVF scan (no shortlist merge).
             if self.ivf.nlist > 0 && !self.blocks.is_empty() {
-                let (clusters, centroid_ms) = self.ivf.select_clusters_timed(query, nprobe);
+                let (clusters, centroid_ms) = self.ivf.select_clusters_timed_with_probe(
+                    query,
+                    nprobe,
+                    self.config.omeans_probe_cells,
+                );
                 let hits =
                     scan_ivf_blocks_with_clusters(&self.blocks, &plan, &cfg, &self.ivf, &clusters);
-                (self.ivf.remap_hits(&hits), centroid_ms)
+                let mut out = Vec::with_capacity(hits.len());
+                for h in &hits {
+                    let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
+                    if let Some(&r) = self.ivf.row_perm.get(packed) {
+                        if r != u32::MAX {
+                            out.push((r as usize, h.score, h.prefix_ip));
+                        }
+                    }
+                }
+                (out, centroid_ms)
             } else {
                 (Vec::new(), 0.0)
             }
         } else {
             let mut shortlist = Shortlist::new(shortlist_cand);
             let centroid_ms = if self.ivf.nlist > 0 && !self.blocks.is_empty() {
-                let (clusters, centroid_ms) = self.ivf.select_clusters_timed(query, nprobe);
+                let (clusters, centroid_ms) = self.ivf.select_clusters_timed_with_probe(
+                    query,
+                    nprobe,
+                    self.config.omeans_probe_cells,
+                );
                 for h in
                     scan_ivf_blocks_with_clusters(&self.blocks, &plan, &cfg, &self.ivf, &clusters)
                 {
@@ -302,72 +393,110 @@ impl LiveIvfIndex {
             } else {
                 0.0
             };
-            let delta_blocks = self.delta.query_blocks();
-            let delta_id_map = self.delta.query_id_map();
+            // Scan sealed delta blocks by reference (zero clone) + optional stack open block.
+            let sealed = self.delta.sealed_blocks();
+            let sealed_count = sealed.len() as u32;
             let delta_base = self.blocks.len() as u32;
-            let mut delta_sl = Shortlist::new(shortlist_cand);
-            scan_blocks_into(&delta_blocks, &plan, &cfg, &mut delta_sl, None, None);
-            for h in delta_sl.into_sorted() {
-                shortlist.push(ScoredHit {
-                    id: crate::block::VectorId::new(delta_base + h.id.block, h.id.slot),
-                    score: h.score,
-                    prefix_ip: h.prefix_ip,
-                });
+            if !sealed.is_empty() {
+                let mut delta_sl = Shortlist::new(shortlist_cand);
+                scan_blocks_into(sealed, &plan, &cfg, &mut delta_sl, None, None);
+                for h in delta_sl.into_sorted() {
+                    shortlist.push(ScoredHit {
+                        id: crate::block::VectorId::new(delta_base + h.id.block, h.id.slot),
+                        score: h.score,
+                        prefix_ip: h.prefix_ip,
+                    });
+                }
+            }
+            if let Some(open_blk) = self.delta.encode_open_block_opt() {
+                let mut open_sl = Shortlist::new(shortlist_cand);
+                scan_blocks_into(
+                    std::slice::from_ref(&open_blk),
+                    &plan,
+                    &cfg,
+                    &mut open_sl,
+                    None,
+                    None,
+                );
+                for h in open_sl.into_sorted() {
+                    shortlist.push(ScoredHit {
+                        id: crate::block::VectorId::new(
+                            delta_base + sealed_count,
+                            h.id.slot,
+                        ),
+                        score: h.score,
+                        prefix_ip: h.prefix_ip,
+                    });
+                }
             }
             let scanned = shortlist.into_sorted();
-            let mut ids = Vec::with_capacity(scanned.len());
+            let slot_ids = self.delta.slot_ids();
+            let open_ids = self.delta.open_ids();
+            let mut out = Vec::with_capacity(scanned.len());
             for h in &scanned {
                 if h.id.block >= delta_base {
                     let local = (h.id.block - delta_base) as usize;
-                    let packed = local * VECTORS_PER_BLOCK + h.id.slot as usize;
-                    if let Some(&id) = delta_id_map.get(packed) {
+                    let id_opt = if local < sealed.len() {
+                        let packed = local * VECTORS_PER_BLOCK + h.id.slot as usize;
+                        slot_ids.get(packed).copied()
+                    } else {
+                        open_ids.get(h.id.slot as usize).copied()
+                    };
+                    if let Some(id) = id_opt {
                         if id != u64::MAX {
-                            ids.push(id as usize);
+                            out.push((id as usize, h.score, h.prefix_ip));
                         }
                     }
                 } else {
                     let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
                     if let Some(&r) = self.ivf.row_perm.get(packed) {
                         if r != u32::MAX {
-                            ids.push(r as usize);
+                            out.push((r as usize, h.score, h.prefix_ip));
                         }
                     }
                 }
             }
-            (ids, centroid_ms)
+            (out, centroid_ms)
         };
         let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
 
-        let mut ids = ids;
+        let mut hits: Vec<(usize, f32)> = Vec::new();
         let mut stage2_ms = 0.0;
         if self.config.stage2_rerank {
             if let Some(s2) = self.stage2.as_ref() {
                 let t1 = Instant::now();
                 let n_s2 = s2.meta().n;
-                // Rows beyond Stage-2 (fresh delta inserts) keep scan order and
-                // are merged back after quantized refine of in-range ids.
-                let mut pending_new: Vec<usize> = Vec::new();
-                let mut in_range: Vec<usize> = Vec::with_capacity(ids.len());
-                for &id in &ids {
+                let mut pending_new: Vec<(usize, f32)> = Vec::new();
+                let mut in_range: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
+                for &(id, scan_sc, prefix_ip) in &candidates {
                     if id < n_s2 {
-                        in_range.push(id);
+                        in_range.push((id, prefix_ip));
                     } else {
-                        pending_new.push(id);
+                        let exact_sc = self
+                            .delta
+                            .embedding_for_id(id as u64)
+                            .map(|emb| crate::embed::dot(query, emb))
+                            .unwrap_or(scan_sc);
+                        pending_new.push((id, exact_sc));
                     }
                 }
-                let top = s2.rerank_top_k(query, &in_range, self.config.stage2_top_k);
+                let eff_k = stage2_top_k.max(1);
+                let mut top = s2.rerank_top_k_with_prefix(query, &in_range, eff_k);
                 stage2_ms = t1.elapsed().as_secs_f64() * 1000.0;
-                ids = top.into_iter().map(|(i, _)| i).collect();
-                // Fresh delta ids first so TTFQ visibility is immediate.
                 if !pending_new.is_empty() {
-                    pending_new.append(&mut ids);
-                    ids = pending_new;
+                    top.extend(pending_new);
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    top.truncate(eff_k);
                 }
+                hits = top;
             }
         }
+        if hits.is_empty() && !candidates.is_empty() {
+            hits = candidates.into_iter().map(|(id, sc, _)| (id, sc)).collect();
+        }
 
-        Ok(QueryVectorResult {
-            ids,
+        Ok(ScoredQueryResult {
+            hits,
             scan_ms,
             stage2_ms,
             centroid_ms,
@@ -413,18 +542,26 @@ impl LiveIvfIndex {
             let plan = pipe.build_plan(query);
 
             let t_scan = Instant::now();
-            let (clusters, centroid_ms) = self.ivf.select_clusters_timed(query, nprobe);
+            let (clusters, centroid_ms) = self.ivf.select_clusters_timed_with_probe(
+                query,
+                nprobe,
+                self.config.omeans_probe_cells,
+            );
             let wave1_n = (clusters.len() / 3).clamp(1, 24).min(clusters.len());
             let (w1_clusters, w2_clusters) = clusters.split_at(wave1_n);
 
             // Wave 1 Stage-1 scan on closest clusters.
             let w1_hits =
                 scan_ivf_blocks_with_clusters(&self.blocks, &plan, &cfg, &self.ivf, w1_clusters);
-            let w1_ids = self.ivf.remap_hits(&w1_hits);
-
-            // Submit Wave-1 provisional top-256 candidates to io_uring immediately (non-blocking).
-            let mut prefetch_pairs: Vec<(usize, f32)> =
-                w1_ids.iter().take(256).map(|&id| (id, 0.0)).collect();
+            let mut prefetch_pairs: Vec<(usize, f32)> = Vec::with_capacity(w1_hits.len().min(256));
+            for h in w1_hits.iter().take(256) {
+                let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
+                if let Some(&r) = self.ivf.row_perm.get(packed) {
+                    if r != u32::MAX {
+                        prefetch_pairs.push((r as usize, h.prefix_ip));
+                    }
+                }
+            }
             prefetch_pairs.sort_unstable_by_key(|&(id, _)| id);
             prefetch_pairs.dedup_by_key(|p| p.0);
             let inflight = s2.iouring_submit_wave(&prefetch_pairs)?;
@@ -456,11 +593,22 @@ impl LiveIvfIndex {
             }
             let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
 
-            let final_ids = self.ivf.remap_hits(&merged_hits);
+            let mut final_pairs: Vec<(usize, f32)> = Vec::with_capacity(merged_hits.len());
+            for h in &merged_hits {
+                let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
+                if let Some(&r) = self.ivf.row_perm.get(packed) {
+                    if r != u32::MAX {
+                        final_pairs.push((r as usize, h.prefix_ip));
+                    }
+                }
+            }
             let t_s2 = Instant::now();
             let n_s2 = s2.meta().n;
-            let final_set: HashSet<usize> =
-                final_ids.iter().copied().filter(|&id| id < n_s2).collect();
+            let final_set: HashSet<usize> = final_pairs
+                .iter()
+                .map(|&(id, _)| id)
+                .filter(|&id| id < n_s2)
+                .collect();
 
             // Drain Wave-1 completions (already serviced during Wave-2 scan!).
             let mut scored: Vec<(usize, f32)> = Vec::with_capacity(final_set.len());
@@ -476,11 +624,10 @@ impl LiveIvfIndex {
             }
 
             // Submit io_uring reads ONLY for newly discovered Wave-2 shortlist candidates.
-            let remaining: Vec<(usize, f32)> = final_ids
+            let remaining: Vec<(usize, f32)> = final_pairs
                 .iter()
                 .copied()
-                .filter(|&id| id < n_s2 && !already_scored.contains(&id))
-                .map(|id| (id, 0.0))
+                .filter(|&(id, _)| id < n_s2 && !already_scored.contains(&id))
                 .collect();
             if !remaining.is_empty() {
                 scored.extend(s2.score_pairs_all(query, &remaining));
@@ -525,7 +672,7 @@ impl LiveIvfIndex {
         let n = ids.len();
         let d = self.dims;
         let encoder = crate::encoder::EdenPrefixEncoder::new(d, self.eden.clone());
-        let (blocks, ivf) = crate::ivf::encode_ivf_packed(
+        let (blocks, ivf) = crate::ivf::encode_ivf_packed_with_opts(
             &encoder,
             |i| &embs[i * d..(i + 1) * d],
             n,
@@ -533,6 +680,7 @@ impl LiveIvfIndex {
             d,
             seed,
             source::DOC,
+            crate::ivf::FitEmeansOpts::from_engine(&self.config),
         );
         // Remap row_perm to corpus ids (encode_ivf_packed uses 0..n indices).
         let mut remapped = ivf;
@@ -584,8 +732,12 @@ impl LiveIvfIndex {
                 secs: t0.elapsed().as_secs_f64(),
             });
         }
-        let (ids, embs) = self.delta.live_rows();
+        let (ids, embs, ts_vec, src_vec) = self.delta.live_rows_with_meta();
         if ids.is_empty() {
+            // Persist any main-slab tombstones before clearing WAL.
+            if !self.delta.external_tombstones().is_empty() {
+                self.save_main()?;
+            }
             self.delta.clear_atomic()?;
             return Ok(CompactStats {
                 n_compacted: 0,
@@ -631,8 +783,8 @@ impl LiveIvfIndex {
                 let mut slot_rows = [u32::MAX; VECTORS_PER_BLOCK];
                 for (s, &ji) in chunk.iter().enumerate() {
                     refs.push(&embs[ji * d..(ji + 1) * d]);
-                    ts.push(ids[ji] as u32);
-                    src.push(source::DOC);
+                    ts.push(ts_vec[ji]);
+                    src.push(src_vec[ji]);
                     slot_rows[s] = ids[ji] as u32;
                 }
                 let mut block = encode_block_with_fit(&refs, &ts, &src, d, Some(&self.eden));
@@ -715,6 +867,14 @@ impl LiveIvfIndex {
 #[derive(Debug, Clone)]
 pub struct QueryVectorResult {
     pub ids: Vec<usize>,
+    pub scan_ms: f64,
+    pub stage2_ms: f64,
+    pub centroid_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScoredQueryResult {
+    pub hits: Vec<(usize, f32)>,
     pub scan_ms: f64,
     pub stage2_ms: f64,
     pub centroid_ms: f64,

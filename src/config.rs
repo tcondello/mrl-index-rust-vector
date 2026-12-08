@@ -149,8 +149,15 @@ impl ScanConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !(16..=4096).contains(&self.shortlist_cand) {
-            return Err("shortlist_cand must be in [16, 4096]".into());
+        #[cfg(feature = "ablation")]
+        const MIN_SHORTLIST: usize = 16;
+        #[cfg(not(feature = "ablation"))]
+        const MIN_SHORTLIST: usize = 256;
+        if !(MIN_SHORTLIST..=4096).contains(&self.shortlist_cand) {
+            return Err(format!(
+                "shortlist_cand ({}) must be in [{MIN_SHORTLIST}, 4096]",
+                self.shortlist_cand
+            ));
         }
         if !(0.80..=1.20).contains(&self.cs_tolerance) {
             return Err("cs_tolerance must be in [0.80, 1.20]".into());
@@ -246,7 +253,7 @@ pub struct EngineConfig {
     /// Zstd dictionary size in bytes when `passages_zstd` (64–112 KiB typical).
     #[serde(default = "default_passages_zstd_dict_bytes")]
     pub passages_zstd_dict_bytes: usize,
-    /// Passage text compression mode (default [`PassageCompression::None`]).
+    /// Passage text compression mode (default [`PassageCompression::Fsst`]).
     /// When `passages_zstd` is true and this is `None`, behaves as `ZstdDict`.
     #[serde(default)]
     pub passage_compression: PassageCompression,
@@ -256,13 +263,14 @@ pub struct EngineConfig {
     /// Promote flat delta-only (0-centroid) indexes to IVF past this row count.
     #[serde(default = "default_ivf_auto_promote_threshold")]
     pub ivf_auto_promote_threshold: usize,
-    /// Stage-2 I/O / residency policy (default [`Stage2IoMode::Auto`]).
+    /// Stage-2 I/O / residency policy (default [`Stage2IoMode::ParallelPread`]).
     #[serde(default)]
     pub stage2_io_mode: Stage2IoMode,
     /// Auto threshold: prefer `MmapPrefault` at or below this Stage-2 file size.
     #[serde(default = "default_stage2_auto_mmap_bytes")]
     pub stage2_auto_mmap_bytes: u64,
-    /// Stage-2 layout: full 768-d vs residual `64..768` (default [`Stage2QuantMode::Full4Bit`]).
+    /// Stage-2 layout: full `0..stage2_dims` ([`Stage2QuantMode::Full4Bit`], supports 2/4/8-bit
+    /// via `stage2_bits`) vs residual `64..stage2_dims` (`Residual4Bit` / `Residual2Bit`).
     #[serde(default)]
     pub stage2_quant_mode: Stage2QuantMode,
     /// Opt-in `MADV_WILLNEED` on `.pax` slabs at open (default off).
@@ -309,6 +317,13 @@ fn default_omeans_probe_cells() -> usize {
 }
 
 impl Default for EngineConfig {
+    /// Locked zero-config engine defaults (`embed_dims = 768`, `EdenProd`, `Full64b`,
+    /// `shortlist_cand = 256`, `stage2_bits = 8`, `ParallelPread`, `Fsst`, auto-rank
+    /// `stage2_dims = None`).
+    ///
+    /// Leaves `ivf_nlist = None` and `stage2_rerank = false` so flat-segment callers
+    /// stay 64 B/vec by default; use [`Self::embedding_gemma2_profile`] (or set
+    /// `ivf_nlist`/`stage2_rerank` explicitly) for the full IVF + Stage-2 stack.
     fn default() -> Self {
         Self {
             // Full64b matches the historical production path (S4 scored under the
@@ -459,6 +474,16 @@ impl EngineConfig {
             if self.stage2_bits != 2 && self.stage2_bits != 4 && self.stage2_bits != 8 {
                 return Err("stage2_bits must be 2, 4, or 8".into());
             }
+            match (self.stage2_quant_mode, self.stage2_bits) {
+                (Stage2QuantMode::Full4Bit, 2 | 4 | 8) => {}
+                (Stage2QuantMode::Residual4Bit, 4) => {}
+                (Stage2QuantMode::Residual2Bit, 2) => {}
+                (mode, bits) => {
+                    return Err(format!(
+                        "incompatible stage2_quant_mode ({mode:?}) and stage2_bits ({bits}): Residual4Bit requires 4-bit, Residual2Bit requires 2-bit"
+                    ));
+                }
+            }
             if let Some(sd) = self.stage2_dims {
                 if sd < 64 || sd > self.embed_dims {
                     return Err(format!(
@@ -588,5 +613,28 @@ mod tests {
         assert!(cfg.validate().unwrap_err().contains("stage2_dims"));
         cfg.stage2_dims = None;
         assert!(cfg.validate().is_ok());
+
+        // Incompatible (stage2_quant_mode, stage2_bits) pairs are rejected.
+        cfg.stage2_quant_mode = Stage2QuantMode::Residual4Bit;
+        cfg.stage2_bits = 8;
+        assert!(cfg.validate().unwrap_err().contains("incompatible"));
+        cfg.stage2_bits = 4;
+        assert!(cfg.validate().is_ok());
+
+        cfg.stage2_quant_mode = Stage2QuantMode::Residual2Bit;
+        cfg.stage2_bits = 4;
+        assert!(cfg.validate().unwrap_err().contains("incompatible"));
+        cfg.stage2_bits = 2;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[cfg(not(feature = "ablation"))]
+    #[test]
+    fn enforces_shortlist_floor_256() {
+        let cfg = EngineConfig {
+            shortlist_cand: 64,
+            ..EngineConfig::default()
+        };
+        assert!(cfg.validate().unwrap_err().contains("shortlist_cand"));
     }
 }

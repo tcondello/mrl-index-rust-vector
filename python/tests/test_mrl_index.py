@@ -64,7 +64,7 @@ def test_live_add_ttfq_and_fsst_text_roundtrip(tmp_path):
     assert idx.len() == 256
 
     # Verify byte-exact UTF-8 roundtrip via FSST on base search
-    ids, scores, texts = idx.search(base[19], k=5, nprobe=16, shortlist=128)
+    ids, scores, texts = idx.search(base[19], k=5, nprobe=16, shortlist=256)
     assert int(ids[0]) == 19
     assert texts[0] == base_texts[19]
 
@@ -81,17 +81,33 @@ def test_live_add_ttfq_and_fsst_text_roundtrip(tmp_path):
     assert assigned == [256, 257, 258, 259]
     assert idx.len() == 260
 
-    ids_new, scores_new, texts_new = idx.search(new_vecs[0], k=5, nprobe=16, shortlist=128)
+    ids_new, scores_new, texts_new = idx.search(new_vecs[0], k=5, nprobe=16, shortlist=256)
     assert 256 in ids_new.tolist()
     pos = ids_new.tolist().index(256)
+    assert float(scores_new[pos]) > 0.9
     assert texts_new[pos] == new_texts[0]
 
     # Reopen and confirm WAL + FSST texts persisted across restart
     reopened = MrlIndex.open(idx_dir)
     assert reopened.len() == 260
-    ids_r, _, texts_r = reopened.search(new_vecs[2], k=5, nprobe=16, shortlist=128)
+    ids_r, _, texts_r = reopened.search(new_vecs[2], k=5, nprobe=16, shortlist=256)
     assert 258 in ids_r.tolist()
     assert texts_r[ids_r.tolist().index(258)] == new_texts[2]
+
+
+def test_small_corpus_bootstrap_build(tmp_path):
+    """Corpora with n < 16 must build cleanly in zero-centroid bootstrap mode."""
+    rng = np.random.default_rng(7)
+    vecs = rng.standard_normal((8, 256), dtype=np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    texts = [f"tiny doc {i}" for i in range(8)]
+    idx_dir = str(tmp_path / "idx_tiny")
+    idx = MrlIndex.build(idx_dir, vecs, texts=texts)
+    assert len(idx) == 8
+    ids, scores, hit_texts = idx.search(vecs[3], k=3)
+    assert int(ids[0]) == 3
+    assert float(scores[0]) > 0.9
+    assert hit_texts[0] == "tiny doc 3"
 
 
 def test_error_handling_raises_value_error(tmp_path):
