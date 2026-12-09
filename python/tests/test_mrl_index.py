@@ -145,3 +145,77 @@ def test_error_handling_raises_value_error(tmp_path):
         idx.search(np.ones((1, 2, 256), dtype=np.float32), k=5)
     with pytest.raises(ValueError):
         idx.search(np.ones((256,), dtype=np.float32), k=0)
+
+
+def test_build_from_files_f16_tsv_and_reopen(tmp_path):
+    vecs = _make_rank_512_vectors(n=1024, dims=768, rank=512, seed=19)
+    vec_path = tmp_path / "docs.f16bin"
+    vecs.astype(np.float16).tofile(vec_path)
+
+    tsv_path = tmp_path / "collection.tsv"
+    with tsv_path.open("w", encoding="utf-8") as f:
+        for i in range(1024):
+            f.write(f"{i}\tLoTTE passage {i} with UTF-8 café & π.\n")
+
+    idx_dir = str(tmp_path / "idx_stream_f16")
+    idx = MrlIndex.build_from_files(
+        idx_dir,
+        str(vec_path),
+        dims=768,
+        dtype="f16",
+        texts_path=str(tsv_path),
+        nlist=16,
+        sample_size=1024,
+    )
+    assert idx.len() == 1024
+    assert idx.dims == 768
+    assert idx.stage2_dims == 512
+
+    reopened = MrlIndex.open(idx_dir)
+    ids, scores, texts = reopened.search(vecs[77], k=5, nprobe=16, shortlist=256)
+    assert int(ids[0]) == 77
+    assert float(scores[0]) > 0.95
+    assert texts[0] == "LoTTE passage 77 with UTF-8 café & π."
+
+
+def test_build_from_files_f32_jsonl_and_validation(tmp_path):
+    import json
+
+    rng = np.random.default_rng(31)
+    vecs = rng.standard_normal((256, 256), dtype=np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    vec_path = tmp_path / "embeddings.bin"
+    vecs.tofile(vec_path)
+
+    jsonl_path = tmp_path / "texts.jsonl"
+    with jsonl_path.open("w", encoding="utf-8") as f:
+        for i in range(256):
+            f.write(json.dumps({"title": f"Doc {i}", "text": f"Body {i}"}) + "\n")
+
+    idx_dir = str(tmp_path / "idx_stream_jsonl")
+    idx = MrlIndex.build_from_files(
+        idx_dir,
+        str(vec_path),
+        dims=256,
+        dtype="f32",
+        texts_path=str(jsonl_path),
+        nlist=16,
+    )
+    assert len(idx) == 256
+    ids, scores, texts = idx.search(vecs[15], k=3, nprobe=16, shortlist=256)
+    assert int(ids[0]) == 15
+    assert float(scores[0]) > 0.95
+    assert texts[0] == "Doc 15 — Body 15"
+
+    # Vector-only streaming build + validation errors
+    vec_only_dir = str(tmp_path / "idx_stream_veconly")
+    idx_vo = MrlIndex.build_from_files(vec_only_dir, str(vec_path), dims=256, nlist=16)
+    ids_vo, _ = idx_vo.search(vecs[15], k=3, nprobe=16, shortlist=256)
+    assert int(ids_vo[0]) == 15
+
+    with pytest.raises(ValueError):
+        MrlIndex.build_from_files(str(tmp_path / "bad_dtype"), str(vec_path), dims=256, dtype="bf16")
+    with pytest.raises(ValueError):
+        MrlIndex.build_from_files(str(tmp_path / "bad_dim"), str(vec_path), dims=128)
+    with pytest.raises(RuntimeError):
+        MrlIndex.build_from_files(str(tmp_path / "bad_size"), str(vec_path), dims=260)
