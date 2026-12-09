@@ -249,9 +249,23 @@ All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated; `se
 
 ---
 
-## Explicit Overrides & Ablations
+## Explicit Overrides, Linux Cold/NVMe Profile & Ablations
 
-Production builds (`default = []`) lock the opinionated stack above. Explicit overrides remain available on `EngineConfig` (`Stage2QuantMode::Full4Bit`/`Residual4Bit`/`Residual2Bit`, `Stage2Bits::Bit2`/`Bit4`/`Bit8`, `Stage2IoMode::Mmap`/`MmapPrefault`/`IoUring`/`Auto`, `PassageCompression::ZstdDict`/`None`), alongside `Stage2Fp16Store` for raw-`f16` `ParallelPread` reranking and `LiveIvfIndex::query_vector_lookahead` for two-wave Linux `io_uring` overlap. Research ablations (`MidCodec::EdenB1`, `StrataDepth::L0Only`, and unrotated identity bypasses) require `--features ablation`.
+Production builds (`default = []`) lock `Stage2IoMode::ParallelPread` as the portable default (lowest warm working-set Stage-2 p50 latency across macOS and Linux).
+
+### Linux Cold / NVMe Profile (`Stage2IoMode::IoUring` + Lookahead)
+
+For cold NVMe / tiny-RAM Linux deployments where `stage2.bin` does not fit in page cache, opt in via `EngineConfig::linux_cold_nvme_profile()` (or `cfg.stage2_io_mode = Stage2IoMode::IoUring`) paired with `LiveIvfIndex::query_vector_lookahead`:
+
+| Regime / Metric (6.41M EnWiki, Linux) | Winner | Observed | Guidance |
+| :--- | :--- | :--- | :--- |
+| **Cold Max QPS** (NVMe-bound) | **`IoUring` + lookahead** | `330` vs `118` QPS (`2.8×`) | Use `EngineConfig::linux_cold_nvme_profile()` + `query_vector_lookahead` |
+| **Warm Stage-2 p50** (~13–15% residency) | **`ParallelPread` (default)** | `0.46 ms` vs `1.15 ms` | Keep default `ParallelPread` for steady laptop / working-set latency |
+| **Warm Max QPS** (~13–15% residency) | **`IoUring`** | `1,362` QPS | High-concurrency Linux throughput (trade-off vs. single-query p50) |
+
+*(Cold and warm reflect OS page-cache residency, not separate index formats; on non-Linux hosts `Stage2IoMode::IoUring` automatically falls back to `ParallelPread`.)*
+
+Explicit overrides remain available on `EngineConfig` (`Stage2QuantMode::Full4Bit`/`Residual4Bit`/`Residual2Bit`, `Stage2Bits::Bit2`/`Bit4`/`Bit8`, `Stage2IoMode::Mmap`/`MmapPrefault`/`IoUring`/`Auto`, `PassageCompression::ZstdDict`/`None`), alongside `Stage2Fp16Store` for raw-`f16` `ParallelPread` reranking. Research ablations (`MidCodec::EdenB1`, `StrataDepth::L0Only`, and unrotated identity bypasses) require `--features ablation`.
 
 ## Docs
 
