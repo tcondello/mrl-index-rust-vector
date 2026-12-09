@@ -6,6 +6,8 @@
 - **Cold Cache:** Evicted before every Cold pass via `posix_fadvise(POSIX_FADV_DONTNEED)` and verified `0.00%` residency via `mincore()`.
 - **Cold Open:** `5,274.0 ms` (warm open `1,096.7 ms`) | **Clean Query RSS:** `442.4 MiB` (`0.43 GiB`)
 
+> **Method note (cache state ⊥ backend):** Cold/Warm columns are Stage-2 page-cache residency (`mincore`), not synonyms for `ParallelPread` / `MmapPrefault`. Backends are swept independently under each residency. `ParallelPread` remains the locked portable default; `IoUring` (+ lookahead) is the Linux cold/NVMe opt-in profile.
+
 ## 1. `nprobe = 64, sl = 1024` (`target-cpu=native` AVX2/FMA)
 
 | Backend | Cache | `R@10` (`R@100`) | `stage2_ms` (p50 / p99) | Total ms (p50 / p99) | `1 QPS` (p50 / p99) | `10 QPS` (p50 / p99) | `Max QPS` (best `c`, p99) | Query RSS |
@@ -23,3 +25,30 @@
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `iouring+aligned512` | Cold | `0.00%` | `0.8250` (`0.7250`) | `178.88 / 532.08` | `9.5` (`c=2`, `5.3×` vs Pread) | `472 MiB` |
 | `lookahead+aligned512` | Cold | `0.00%` | `0.8250` (`0.7250`) | `151.63 / 332.05` | **`14.9`** (`c=4`, **`8.3×`** vs Pread) | `473 MiB` |
+
+## 3. Addendum — 4-Core / ~15 GiB Linux VM (`main` @ `069594d`)
+
+Re-run of `stage2_iouring_bench` (`target-cpu=native`, AVX-512 host) on the same EnWiki index after PR `#23` landed. Cold `mincore = 0.00%`; warm working-set residency ≈ `13–15%` (not full-file `MmapPrefault`).
+
+### Means across `nprobe ∈ {16,32,64,128,256}`, `sl = 1024`
+
+| Backend | mean Cold Max QPS | mean Warm Max QPS | mean Cold s2 p50 (ms) | mean Warm s2 p50 (ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| `ParallelPread` | 118.4 | 1126.7 | 109.60 | **0.46** |
+| `io_uring` | 272.0 | **1362.4** | 4.31 | 1.15 |
+| `io_uring` + lookahead | **330.2** | 1242.2 | **3.49** | 0.92 |
+
+### Decision (do not flip the locked default)
+
+1. Keep `EngineConfig::default()` on **`ParallelPread`** (portable + warm stage2 p50 winner).
+2. Ship **`IoUring` + lookahead** as the explicit Linux cold/NVMe profile for NVMe-bound cold Pareto sweeps.
+3. Publish **one** mapping per fixed cache regime; do not annotate hot/cold as backend labels.
+4. Absolute QPS differs across VMs (this addendum vs §1); use **within-machine backend ratios** and matched methodology, not cross-machine Max QPS.
+
+Canonical table for `nprobe = 64` on this VM:
+
+| Backend | Cold Max QPS | Warm Max QPS | Cold s2 p50 | Warm s2 p50 |
+| :--- | ---: | ---: | ---: | ---: |
+| `ParallelPread` | 143.1 | 1350.9 | 29.61 | **0.34** |
+| `io_uring` | 327.9 | **1421.6** | 4.97 | 1.14 |
+| `io_uring` + lookahead | **355.0** | 1164.5 | **3.31** | 0.88 |
