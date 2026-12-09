@@ -393,6 +393,22 @@ impl EngineConfig {
         }
     }
 
+    /// Explicit Linux cold / NVMe-bound profile: switches Stage-2 I/O to [`Stage2IoMode::IoUring`]
+    /// for use with [`crate::live_ivf::LiveIvfIndex::query_vector_lookahead`].
+    ///
+    /// - **Cold NVMe / tiny-RAM regime:** `io_uring` + two-wave lookahead delivers `~2.8×` higher
+    ///   cold throughput than `ParallelPread` (EnWiki 6.41M: `330` vs `118` QPS).
+    /// - **Warm working-set regime (~13–15% Stage-2 residency):** keep the default
+    ///   [`Stage2IoMode::ParallelPread`] for lower single-query latency (`0.46 ms` vs `1.15 ms`
+    ///   Stage-2 p50) and full macOS/Linux portability.
+    /// - On non-Linux targets, `Stage2IoMode::IoUring` falls back cleanly to `ParallelPread`.
+    pub fn linux_cold_nvme_profile() -> Self {
+        Self {
+            stage2_io_mode: Stage2IoMode::IoUring,
+            ..Self::embedding_gemma2_profile()
+        }
+    }
+
     /// Resolve Stage-2 encoded/scored dimensions:
     /// uses the auto-rank recommendation from the SVD spectrum (`rotation.recommended_stage2_dims()`)
     /// unless an explicit `stage2_dims` override is set (for ablations/tests).
@@ -636,5 +652,17 @@ mod tests {
             ..EngineConfig::default()
         };
         assert!(cfg.validate().unwrap_err().contains("shortlist_cand"));
+    }
+
+    #[test]
+    fn linux_cold_nvme_profile_uses_iouring_while_default_stays_parallel_pread() {
+        let def = EngineConfig::default();
+        assert_eq!(def.stage2_io_mode, Stage2IoMode::ParallelPread);
+
+        let cold = EngineConfig::linux_cold_nvme_profile();
+        assert_eq!(cold.stage2_io_mode, Stage2IoMode::IoUring);
+        assert!(cold.stage2_rerank);
+        assert_eq!(cold.stage2_bits, 8);
+        assert!(cold.validate().is_ok());
     }
 }
