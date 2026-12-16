@@ -20,6 +20,11 @@ use serde::{Deserialize, Serialize};
 
 pub const ROTATION_MAGIC: [u8; 4] = *b"OROT";
 pub const ROTATION_VERSION: u32 = 1;
+/// Version 2 appends the rotated corpus mean `μ_rot = Q μ` (`rows × 4 B` little-endian `f32`)
+/// immediately after the `rows × cols` matrix so Stage-2 / document quantization can subtract
+/// the shared anisotropic cone offset (`y_x = Q x - μ_rot`) while preserving exact ranking
+/// (`<Q q, Q x> = <Q q, Q x - μ_rot> + <Q q, μ_rot>`).
+pub const ROTATION_VERSION_V2: u32 = 2;
 pub const ROTATION_HEADER_BYTES: usize = 16;
 pub const ROTATION_BIN_FILE: &str = "rotation.f32";
 pub const ROTATION_META_FILE: &str = "rotation.json";
@@ -92,6 +97,10 @@ pub struct OrthogonalRotation {
     data: Vec<f32>,
     /// Auto-selected `stage2_dims` from the SVD variance spectrum (defaults to `rows`).
     recommended_stage2_dims: usize,
+    /// Optional rotated corpus mean `μ_rot = Q μ` (`len == rows`) fitted alongside covariance SVD.
+    /// Subtracting `μ_rot` from rotated documents (`Q x - μ_rot`) removes anisotropic cone offsets
+    /// parked in low-variance retained axes without changing inner-product ranking.
+    mean_rot: Option<Vec<f32>>,
 }
 
 impl OrthogonalRotation {
@@ -123,6 +132,7 @@ impl OrthogonalRotation {
             cols,
             data,
             recommended_stage2_dims: rec,
+            mean_rot: None,
         })
     }
 
@@ -138,6 +148,7 @@ impl OrthogonalRotation {
             cols: dims,
             data,
             recommended_stage2_dims: dims,
+            mean_rot: None,
         }
     }
 
@@ -285,12 +296,16 @@ impl OrthogonalRotation {
             }
         }
 
-        Ok(Self {
+        let mut rot = Self {
             rows: dims,
             cols: dims,
             data,
             recommended_stage2_dims,
-        })
+            mean_rot: None,
+        };
+        let mean_rot = rot.rotate_query(&mean_f32);
+        rot.mean_rot = Some(mean_rot);
+        Ok(rot)
     }
 
     /// Load `rotation.f32` from `dir` if present, otherwise fit zero-mean covariance SVD
@@ -333,7 +348,47 @@ impl OrthogonalRotation {
         self.recommended_stage2_dims
     }
 
-    /// Save binary `rotation.f32` (`16 B` header + `rows × cols × 4 B` little-endian `f32`).
+    /// Optional rotated corpus mean `μ_rot = Q μ` (`len == rows`), present when fitted via
+    /// [`Self::fit_svd_from_sample`] or loaded from a v2 `rotation.f32`.
+    #[inline]
+    pub fn mean_rot(&self) -> Option<&[f32]> {
+        self.mean_rot.as_deref()
+    }
+
+    /// Attach an explicit rotated corpus mean `μ_rot` (`len == self.rows`).
+    pub fn with_mean_rot(mut self, mean_rot: Vec<f32>) -> Result<Self, String> {
+        if mean_rot.len() != self.rows {
+            return Err(format!(
+                "mean_rot len {} != rotation rows {}",
+                mean_rot.len(),
+                self.rows
+            ));
+        }
+        self.mean_rot = Some(mean_rot);
+        Ok(self)
+    }
+
+    /// Per-query constant bias `⟨Q q, μ_rot⟩` (computed over `rotated_query.len()` dims).
+    ///
+    /// Adding this scalar once per query to centered document scores `⟨Q q, Q x - μ_rot⟩`
+    /// recovers exact uncentered inner products `⟨q, x⟩`. Returns `0.0` when `mean_rot` is absent.
+    #[inline]
+    pub fn query_score_bias(&self, rotated_query: &[f32]) -> f32 {
+        match self.mean_rot.as_deref() {
+            Some(mu) => {
+                let d = rotated_query.len().min(mu.len());
+                rotated_query[..d]
+                    .iter()
+                    .zip(mu[..d].iter())
+                    .map(|(&a, &b)| a * b)
+                    .sum()
+            }
+            None => 0.0,
+        }
+    }
+
+    /// Save binary `rotation.f32` (`16 B` header + `rows × cols × 4 B` little-endian `f32`,
+    /// plus `rows × 4 B` `μ_rot` under version 2 when [`Self::mean_rot`] is present).
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -341,19 +396,27 @@ impl OrthogonalRotation {
                 fs::create_dir_all(parent)?;
             }
         }
+        let version = if self.mean_rot.is_some() {
+            ROTATION_VERSION_V2
+        } else {
+            ROTATION_VERSION
+        };
         let mut f = File::create(path)?;
         let mut hdr = [0u8; ROTATION_HEADER_BYTES];
         hdr[0..4].copy_from_slice(&ROTATION_MAGIC);
-        hdr[4..8].copy_from_slice(&ROTATION_VERSION.to_le_bytes());
+        hdr[4..8].copy_from_slice(&version.to_le_bytes());
         hdr[8..12].copy_from_slice(&(self.rows as u32).to_le_bytes());
         hdr[12..16].copy_from_slice(&(self.cols as u32).to_le_bytes());
         f.write_all(&hdr)?;
         f.write_all(bytemuck::cast_slice(&self.data))?;
+        if let Some(ref mu) = self.mean_rot {
+            f.write_all(bytemuck::cast_slice(mu))?;
+        }
         f.sync_all()?;
         Ok(())
     }
 
-    /// Load binary `rotation.f32` (`OROT` header + row-major `f32` matrix).
+    /// Load binary `rotation.f32` (`OROT` v1 matrix-only, or v2 matrix + `μ_rot`).
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let mut f = File::open(path.as_ref())?;
         let mut hdr = [0u8; ROTATION_HEADER_BYTES];
@@ -365,7 +428,7 @@ impl OrthogonalRotation {
             ));
         }
         let version = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-        if version != ROTATION_VERSION {
+        if version != ROTATION_VERSION && version != ROTATION_VERSION_V2 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported rotation.f32 version {version}"),
@@ -384,8 +447,20 @@ impl OrthogonalRotation {
             .iter()
             .map(|&c| f32::from_le_bytes(c))
             .collect();
-        Self::from_row_major(rows, cols, data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        let mut rot = Self::from_row_major(rows, cols, data)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if version == ROTATION_VERSION_V2 {
+            let mut mu_bytes = vec![0u8; rows * 4];
+            f.read_exact(&mut mu_bytes)?;
+            let mu: Vec<f32> = mu_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            rot.mean_rot = Some(mu);
+        }
+        Ok(rot)
     }
 
     /// Save `rotation.f32` and `rotation.json` into an index directory alongside `eden_prefix.json`.
@@ -393,11 +468,16 @@ impl OrthogonalRotation {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
         self.save(dir.join(ROTATION_BIN_FILE))?;
+        let version = if self.mean_rot.is_some() {
+            ROTATION_VERSION_V2
+        } else {
+            ROTATION_VERSION
+        };
         let meta = RotationMeta {
             rows: self.rows,
             cols: self.cols,
             file: ROTATION_BIN_FILE.into(),
-            version: ROTATION_VERSION,
+            version,
             recommended_stage2_dims: Some(self.recommended_stage2_dims),
         };
         let json = serde_json::to_string_pretty(&meta)
@@ -710,6 +790,51 @@ impl OrthogonalRotation {
                     );
                 }
             });
+    }
+
+    /// Rotate a single document and subtract `μ_rot` (`y_x = Q x - μ_rot`) when [`Self::mean_rot`]
+    /// is present (falls back to `Q x` on legacy v1 rotations without `mean_rot`).
+    ///
+    /// Removes shared anisotropic cone offsets parked in low-variance retained PCA axes while
+    /// preserving exact inner-product ranking against uncentered rotated queries `Q q`:
+    /// `⟨Q q, Q x - μ_rot⟩ + query_score_bias(Q q) == ⟨q, x⟩`.
+    #[inline]
+    pub fn rotate_doc_centered(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.rows];
+        self.rotate_doc_centered_into(x, &mut out);
+        out
+    }
+
+    /// In-place single-document centered rotation (`out = Q x - μ_rot`).
+    #[inline]
+    pub fn rotate_doc_centered_into(&self, x: &[f32], out: &mut [f32]) {
+        self.rotate_query_into(x, out);
+        if let Some(mu) = self.mean_rot.as_deref() {
+            for (dst, &m) in out.iter_mut().zip(mu.iter()) {
+                *dst -= m;
+            }
+        }
+    }
+
+    /// Batched centered document projection: `Y = X Q^T - 1 μ_rot^T` when [`Self::mean_rot`]
+    /// is present (falls back to [`Self::rotate_batch`] on legacy v1 rotations).
+    pub fn rotate_batch_centered(&self, x: &[f32], n_rows: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; n_rows * self.rows];
+        self.rotate_batch_centered_into(x, n_rows, &mut out);
+        out
+    }
+
+    /// Batched centered document projection into a caller-provided buffer.
+    pub fn rotate_batch_centered_into(&self, x: &[f32], n_rows: usize, out: &mut [f32]) {
+        self.rotate_batch_into(x, n_rows, out);
+        if let Some(mu) = self.mean_rot.as_deref() {
+            let rows = self.rows;
+            out.par_chunks_exact_mut(rows).for_each(|row| {
+                for (dst, &m) in row.iter_mut().zip(mu.iter()) {
+                    *dst -= m;
+                }
+            });
+        }
     }
 }
 
@@ -1046,5 +1171,89 @@ mod tests {
             768,
             "expected auto-rank=768 on full-rank 768-d sample"
         );
+    }
+
+    #[test]
+    fn centered_rotation_preserves_ranking_and_removes_cone_offset() {
+        let dims = 256;
+        let active = 192;
+        let n = 512;
+        let basis = random_orthogonal(dims, 77);
+        let mut rng = ChaCha8Rng::seed_from_u64(88);
+
+        // Build an anisotropic cone (||mu|| ~= 0.75) inside the active subspace,
+        // mirroring Gemma-2's narrow-cone geometry.
+        let mut mean_latent = vec![0.0f32; dims];
+        mean_latent[active - 1] = 0.75;
+        let mut latent = vec![0.0f32; n * dims];
+        for r in 0..n {
+            for c in 0..active {
+                let scale = 0.06 / (1.0 + (c as f32) * 0.02);
+                latent[r * dims + c] = mean_latent[c] + rng.gen_range(-scale..scale);
+            }
+        }
+        let sample = basis.rotate_batch(&latent, n);
+        let rot = OrthogonalRotation::fit_svd_from_sample(&sample, n, dims).unwrap();
+        assert!(rot.mean_rot().is_some());
+
+        // 1. Exact inner-product identity: <Q q, Q x - mu_rot> + bias == <q, x>.
+        let q = &sample[0..dims];
+        let q_rot = rot.rotate_query(q);
+        let bias = rot.query_score_bias(&q_rot);
+        let centered_batch = rot.rotate_batch_centered(&sample, n);
+        for r in 1..16 {
+            let x = &sample[r * dims..(r + 1) * dims];
+            let exact_ip = dot(q, x);
+            let single_c = rot.rotate_doc_centered(x);
+            let batch_c = &centered_batch[r * dims..(r + 1) * dims];
+            for (d, (&a, &b)) in single_c.iter().zip(batch_c.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "row {r} dim {d}: single={a} batch={b}"
+                );
+            }
+            let recon_ip = dot(&q_rot, &single_c) + bias;
+            assert!(
+                (exact_ip - recon_ip).abs() < 1e-4,
+                "row {r}: exact={exact_ip} recon={recon_ip}"
+            );
+        }
+
+        // 2. Centered tail [128..192] energy is dramatically lower than uncentered tail.
+        let uncentered_batch = rot.rotate_batch(&sample, n);
+        let tail_energy = |buf: &[f32]| -> f64 {
+            buf.chunks_exact(dims)
+                .map(|row| {
+                    row[128..192]
+                        .iter()
+                        .map(|&v| (v as f64) * (v as f64))
+                        .sum::<f64>()
+                })
+                .sum::<f64>()
+                / (n as f64)
+        };
+        let e_uncentered = tail_energy(&uncentered_batch);
+        let e_centered = tail_energy(&centered_batch);
+        assert!(
+            e_centered < e_uncentered * 0.1,
+            "expected centered tail energy << uncentered: centered={e_centered:.6} uncentered={e_uncentered:.6}"
+        );
+
+        // 3. v2 save/load roundtrip preserves mean_rot; v1 (no mean) still loads with None.
+        let dir = tempfile::tempdir().unwrap();
+        rot.save_dir(dir.path()).unwrap();
+        let loaded = OrthogonalRotation::load_dir(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.mean_rot(), rot.mean_rot());
+        assert_eq!(loaded.as_slice(), rot.as_slice());
+
+        let v1_dir = tempfile::tempdir().unwrap();
+        let v1 = OrthogonalRotation::from_row_major(dims, dims, rot.as_slice().to_vec()).unwrap();
+        assert!(v1.mean_rot().is_none());
+        v1.save_dir(v1_dir.path()).unwrap();
+        let loaded_v1 = OrthogonalRotation::load_dir(v1_dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(loaded_v1.mean_rot().is_none());
+        assert_eq!(loaded_v1.query_score_bias(&q_rot), 0.0);
     }
 }
