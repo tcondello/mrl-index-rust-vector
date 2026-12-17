@@ -225,7 +225,7 @@ impl LiveIvfIndex {
                 expected_in_dims
             )));
         }
-        let emb_rot = self.rotation.rotate_query(emb);
+        let emb_rot = self.rotation.rotate_doc_centered(emb);
         self.insert_rotated_single(&emb_rot, timestamp, source_mask)
     }
 
@@ -246,7 +246,7 @@ impl LiveIvfIndex {
                 in_dims
             )));
         }
-        let rotated = self.rotation.rotate_batch(embs, n);
+        let rotated = self.rotation.rotate_batch_centered(embs, n);
         let d = self.dims;
         let mut ids = Vec::with_capacity(n);
         for i in 0..n {
@@ -483,6 +483,12 @@ impl LiveIvfIndex {
         }
         if hits.is_empty() && !candidates.is_empty() {
             hits = candidates.into_iter().map(|(id, sc, _)| (id, sc)).collect();
+        }
+        let score_bias = self.rotation.query_score_bias(query);
+        if score_bias != 0.0 {
+            for (_, sc) in &mut hits {
+                *sc += score_bias;
+            }
         }
 
         Ok(ScoredQueryResult {
