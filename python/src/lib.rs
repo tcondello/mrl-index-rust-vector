@@ -374,7 +374,7 @@ impl PyMrlIndex {
                 .map_err(|e| format!("save rotation.f32 failed: {e}"))?;
 
             // 2. Rotate all corpus vectors via SGEMM, then drop unrotated copy immediately.
-            let rotated = rot.rotate_batch(&vecs, n);
+            let rotated = rot.rotate_batch_centered(&vecs, n);
             drop(vecs);
 
             // 3. Fit EDEN-prod 4-bit prefix quantizer on rotated sample.
@@ -587,7 +587,7 @@ impl PyMrlIndex {
                 .save_dir(&dir)
                 .map_err(|e| format!("save rotation.f32 failed: {e}"))?;
 
-            let sample_rot = rotation.rotate_batch(&sample_raw, n_sample);
+            let sample_rot = rotation.rotate_batch_centered(&sample_raw, n_sample);
             drop(sample_raw);
 
             let eden = EdenFit::fit_prefix(
@@ -671,7 +671,7 @@ impl PyMrlIndex {
                         .read_exact(&mut raw_row)
                         .map_err(|e| format!("read vector row {i} failed: {e}"))?;
                     stream_dtype.decode_into(&raw_row, &mut f32_row);
-                    rotation.rotate_batch_into(&f32_row, 1, &mut rot_row);
+                    rotation.rotate_doc_centered_into(&f32_row, &mut rot_row);
                     s2_writer
                         .write_batch(&rot_row, 1, dims)
                         .map_err(|e| format!("write stage2.bin failed: {e}"))?;
@@ -814,7 +814,7 @@ impl PyMrlIndex {
                     .read_exact(&mut raw_buf[..take * row_bytes])
                     .map_err(|e| format!("read vectors batch at row {done} failed: {e}"))?;
                 stream_dtype.decode_into(&raw_buf[..take * row_bytes], &mut f32_buf[..take * dims]);
-                rotation.rotate_batch_into(
+                rotation.rotate_batch_centered_into(
                     &f32_buf[..take * dims],
                     take,
                     &mut rot_buf[..take * dims],
