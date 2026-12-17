@@ -17,6 +17,7 @@ pub mod encoder;
 pub mod engine;
 pub mod gemma_embed;
 pub mod geometry;
+pub mod host;
 pub mod ivf;
 pub mod live_ivf;
 pub mod lowprec;
@@ -46,6 +47,7 @@ pub use encoder::{
 pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};
 pub use gemma_embed::{Gemma2Config, Gemma2Embedder, PrefixKVCache};
 pub use geometry::SketchGeometry;
+pub use host::{parse_stage2_io_mode, HostCapabilities, SimdBackend};
 pub use ivf::IvfIndex;
 pub use live_ivf::{
     CompactStats, LiveIvfError, LiveIvfIndex, QueryVectorResult, ScoredQueryResult,

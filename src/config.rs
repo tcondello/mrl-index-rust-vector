@@ -409,6 +409,59 @@ impl EngineConfig {
         }
     }
 
+    /// Load and validate an [`EngineConfig`] from a JSON config file.
+    ///
+    /// Any omitted fields inherit the locked [`EngineConfig::default()`] values.
+    pub fn from_json_file(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
+        let cfg: Self = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse config '{}': {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Resolve `stage2_io_mode` for a detected [`crate::host::HostCapabilities`] and optional
+    /// Stage-2 file size in bytes without weakening any locked defaults.
+    pub fn resolve_for_host(
+        mut self,
+        caps: &crate::host::HostCapabilities,
+        stage2_bytes: Option<u64>,
+    ) -> Self {
+        self.stage2_io_mode = caps.recommended_stage2_io_mode(stage2_bytes);
+        self
+    }
+
+    /// Build the production [`Self::embedding_gemma2_profile`] auto-tuned to the current host
+    /// (`ParallelPread` by default; `IoUring` on Linux when `io_uring` is available and
+    /// `stage2_bytes > total_ram_bytes / 2`).
+    pub fn for_host(stage2_bytes: Option<u64>) -> Self {
+        let caps = crate::host::HostCapabilities::detect();
+        Self::embedding_gemma2_profile().resolve_for_host(&caps, stage2_bytes)
+    }
+
+    /// Resolve an [`EngineConfig`] from optional environment overrides or host auto-detection:
+    ///
+    /// 1. If `MRL_INDEX_CONFIG` is set and non-empty, loads that JSON config file.
+    ///    Otherwise starts from [`Self::for_host`]`(stage2_bytes)`.
+    /// 2. If `MRL_INDEX_STAGE2_IO` is set and non-empty, overrides `stage2_io_mode`
+    ///    (`parallel_pread`, `io_uring`, `mmap`, `mmap_prefault`, or `auto`).
+    /// 3. Validates the final config before returning it.
+    pub fn from_env_or_host(stage2_bytes: Option<u64>) -> Result<Self, String> {
+        let mut cfg = match std::env::var("MRL_INDEX_CONFIG") {
+            Ok(p) if !p.trim().is_empty() => Self::from_json_file(p.trim())?,
+            _ => Self::for_host(stage2_bytes),
+        };
+        if let Ok(io) = std::env::var("MRL_INDEX_STAGE2_IO") {
+            if !io.trim().is_empty() {
+                cfg.stage2_io_mode = crate::host::parse_stage2_io_mode(&io)?;
+            }
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Resolve Stage-2 encoded/scored dimensions:
     /// uses the auto-rank recommendation from the SVD spectrum (`rotation.recommended_stage2_dims()`)
     /// unless an explicit `stage2_dims` override is set (for ablations/tests).
@@ -664,5 +717,43 @@ mod tests {
         assert!(cold.stage2_rerank);
         assert_eq!(cold.stage2_bits, 8);
         assert!(cold.validate().is_ok());
+    }
+
+    #[test]
+    fn from_json_file_loads_and_validates_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.json");
+        let cfg = EngineConfig::embedding_gemma2_profile();
+        std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let loaded = EngineConfig::from_json_file(&path).unwrap();
+        assert_eq!(loaded.embed_dims, 768);
+        assert_eq!(loaded.stage2_bits, 8);
+        assert_eq!(loaded.stage2_io_mode, Stage2IoMode::ParallelPread);
+        assert_eq!(loaded.passage_compression, PassageCompression::Fsst);
+    }
+
+    #[test]
+    fn resolve_for_host_selects_iouring_only_on_linux_cold_nvme() {
+        let linux_caps = crate::host::HostCapabilities {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            simd: crate::host::SimdBackend::Avx2Fma,
+            logical_cpus: 4,
+            total_ram_bytes: Some(8 * 1024 * 1024 * 1024),
+            io_uring_available: true,
+        };
+        let warm = EngineConfig::embedding_gemma2_profile()
+            .resolve_for_host(&linux_caps, Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(warm.stage2_io_mode, Stage2IoMode::ParallelPread);
+        assert!(warm.validate().is_ok());
+
+        let cold = EngineConfig::embedding_gemma2_profile()
+            .resolve_for_host(&linux_caps, Some(6 * 1024 * 1024 * 1024));
+        assert_eq!(cold.stage2_io_mode, Stage2IoMode::IoUring);
+        assert!(cold.validate().is_ok());
+
+        // Current host helper always produces a valid config.
+        assert!(EngineConfig::for_host(None).validate().is_ok());
     }
 }
