@@ -115,9 +115,12 @@ pub enum Stage2IoMode {
     ParallelPread,
     /// Batched async `io_uring` reader on Linux (falls back to `ParallelPread` on non-Linux).
     ///
-    /// Recommended for cold / NVMe-bound Stage-2 files that exceed available RAM (`3×–4×` lower
-    /// cold latency than `ParallelPread`); when Stage-2 is warm in page cache, `ParallelPread` is
-    /// typically faster because it parallelizes reads and scoring across Rayon threads.
+    /// **Linux cold / NVMe profile (opt-in — not the locked default).** On EnWiki 6.41M with
+    /// Stage-2 `mincore` residency forced to `0.00%`, `IoUring` (+ optional
+    /// `LiveIvfIndex::query_vector_lookahead`) dominates Cold Max QPS (~2.5–3× vs
+    /// `ParallelPread`). On warm working-set cache, **warm stage2 p50** still favors
+    /// `ParallelPread` (~0.5 ms vs ~1 ms); warm Max QPS often favors `IoUring`.
+    /// Keep cache state orthogonal to backend — do not treat "cold" as a synonym for `ParallelPread`.
     #[serde(rename = "io_uring")]
     IoUring,
     /// `MmapPrefault` when Stage-2 file ≤ [`EngineConfig::stage2_auto_mmap_bytes`],
