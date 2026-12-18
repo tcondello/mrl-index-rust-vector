@@ -337,6 +337,11 @@ impl LiveIvfIndex {
         stage2_top_k: usize,
     ) -> Result<ScoredQueryResult, LiveIvfError> {
         let q_rot = self.rotation.rotate_query(query);
+        let q_route_buf: Option<Vec<f32>> = self
+            .rotation
+            .mean_rot()
+            .map(|mu| q_rot.iter().zip(mu.iter()).map(|(&q, &m)| q - m).collect());
+        let q_route: &[f32] = q_route_buf.as_deref().unwrap_or(&q_rot);
         let query: &[f32] = &q_rot;
         let mut cfg = self.config.clone();
         cfg.shortlist_cand = shortlist_cand;
@@ -350,7 +355,7 @@ impl LiveIvfIndex {
             // Fast path: identical to retrieval-bench IVF scan (no shortlist merge).
             if self.ivf.nlist > 0 && !self.blocks.is_empty() {
                 let (clusters, centroid_ms) = self.ivf.select_clusters_timed_with_probe(
-                    query,
+                    q_route,
                     nprobe,
                     self.config.omeans_probe_cells,
                 );
@@ -373,7 +378,7 @@ impl LiveIvfIndex {
             let mut shortlist = Shortlist::new(shortlist_cand);
             let centroid_ms = if self.ivf.nlist > 0 && !self.blocks.is_empty() {
                 let (clusters, centroid_ms) = self.ivf.select_clusters_timed_with_probe(
-                    query,
+                    q_route,
                     nprobe,
                     self.config.omeans_probe_cells,
                 );
@@ -531,6 +536,11 @@ impl LiveIvfIndex {
             };
 
             let q_rot = self.rotation.rotate_query(query);
+            let q_route_buf: Option<Vec<f32>> = self
+                .rotation
+                .mean_rot()
+                .map(|mu| q_rot.iter().zip(mu.iter()).map(|(&q, &m)| q - m).collect());
+            let q_route: &[f32] = q_route_buf.as_deref().unwrap_or(&q_rot);
             let query: &[f32] = &q_rot;
             let mut cfg = self.config.clone();
             cfg.shortlist_cand = shortlist_cand;
@@ -539,7 +549,7 @@ impl LiveIvfIndex {
 
             let t_scan = Instant::now();
             let (clusters, centroid_ms) = self.ivf.select_clusters_timed_with_probe(
-                query,
+                q_route,
                 nprobe,
                 self.config.omeans_probe_cells,
             );
