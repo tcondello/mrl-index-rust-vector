@@ -67,13 +67,13 @@ impl StreamDtype {
     pub fn decode_into(self, raw: &[u8], out: &mut [f32]) {
         match self {
             Self::F32 => {
-                for (slot, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
-                    *slot = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                for (slot, chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+                    *slot = f32::from_le_bytes(*chunk);
                 }
             }
             Self::F16 => {
-                for (slot, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
-                    *slot = f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+                for (slot, chunk) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+                    *slot = f16::from_le_bytes(*chunk).to_f32();
                 }
             }
         }
