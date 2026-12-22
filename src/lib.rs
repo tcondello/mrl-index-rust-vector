@@ -9,6 +9,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod block;
+pub mod builder;
 pub mod config;
 pub mod delta;
 pub mod eden;
@@ -32,6 +33,7 @@ pub mod segment;
 pub mod stage2;
 
 pub use block::{PaxBlock64, VectorId, BLOCK_BYTES, VECTORS_PER_BLOCK};
+pub use builder::{BuildFromFilesOpts, BuiltIndex, IndexBuilder, StreamDtype, TextsFormat};
 pub use config::{
     EngineConfig, MidCodec, PassageCompression, PrefixCodec, ScanConfig, SlabResidency,
     Stage2IoMode, StrataDepth,
