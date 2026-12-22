@@ -6,7 +6,8 @@
 //! flip [`PaxBlock64`] tombstone bits. Compaction (`compact_delta`) is handled
 //! by the caller ([`crate::live_ivf::LiveIvfIndex`] or [`crate::engine::IndexEngine`]).
 
-use std::fs::File;
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -120,11 +121,14 @@ impl DeltaBuffer {
             )));
         }
 
-        // Replay into memory without writing WAL, then rewrite a clean WAL.
+        // Replay into memory without touching `delta.wal`, then atomically replace `delta.wal`
+        // via `delta.wal.tmp` + `sync_all` + `rename`.
+        let tmp_path = dir.join("delta.wal.tmp");
+        let tmp_wal = File::create(&tmp_path)?;
         let mut buf = Self {
             dir: dir.clone(),
             dims,
-            eden: eden.clone(),
+            eden,
             blocks: Vec::new(),
             slot_ids: Vec::new(),
             slot_ts: Vec::new(),
@@ -135,10 +139,9 @@ impl DeltaBuffer {
             open_ts: Vec::new(),
             open_src: Vec::new(),
             external_tombstones: Vec::new(),
-            wal: File::create(dir.join("delta.wal.replay"))?,
+            wal: tmp_wal,
             len: 0,
         };
-        write_wal_header(&mut buf.wal, dims)?;
         let mut off = WAL_HEADER_BYTES;
         while off + 4 <= raw.len() {
             let rec_len = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
@@ -170,6 +173,9 @@ impl DeltaBuffer {
                         let o = 17 + i * 4;
                         emb[i] = f32::from_le_bytes(body[o..o + 4].try_into().unwrap());
                     }
+                    // If an earlier Tombstone(id) landed in external_tombstones, a later Append(id)
+                    // supersedes it so subsequent reopens do not silently delete the re-appended row.
+                    buf.external_tombstones.retain(|&x| x != id);
                     buf.append_in_memory(id, &emb, ts, src);
                 }
                 2 => {
@@ -184,19 +190,8 @@ impl DeltaBuffer {
                 _ => break,
             }
         }
-        // Rewrite durable WAL from live rows (preserving timestamp/source) and external tombstones.
-        let mut fresh = Self::create(&dir, dims, eden)?;
-        let (ids, embs, ts_vec, src_vec) = buf.live_rows_with_meta();
-        for (i, &id) in ids.iter().enumerate() {
-            let emb = &embs[i * dims..(i + 1) * dims];
-            fresh.append(id, emb, ts_vec[i], src_vec[i])?;
-        }
-        for id in buf.external_tombstones {
-            fresh.write_wal_tombstone(id)?;
-            fresh.external_tombstones.push(id);
-        }
-        let _ = std::fs::remove_file(dir.join("delta.wal.replay"));
-        Ok(fresh)
+        buf.rewrite_wal_atomic()?;
+        Ok(buf)
     }
 
     pub fn dir(&self) -> &Path {
@@ -318,7 +313,8 @@ impl DeltaBuffer {
         Ok(found)
     }
 
-    /// Clear all in-memory state and truncate WAL (after successful compaction).
+    /// Clear all in-memory state and atomically replace WAL with an empty header
+    /// (after successful compaction).
     pub fn clear_atomic(&mut self) -> Result<(), DeltaError> {
         self.blocks.clear();
         self.slot_ids.clear();
@@ -331,9 +327,65 @@ impl DeltaBuffer {
         self.open_src.clear();
         self.external_tombstones.clear();
         self.len = 0;
-        self.wal = File::create(self.dir.join("delta.wal"))?;
-        write_wal_header(&mut self.wal, self.dims)?;
-        self.wal.sync_all()?;
+        self.rewrite_wal_atomic()?;
+        Ok(())
+    }
+
+    /// Remove any live delta rows whose IDs are already present in the persisted main IVF slab
+    /// (e.g. crash recovery between `save_main()` and `clear_atomic()`), and atomically rewrite
+    /// `delta.wal` if any duplicate rows were dropped.
+    pub fn remove_already_compacted(
+        &mut self,
+        main_ids: &HashSet<u64>,
+    ) -> Result<usize, DeltaError> {
+        if main_ids.is_empty() || self.is_empty() {
+            return Ok(0);
+        }
+        let to_drop: Vec<u64> = self
+            .slot_ids
+            .iter()
+            .copied()
+            .filter(|&id| id != u64::MAX && main_ids.contains(&id))
+            .chain(
+                self.open_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| main_ids.contains(id)),
+            )
+            .collect();
+        if to_drop.is_empty() {
+            return Ok(0);
+        }
+        let mut dropped = 0usize;
+        for id in to_drop {
+            if self.tombstone_in_memory(id) {
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            self.rewrite_wal_atomic()?;
+        }
+        Ok(dropped)
+    }
+
+    fn rewrite_wal_atomic(&mut self) -> Result<(), DeltaError> {
+        let tmp_path = self.dir.join("delta.wal.tmp");
+        let wal_path = self.dir.join("delta.wal");
+        {
+            let mut tmp = File::create(&tmp_path)?;
+            write_wal_header(&mut tmp, self.dims)?;
+            let (ids, embs, ts_vec, src_vec) = self.live_rows_with_meta();
+            for (i, &id) in ids.iter().enumerate() {
+                let emb = &embs[i * self.dims..(i + 1) * self.dims];
+                write_wal_append_to(&mut tmp, id, emb, ts_vec[i], src_vec[i])?;
+            }
+            for &id in &self.external_tombstones {
+                write_wal_tombstone_to(&mut tmp, id)?;
+            }
+            tmp.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, &wal_path)?;
+        self.wal = OpenOptions::new().append(true).open(&wal_path)?;
         Ok(())
     }
 
@@ -467,38 +519,54 @@ impl DeltaBuffer {
         timestamp: u32,
         source: u32,
     ) -> Result<(), DeltaError> {
-        let body_len = 1 + 8 + 4 + 4 + emb.len() * 4;
-        let mut frame = Vec::with_capacity(8 + body_len);
-        frame.extend_from_slice(&((4 + body_len) as u32).to_le_bytes());
-        frame.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
-        frame.push(1u8); // kind=append
-        frame.extend_from_slice(&id.to_le_bytes());
-        frame.extend_from_slice(&timestamp.to_le_bytes());
-        frame.extend_from_slice(&source.to_le_bytes());
-        #[cfg(target_endian = "little")]
-        frame.extend_from_slice(bytemuck::cast_slice(emb));
-        #[cfg(not(target_endian = "little"))]
-        for &x in emb {
-            frame.extend_from_slice(&x.to_le_bytes());
-        }
-        let crc = crc32fast::hash(&frame[8..]);
-        frame[4..8].copy_from_slice(&crc.to_le_bytes());
-        self.wal.write_all(&frame)?;
+        write_wal_append_to(&mut self.wal, id, emb, timestamp, source)?;
         self.wal.flush()?;
         Ok(())
     }
 
     fn write_wal_tombstone(&mut self, id: u64) -> Result<(), DeltaError> {
-        let mut frame = [0u8; 8 + 1 + 8];
-        frame[0..4].copy_from_slice(&((4 + 9) as u32).to_le_bytes());
-        frame[8] = 2u8;
-        frame[9..17].copy_from_slice(&id.to_le_bytes());
-        let crc = crc32fast::hash(&frame[8..]);
-        frame[4..8].copy_from_slice(&crc.to_le_bytes());
-        self.wal.write_all(&frame)?;
+        write_wal_tombstone_to(&mut self.wal, id)?;
         self.wal.flush()?;
         Ok(())
     }
+}
+
+fn write_wal_append_to(
+    wal: &mut File,
+    id: u64,
+    emb: &[f32],
+    timestamp: u32,
+    source: u32,
+) -> Result<(), DeltaError> {
+    let body_len = 1 + 8 + 4 + 4 + emb.len() * 4;
+    let mut frame = Vec::with_capacity(8 + body_len);
+    frame.extend_from_slice(&((4 + body_len) as u32).to_le_bytes());
+    frame.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+    frame.push(1u8); // kind=append
+    frame.extend_from_slice(&id.to_le_bytes());
+    frame.extend_from_slice(&timestamp.to_le_bytes());
+    frame.extend_from_slice(&source.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    frame.extend_from_slice(bytemuck::cast_slice(emb));
+    #[cfg(not(target_endian = "little"))]
+    for &x in emb {
+        frame.extend_from_slice(&x.to_le_bytes());
+    }
+    let crc = crc32fast::hash(&frame[8..]);
+    frame[4..8].copy_from_slice(&crc.to_le_bytes());
+    wal.write_all(&frame)?;
+    Ok(())
+}
+
+fn write_wal_tombstone_to(wal: &mut File, id: u64) -> Result<(), DeltaError> {
+    let mut frame = [0u8; 8 + 1 + 8];
+    frame[0..4].copy_from_slice(&((4 + 9) as u32).to_le_bytes());
+    frame[8] = 2u8;
+    frame[9..17].copy_from_slice(&id.to_le_bytes());
+    let crc = crc32fast::hash(&frame[8..]);
+    frame[4..8].copy_from_slice(&crc.to_le_bytes());
+    wal.write_all(&frame)?;
+    Ok(())
 }
 
 fn write_wal_header(wal: &mut File, dims: usize) -> Result<(), DeltaError> {
@@ -549,5 +617,33 @@ mod tests {
         assert!(d.tombstone(7).unwrap());
         assert_eq!(d.len(), 0);
         assert!(d.live_rows().0.is_empty());
+    }
+
+    #[test]
+    fn open_or_create_atomic_wal_rewrite_and_reappend_supersedes_tombstone() {
+        let dir = tempdir().unwrap();
+        let eden = EdenFit::default_prefix(1);
+        let mut d = DeltaBuffer::create(dir.path(), 64, Some(eden.clone())).unwrap();
+        let mut emb = vec![0.0f32; 64];
+        emb[0] = 1.0;
+
+        // Tombstone external ID 99, then re-append ID 99 and also record external tombstone 50.
+        assert!(!d.tombstone(99).unwrap());
+        assert!(!d.tombstone(50).unwrap());
+        d.append(99, &emb, 123, 2).unwrap();
+        drop(d);
+
+        let d2 = DeltaBuffer::open_or_create(dir.path(), 64, Some(eden.clone())).unwrap();
+        assert!(!dir.path().join("delta.wal.tmp").exists());
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2.live_rows().0, vec![99]);
+        assert_eq!(d2.external_tombstones(), &[50]);
+
+        // Second reopen must still retain ID 99 and external tombstone 50.
+        drop(d2);
+        let d3 = DeltaBuffer::open_or_create(dir.path(), 64, Some(eden)).unwrap();
+        assert_eq!(d3.len(), 1);
+        assert_eq!(d3.live_rows().0, vec![99]);
+        assert_eq!(d3.external_tombstones(), &[50]);
     }
 }

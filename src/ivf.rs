@@ -128,6 +128,9 @@ pub struct IvfIndex {
     /// o-means coarse cells (present when `nlist > `[`OMEANS_NLIST_THRESHOLD`]).
     #[serde(default)]
     pub omeans: Option<OMeansCoarse>,
+    /// High-water mark for monotonically allocated corpus IDs (including tombstoned IDs).
+    #[serde(default)]
+    pub next_id: u64,
 }
 
 impl IvfIndex {
@@ -144,6 +147,7 @@ impl IvfIndex {
             pass1_secs: 0.0,
             active_per_block: 0.0,
             omeans: None,
+            next_id: 0,
         }
     }
 
@@ -1241,11 +1245,12 @@ where
             pass1_secs,
             active_per_block,
             omeans,
+            next_id: n_rows as u64,
         },
     )
 }
 
-/// Persist IVF slab + routing table under `dir` (`blocks.bin` + `ivf.json`).
+/// Persist IVF slab + routing table atomically under `dir` (`blocks.bin` + `ivf.json`).
 pub fn save_ivf_index(
     dir: impl AsRef<Path>,
     blocks: &[PaxBlock64],
@@ -1253,11 +1258,26 @@ pub fn save_ivf_index(
 ) -> std::io::Result<()> {
     let dir = dir.as_ref();
     fs::create_dir_all(dir)?;
-    let mut f = File::create(dir.join("blocks.bin"))?;
-    f.write_all(bytemuck::cast_slice(blocks))?;
+
+    let blocks_tmp = dir.join("blocks.bin.tmp");
+    let blocks_path = dir.join("blocks.bin");
+    {
+        let mut f = File::create(&blocks_tmp)?;
+        f.write_all(bytemuck::cast_slice(blocks))?;
+        f.sync_all()?;
+    }
+    fs::rename(&blocks_tmp, &blocks_path)?;
+
     let meta = serde_json::to_vec_pretty(ivf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    fs::write(dir.join("ivf.json"), meta)?;
+    let ivf_tmp = dir.join("ivf.json.tmp");
+    let ivf_path = dir.join("ivf.json");
+    {
+        let mut f = File::create(&ivf_tmp)?;
+        f.write_all(&meta)?;
+        f.sync_all()?;
+    }
+    fs::rename(&ivf_tmp, &ivf_path)?;
     Ok(())
 }
 
@@ -1852,6 +1872,7 @@ mod tests {
             pass1_secs: 0.0,
             active_per_block: 64.0,
             omeans: None,
+            next_id: nlist as u64,
         };
         let mut q = vec![0.0f32; d];
         q[0] = 1.0;
@@ -1882,6 +1903,7 @@ mod tests {
             pass1_secs: 0.0,
             active_per_block: 1.0,
             omeans: None,
+            next_id: 4,
         };
         let mut ivf = ivf;
         ivf.ensure_mrl_prefix();
@@ -2059,6 +2081,7 @@ mod tests {
             pass1_secs: 0.0,
             active_per_block: 64.0,
             omeans,
+            next_id: nlist as u64,
         };
         assert!(ivf.uses_omeans());
         let mut q = vec![0.0f32; d];
