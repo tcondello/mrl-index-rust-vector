@@ -4,7 +4,7 @@
 //! with optional Stage-2 rerank. `compact_delta` assigns buffered vectors via
 //! [`crate::ivf::assign_centroids_auto_batch`] and appends them into cluster slabs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -484,10 +484,12 @@ impl LiveIvfIndex {
         if hits.is_empty() && !candidates.is_empty() {
             hits = candidates.into_iter().map(|(id, sc, _)| (id, sc)).collect();
         }
-        let score_bias = self.rotation.query_score_bias(query);
-        if score_bias != 0.0 {
+        // Both Stage-2 (which drops only near-zero-variance centered tail dims `Q x - μ_rot ≈ 0`)
+        // and DeltaBuffer (`0..embed_dims`) omit the exact same full-dim constant `⟨Q q, μ_rot⟩`.
+        let full_bias = self.rotation.query_score_bias(query);
+        if full_bias != 0.0 {
             for (_, sc) in &mut hits {
-                *sc += score_bias;
+                *sc += full_bias;
             }
         }
 
@@ -656,7 +658,7 @@ impl LiveIvfIndex {
         }
         // Reconstruct fp32 rows from delta (always available) + require delta-only
         // bootstrap OR that all live rows are already in delta after a full reload.
-        let (ids, embs) = self.delta.live_rows();
+        let (ids, embs, ts_vec, src_vec) = self.delta.live_rows_with_meta();
         if self.ivf.nlist > 0 && !self.blocks.is_empty() {
             return Err(LiveIvfError::Msg(
                 "build_ivf on non-empty IVF requires a fp32 corpus reload; use compact_delta for delta-only promotion".into(),
@@ -668,13 +670,15 @@ impl LiveIvfIndex {
         let n = ids.len();
         let d = self.dims;
         let encoder = crate::encoder::EdenPrefixEncoder::new(d, self.eden.clone());
-        let (blocks, ivf) = crate::ivf::encode_ivf_packed_with_opts(
+        let (blocks, ivf) = crate::ivf::encode_ivf_packed_with_meta_and_opts(
             &encoder,
             |i| &embs[i * d..(i + 1) * d],
             n,
             nlist,
             d,
             seed,
+            Some(&ts_vec),
+            Some(&src_vec),
             source::DOC,
             crate::ivf::FitEmeansOpts::from_engine(&self.config),
         );
@@ -688,26 +692,34 @@ impl LiveIvfIndex {
         self.blocks = blocks;
         self.ivf = remapped;
         self.delta.clear_atomic()?;
-        // Optional stage2 rebuild for contiguous ids.
+        // Rebuild Stage-2 aligned by dense corpus-id ordinal (0..=max_id), zero-padding any
+        // tombstoned gaps so sparse-delta promotion retains Stage-2 scoring for every live row.
         if self.config.stage2_rerank {
             let bits = Stage2Bits::from_u8(self.config.stage2_bits).ok_or_else(|| {
                 LiveIvfError::Msg(format!("bad stage2 bits {}", self.config.stage2_bits))
             })?;
-            // Rebuild in corpus-id order only if ids are dense 0..n.
-            if ids.iter().enumerate().all(|(i, &id)| id == i as u64) {
-                let path = self.dir.join("stage2.bin");
-                let s2_dims = self.config.resolve_stage2_dims(&self.rotation);
-                let store = Stage2Store::build_from_f32_with_dims(
-                    &path,
-                    |i| &embs[i * d..(i + 1) * d],
-                    n,
-                    d,
-                    Some(s2_dims),
-                    self.config.stage2_quant_mode,
-                    bits,
-                )?;
-                self.stage2 = Some(store);
+            let max_id = ids.iter().copied().max().unwrap_or(0) as usize;
+            let total_slots = max_id + 1;
+            let mut id_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
+            for (idx, &id) in ids.iter().enumerate() {
+                id_to_idx.insert(id as usize, idx);
             }
+            let zero = vec![0.0f32; d];
+            let path = self.dir.join("stage2.bin");
+            let s2_dims = self.config.resolve_stage2_dims(&self.rotation);
+            let store = Stage2Store::build_from_f32_with_dims(
+                &path,
+                |slot| match id_to_idx.get(&slot) {
+                    Some(&idx) => &embs[idx * d..(idx + 1) * d],
+                    None => &zero,
+                },
+                total_slots,
+                d,
+                Some(s2_dims),
+                self.config.stage2_quant_mode,
+                bits,
+            )?;
+            self.stage2 = Some(store);
         }
         self.save_main()?;
         Ok(())
@@ -798,16 +810,27 @@ impl LiveIvfIndex {
                 let bits = Stage2Bits::from_u8(self.config.stage2_bits).ok_or_else(|| {
                     LiveIvfError::Msg(format!("bad stage2 bits {}", self.config.stage2_bits))
                 })?;
-                // Append only works when new ids continue from s2.meta.n.
+                // Append aligned by corpus-id ordinal (`expected_start..=max_id`), zero-padding
+                // any tombstoned delta gaps so sparse deltas remain ordinal-aligned in Stage-2.
                 let expected_start = s2.meta().n as u64;
-                if ids
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &id)| id == expected_start + i as u64)
-                {
-                    s2.append_rows(|i| &embs[i * d..(i + 1) * d], n, bits)?;
+                if ids.iter().all(|&id| id >= expected_start) {
+                    let max_id = ids.iter().copied().max().unwrap();
+                    let n_append = (max_id - expected_start) as usize + 1;
+                    let mut off_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
+                    for (idx, &id) in ids.iter().enumerate() {
+                        off_to_idx.insert((id - expected_start) as usize, idx);
+                    }
+                    let zero = vec![0.0f32; d];
+                    s2.append_rows(
+                        |off| match off_to_idx.get(&off) {
+                            Some(&idx) => &embs[idx * d..(idx + 1) * d],
+                            None => &zero,
+                        },
+                        n_append,
+                        bits,
+                    )?;
                 } else {
-                    // Fall back: leave stage2 short (new ids unscored → filtered out).
+                    // Fall back only if out-of-order ids precede `s2.meta().n`.
                     // Caller should rebuild stage2 for full parity when ids are sparse.
                 }
             }
@@ -1143,5 +1166,141 @@ mod tests {
         let baseline = reopened.query_vector(&extra, 8, 64).unwrap();
         let lookahead = reopened.query_vector_lookahead(&extra, 8, 64).unwrap();
         assert_eq!(baseline.ids, lookahead.ids);
+    }
+
+    #[test]
+    fn sparse_delta_tombstones_preserve_stage2_alignment_and_meta() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(16);
+        cfg.stage2_rerank = true;
+        cfg.stage2_dims = Some(256);
+        cfg.stage2_top_k = 16;
+
+        let mut live =
+            LiveIvfIndex::create_bootstrap(dir.path(), cfg, eden, test_orthogonal(dims)).unwrap();
+
+        let mut embs = Vec::new();
+        for i in 0..64u64 {
+            let e = rand_emb(dims, 2000 + i);
+            let ts = 10_000 + i as u32;
+            let src_mask = 1u32 << (i % 3); // Text (1) | Image (2) | Audio (4)
+            let id = live.insert_vector(&e, ts, src_mask).unwrap();
+            assert_eq!(id, i);
+            embs.push(e);
+        }
+
+        // Tombstone rows 5 and 17 BEFORE initial build_ivf promotion.
+        assert!(live.tombstone(5).unwrap());
+        assert!(live.tombstone(17).unwrap());
+        live.build_ivf(16, 1).unwrap();
+
+        // Stage-2 must be built and ordinal-aligned up to max_id + 1 (64).
+        let s2 = live
+            .stage2
+            .as_ref()
+            .expect("stage2 must exist after sparse build_ivf");
+        assert_eq!(s2.meta().n, 64);
+
+        // Verify live row 20 ranks #1, tombstones absent, and timestamp/source_mask preserved.
+        let res = live.query_vector_scored(&embs[20], 16, 64, 10).unwrap();
+        assert_eq!(res.hits[0].0, 20);
+        assert!(res.hits.iter().all(|&(id, _)| id != 5 && id != 17));
+        let packed_pos = live
+            .ivf
+            .row_perm
+            .iter()
+            .position(|&r| r == 20)
+            .expect("row 20 must be in row_perm");
+        let blk = &live.blocks[packed_pos / VECTORS_PER_BLOCK];
+        assert!(
+            blk.header.min_timestamp >= 10_000 && blk.header.min_timestamp <= 10_020,
+            "min_timestamp={}",
+            blk.header.min_timestamp
+        );
+        assert!(
+            blk.header.max_timestamp >= 10_020 && blk.header.max_timestamp <= 10_063,
+            "max_timestamp={}",
+            blk.header.max_timestamp
+        );
+        assert_ne!(
+            blk.header.source_mask & (1u32 << (20 % 3)),
+            0,
+            "source_mask={:#x}",
+            blk.header.source_mask
+        );
+
+        // Now append 10 delta rows (64..73), tombstone row 66 BEFORE compact_delta, and compact.
+        for i in 64..74u64 {
+            let e = rand_emb(dims, 2000 + i);
+            let id = live
+                .insert_vector(&e, 10_000 + i as u32, 1u32 << (i % 3))
+                .unwrap();
+            assert_eq!(id, i);
+            embs.push(e);
+        }
+        assert!(live.tombstone(66).unwrap());
+        live.compact_delta().unwrap();
+
+        let s2_after = live.stage2.as_ref().unwrap();
+        assert_eq!(s2_after.meta().n, 74);
+        let res2 = live.query_vector_scored(&embs[70], 16, 64, 10).unwrap();
+        assert_eq!(res2.hits[0].0, 70);
+        assert!(res2.hits.iter().all(|&(id, _)| id != 66));
+    }
+
+    #[test]
+    fn centered_score_bias_aligns_stage2_and_delta_merge() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(16);
+        cfg.stage2_rerank = true;
+        cfg.stage2_dims = Some(256);
+        cfg.stage2_top_k = 10;
+
+        // Corpus lives in a 256-d active subspace + constant shared cone offset in dims 256..384.
+        // After centering, (Q x - μ_rot)[256..384] == 0, so both Stage-2 (256-d) and Delta (384-d)
+        // must add the full `query_score_bias(Q q)` to recover exact uncentered `⟨q, x⟩ == 1.0`.
+        let mut raw_sample = Vec::with_capacity(64 * dims);
+        let mut corpus = Vec::with_capacity(64);
+        for i in 0..64u64 {
+            let mut v = rand_emb(dims, 4000 + i);
+            for slot in &mut v[256..dims] {
+                *slot = 0.05;
+            }
+            let norm = v.iter().map(|&x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            raw_sample.extend_from_slice(&v);
+            corpus.push(v);
+        }
+        let rot = OrthogonalRotation::fit_svd_from_sample(&raw_sample, 64, dims).unwrap();
+
+        let mut live = LiveIvfIndex::create_bootstrap(dir.path(), cfg, eden, rot).unwrap();
+        for (i, e) in corpus.iter().enumerate() {
+            live.insert_vector(e, i as u32, source::DOC).unwrap();
+        }
+        live.build_ivf(16, 1).unwrap();
+
+        // Insert a fresh delta vector identical to corpus[0] and confirm Stage-2 and Delta agree.
+        let delta_id = live.insert_vector(&corpus[0], 64, source::DOC).unwrap();
+        assert_eq!(delta_id, 64);
+
+        let q = &corpus[0];
+        let res = live.query_vector_scored(q, 16, 64, 10).unwrap();
+        let s2_sc = res.hits.iter().find(|&&(id, _)| id == 0).unwrap().1;
+        let delta_sc = res.hits.iter().find(|&&(id, _)| id == 64).unwrap().1;
+        assert!((delta_sc - 1.0).abs() < 1e-3, "delta_sc={delta_sc}");
+        assert!(
+            (s2_sc - delta_sc).abs() < 0.05,
+            "Stage-2 ({s2_sc}) and Delta ({delta_sc}) must align on unbiased inner product"
+        );
     }
 }
