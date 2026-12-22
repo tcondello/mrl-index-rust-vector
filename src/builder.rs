@@ -296,8 +296,8 @@ impl IndexBuilder {
         rot.save_dir(dir)
             .map_err(|e| format!("save rotation.f32 failed: {e}"))?;
 
-        // 2. Centered document projection via SGEMM.
-        let rotated = rot.rotate_batch_centered(vectors, n);
+        // 2. Orthogonal SVD rotation via SGEMM (uncentered so spherical IVF centroids stay exact).
+        let rotated = rot.rotate_batch(vectors, n);
 
         // 3. Fit EDEN-prod 4-bit prefix quantizer on rotated sample.
         let (rot_sample, rot_sample_n) = build_sample(&rotated, n, dims, DEFAULT_SVD_SAMPLE);
@@ -474,7 +474,7 @@ impl IndexBuilder {
             .save_dir(dir)
             .map_err(|e| format!("save rotation.f32 failed: {e}"))?;
 
-        let sample_rot = rotation.rotate_batch_centered(&sample_raw, n_sample);
+        let sample_rot = rotation.rotate_batch(&sample_raw, n_sample);
         drop(sample_raw);
 
         let eden = EdenFit::fit_prefix(
@@ -557,7 +557,7 @@ impl IndexBuilder {
                     .read_exact(&mut raw_row)
                     .map_err(|e| format!("read vector row {i} failed: {e}"))?;
                 dtype.decode_into(&raw_row, &mut f32_row);
-                rotation.rotate_doc_centered_into(&f32_row, &mut rot_row);
+                rotation.rotate_query_into(&f32_row, &mut rot_row);
                 s2_writer
                     .write_batch(&rot_row, 1, dims)
                     .map_err(|e| format!("write stage2.bin failed: {e}"))?;
@@ -698,11 +698,7 @@ impl IndexBuilder {
                 .read_exact(&mut raw_buf[..take * row_bytes])
                 .map_err(|e| format!("read vectors batch at row {done} failed: {e}"))?;
             dtype.decode_into(&raw_buf[..take * row_bytes], &mut f32_buf[..take * dims]);
-            rotation.rotate_batch_centered_into(
-                &f32_buf[..take * dims],
-                take,
-                &mut rot_buf[..take * dims],
-            );
+            rotation.rotate_batch_into(&f32_buf[..take * dims], take, &mut rot_buf[..take * dims]);
 
             s2_writer
                 .write_batch(&rot_buf[..take * dims], take, dims)
@@ -885,7 +881,7 @@ mod tests {
     #[test]
     fn build_from_slice_and_query_self_match() {
         let dir = temp_dir("slice");
-        let n = 128;
+        let n = 300;
         let dims = 256;
         let vecs = make_unit_vecs(n, dims, 7);
         let texts: Vec<String> = (0..n).map(|i| format!("passage number {i}")).collect();

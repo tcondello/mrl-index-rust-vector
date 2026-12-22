@@ -225,7 +225,7 @@ impl LiveIvfIndex {
                 expected_in_dims
             )));
         }
-        let emb_rot = self.rotation.rotate_doc_centered(emb);
+        let emb_rot = self.rotation.rotate_query(emb);
         self.insert_rotated_single(&emb_rot, timestamp, source_mask)
     }
 
@@ -246,7 +246,7 @@ impl LiveIvfIndex {
                 in_dims
             )));
         }
-        let rotated = self.rotation.rotate_batch_centered(embs, n);
+        let rotated = self.rotation.rotate_batch(embs, n);
         let d = self.dims;
         let mut ids = Vec::with_capacity(n);
         for i in 0..n {
@@ -483,14 +483,6 @@ impl LiveIvfIndex {
         }
         if hits.is_empty() && !candidates.is_empty() {
             hits = candidates.into_iter().map(|(id, sc, _)| (id, sc)).collect();
-        }
-        // Both Stage-2 (which drops only near-zero-variance centered tail dims `Q x - μ_rot ≈ 0`)
-        // and DeltaBuffer (`0..embed_dims`) omit the exact same full-dim constant `⟨Q q, μ_rot⟩`.
-        let full_bias = self.rotation.query_score_bias(query);
-        if full_bias != 0.0 {
-            for (_, sc) in &mut hits {
-                *sc += full_bias;
-            }
         }
 
         Ok(ScoredQueryResult {
@@ -1253,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn centered_score_bias_aligns_stage2_and_delta_merge() {
+    fn uncentered_stage2_and_delta_scores_align() {
         let dir = tempdir().unwrap();
         let dims = 384;
         let eden = EdenFit::default_prefix(1);
@@ -1264,15 +1256,15 @@ mod tests {
         cfg.stage2_dims = Some(256);
         cfg.stage2_top_k = 10;
 
-        // Corpus lives in a 256-d active subspace + constant shared cone offset in dims 256..384.
-        // After centering, (Q x - μ_rot)[256..384] == 0, so both Stage-2 (256-d) and Delta (384-d)
-        // must add the full `query_score_bias(Q q)` to recover exact uncentered `⟨q, x⟩ == 1.0`.
-        let mut raw_sample = Vec::with_capacity(64 * dims);
-        let mut corpus = Vec::with_capacity(64);
-        for i in 0..64u64 {
+        // Low-rank corpus (256-d active subspace + zero tail, n > 256 so SVD spans all 256 dims)
+        // where Stage-2 (256-d) and Delta (384-d) both score exact uncentered `⟨Q q, Q x⟩ == 1.0`.
+        let n = 300usize;
+        let mut raw_sample = Vec::with_capacity(n * dims);
+        let mut corpus = Vec::with_capacity(n);
+        for i in 0..n as u64 {
             let mut v = rand_emb(dims, 4000 + i);
             for slot in &mut v[256..dims] {
-                *slot = 0.05;
+                *slot = 0.0;
             }
             let norm = v.iter().map(|&x| x * x).sum::<f32>().sqrt();
             for x in &mut v {
@@ -1281,7 +1273,7 @@ mod tests {
             raw_sample.extend_from_slice(&v);
             corpus.push(v);
         }
-        let rot = OrthogonalRotation::fit_svd_from_sample(&raw_sample, 64, dims).unwrap();
+        let rot = OrthogonalRotation::fit_svd_from_sample(&raw_sample, n, dims).unwrap();
 
         let mut live = LiveIvfIndex::create_bootstrap(dir.path(), cfg, eden, rot).unwrap();
         for (i, e) in corpus.iter().enumerate() {
@@ -1289,18 +1281,19 @@ mod tests {
         }
         live.build_ivf(16, 1).unwrap();
 
-        // Insert a fresh delta vector identical to corpus[0] and confirm Stage-2 and Delta agree.
-        let delta_id = live.insert_vector(&corpus[0], 64, source::DOC).unwrap();
-        assert_eq!(delta_id, 64);
+        let delta_id = live
+            .insert_vector(&corpus[0], n as u32, source::DOC)
+            .unwrap();
+        assert_eq!(delta_id, n as u64);
 
         let q = &corpus[0];
         let res = live.query_vector_scored(q, 16, 64, 10).unwrap();
         let s2_sc = res.hits.iter().find(|&&(id, _)| id == 0).unwrap().1;
-        let delta_sc = res.hits.iter().find(|&&(id, _)| id == 64).unwrap().1;
+        let delta_sc = res.hits.iter().find(|&&(id, _)| id == n).unwrap().1;
         assert!((delta_sc - 1.0).abs() < 1e-3, "delta_sc={delta_sc}");
         assert!(
             (s2_sc - delta_sc).abs() < 0.05,
-            "Stage-2 ({s2_sc}) and Delta ({delta_sc}) must align on unbiased inner product"
+            "Stage-2 ({s2_sc}) and Delta ({delta_sc}) must align on uncentered inner product"
         );
     }
 }
