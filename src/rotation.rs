@@ -374,9 +374,16 @@ impl OrthogonalRotation {
     /// recovers exact uncentered inner products `⟨q, x⟩`. Returns `0.0` when `mean_rot` is absent.
     #[inline]
     pub fn query_score_bias(&self, rotated_query: &[f32]) -> f32 {
+        self.query_score_bias_prefix(rotated_query, rotated_query.len())
+    }
+
+    /// Per-query constant bias `⟨(Q q)[..prefix_dims], μ_rot[..prefix_dims]⟩` for truncated
+    /// Stage-2 tiers (`stage2_dims < embed_dims`). Returns `0.0` when `mean_rot` is absent.
+    #[inline]
+    pub fn query_score_bias_prefix(&self, rotated_query: &[f32], prefix_dims: usize) -> f32 {
         match self.mean_rot.as_deref() {
             Some(mu) => {
-                let d = rotated_query.len().min(mu.len());
+                let d = prefix_dims.min(rotated_query.len()).min(mu.len());
                 rotated_query[..d]
                     .iter()
                     .zip(mu[..d].iter())

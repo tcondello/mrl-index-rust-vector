@@ -1088,6 +1088,38 @@ pub fn encode_ivf_packed_with_opts<'a, F>(
 where
     F: Sync + Fn(usize) -> &'a [f32],
 {
+    encode_ivf_packed_with_meta_and_opts(
+        encoder,
+        rows,
+        n_rows,
+        nlist,
+        cluster_dims,
+        seed,
+        None,
+        None,
+        default_source,
+        opts,
+    )
+}
+
+/// Like [`encode_ivf_packed_with_opts`], preserving optional per-row `timestamps` and
+/// `sources` (`source_mask`, e.g., `Text | Image | Audio`) inside encoded `PaxBlock64` headers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ivf_packed_with_meta_and_opts<'a, F>(
+    encoder: &dyn Encoder,
+    rows: F,
+    n_rows: usize,
+    nlist: usize,
+    cluster_dims: usize,
+    seed: u64,
+    timestamps: Option<&[u32]>,
+    sources: Option<&[u32]>,
+    default_source: u32,
+    opts: FitEmeansOpts,
+) -> (Vec<PaxBlock64>, IvfIndex)
+where
+    F: Sync + Fn(usize) -> &'a [f32],
+{
     let row0 = rows(0);
     let d = cluster_dims
         .min(row0.len())
@@ -1139,8 +1171,18 @@ where
                     }
                     max_r2 = max_r2.max(r2);
                     refs.push(row);
-                    ts.push(ri);
-                    src.push(default_source);
+                    ts.push(
+                        timestamps
+                            .and_then(|v| v.get(ri as usize))
+                            .copied()
+                            .unwrap_or(ri),
+                    );
+                    src.push(
+                        sources
+                            .and_then(|v| v.get(ri as usize))
+                            .copied()
+                            .unwrap_or(default_source),
+                    );
                     slot_rows[s] = ri;
                 }
                 let mut block = encoder.encode_block(&refs, &ts, &src);
