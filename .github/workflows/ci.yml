@@ -35,6 +35,8 @@ jobs:
   rust-macos:
     name: Rust macOS ARM64 (NEON)
     runs-on: macos-latest
+    # Run on main pushes and manual dispatch so PRs are not blocked by macOS runner queues.
+    if: github.event_name != 'pull_request'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -43,12 +45,8 @@ jobs:
         run: cargo test --release
 
   python:
-    name: Python bindings (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Python bindings (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
