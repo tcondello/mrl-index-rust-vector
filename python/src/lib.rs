@@ -1,15 +1,11 @@
 //! PyO3 + rust-numpy bindings for `mrl-index`.
 
-use std::fs;
 use std::path::PathBuf;
 
 use half::f16;
 use mrl_index::block::source;
-use mrl_index::builder::{BuildFromFilesOpts, BuiltIndex, IndexBuilder, StreamDtype, TextsFormat};
-use mrl_index::config::EngineConfig;
-use mrl_index::eden::EdenFit;
-use mrl_index::live_ivf::LiveIvfIndex;
-use mrl_index::passage::{PassageRecord, PassageStore};
+use mrl_index::builder::{BuildFromFilesOpts, StreamDtype, TextsFormat};
+use mrl_index::db::MrlDatabase;
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -139,8 +135,7 @@ fn extract_queries_raw(obj: &Bound<'_, PyAny>) -> PyResult<(RawVectors, usize, u
 
 #[pyclass(name = "MrlIndex")]
 pub struct PyMrlIndex {
-    live: LiveIvfIndex,
-    passages: Option<PassageStore>,
+    db: MrlDatabase,
 }
 
 #[pymethods]
@@ -178,16 +173,14 @@ impl PyMrlIndex {
         }
 
         let dir = PathBuf::from(&path);
-        let result: Result<BuiltIndex, String> = py.detach(move || {
+        let result: Result<MrlDatabase, String> = py.detach(move || {
             let vecs = raw_vecs.into_f32();
-            IndexBuilder::build_from_slice(&dir, &vecs, n, dims, texts.as_deref(), nlist)
+            MrlDatabase::build_from_slice(&dir, &vecs, n, dims, texts.as_deref(), nlist)
+                .map_err(|e| e.to_string())
         });
 
-        let built = result.map_err(PyRuntimeError::new_err)?;
-        Ok(Self {
-            live: built.live,
-            passages: built.passages,
-        })
+        let db = result.map_err(PyRuntimeError::new_err)?;
+        Ok(Self { db })
     }
 
     /// Zero-OOM streaming index builder directly from raw binary embeddings (`f32`/`f16`) and
@@ -244,7 +237,7 @@ impl PyMrlIndex {
             None => None,
         };
 
-        let result: Result<BuiltIndex, String> = py.detach(move || {
+        let result: Result<MrlDatabase, String> = py.detach(move || {
             let opts = BuildFromFilesOpts {
                 texts_path: text_spec.as_ref().map(|(p, _)| p.as_path()),
                 texts_format: text_spec
@@ -254,40 +247,22 @@ impl PyMrlIndex {
                 nlist,
                 sample_size,
             };
-            IndexBuilder::build_from_files(&dir, &emb_path, dims, stream_dtype, opts)
+            MrlDatabase::build_from_files(&dir, &emb_path, dims, stream_dtype, opts)
+                .map_err(|e| e.to_string())
         });
 
-        let built = result.map_err(PyRuntimeError::new_err)?;
-        Ok(Self {
-            live: built.live,
-            passages: built.passages,
-        })
+        let db = result.map_err(PyRuntimeError::new_err)?;
+        Ok(Self { db })
     }
 
     /// Open an existing index directory (instant zero-copy mmap / ParallelPread load).
     #[classmethod]
     fn open(_cls: &Bound<'_, pyo3::types::PyType>, py: Python<'_>, path: String) -> PyResult<Self> {
         let dir = PathBuf::from(&path);
-        let result: Result<(LiveIvfIndex, Option<PassageStore>), String> = py.detach(move || {
-            let cfg_bytes = fs::read_to_string(dir.join("config.json"))
-                .map_err(|e| format!("read config.json in {}: {e}", dir.display()))?;
-            let cfg: EngineConfig =
-                serde_json::from_str(&cfg_bytes).map_err(|e| format!("parse config.json: {e}"))?;
-            let eden = EdenFit::load_json(dir.join("eden_prefix.json"))
-                .map_err(|e| format!("load eden_prefix.json: {e}"))?;
-            let live = LiveIvfIndex::open(&dir, cfg, eden)
-                .map_err(|e| format!("open LiveIvfIndex: {e}"))?;
-            let pdir = dir.join("passages");
-            let passages = if pdir.join("passages.idx").is_file() {
-                Some(PassageStore::open(&pdir).map_err(|e| format!("open PassageStore: {e}"))?)
-            } else {
-                None
-            };
-            Ok((live, passages))
-        });
-
-        let (live, passages) = result.map_err(PyIOError::new_err)?;
-        Ok(Self { live, passages })
+        let result: Result<MrlDatabase, String> =
+            py.detach(move || MrlDatabase::open(&dir).map_err(|e| e.to_string()));
+        let db = result.map_err(PyIOError::new_err)?;
+        Ok(Self { db })
     }
 
     /// Live-append a 2D `(M, D)` batch into the WAL-backed delta buffer (`<10 ms` TTFQ).
@@ -299,13 +274,13 @@ impl PyMrlIndex {
         texts: Option<Vec<String>>,
     ) -> PyResult<Vec<u64>> {
         let (raw_vecs, m, d) = extract_vectors_2d_raw(vectors)?;
-        let expected = self.live.rotation.cols();
+        let expected = self.db.dims();
         if d != expected {
             return Err(PyValueError::new_err(format!(
                 "vector dim {d} does not match index dims {expected}"
             )));
         }
-        if self.passages.is_some() {
+        if self.db.has_texts() {
             match texts.as_ref() {
                 Some(ts) if ts.len() == m => {}
                 Some(ts) => {
@@ -326,37 +301,11 @@ impl PyMrlIndex {
             ));
         }
 
-        let live = &mut self.live;
-        let passages = &mut self.passages;
+        let db = &mut self.db;
         let ids: Result<Vec<u64>, String> = py.detach(move || {
             let vecs = raw_vecs.into_f32();
-            let out = live
-                .insert_vectors_batch(&vecs, m, 0, source::DOC)
-                .map_err(|e| format!("insert_vectors_batch failed: {e}"))?;
-            if let (Some(ps), Some(ts)) = (passages.as_mut(), texts.as_ref()) {
-                for (&id, text) in out.iter().zip(ts.iter()) {
-                    if let Err(e) = ps.append(PassageRecord {
-                        id,
-                        text: text.clone(),
-                        timestamp: 0,
-                        source: source::DOC,
-                        meta: serde_json::Value::Null,
-                        tokens: Vec::new(),
-                    }) {
-                        for &rid in &out {
-                            let _ = live.tombstone(rid);
-                        }
-                        return Err(format!("passage append failed: {e}"));
-                    }
-                }
-                if let Err(e) = ps.flush() {
-                    for &rid in &out {
-                        let _ = live.tombstone(rid);
-                    }
-                    return Err(format!("passage flush failed: {e}"));
-                }
-            }
-            Ok(out)
+            db.add_batch(&vecs, m, texts.as_deref(), 0, source::DOC)
+                .map_err(|e| e.to_string())
         });
 
         ids.map_err(PyRuntimeError::new_err)
@@ -376,7 +325,7 @@ impl PyMrlIndex {
             return Err(PyValueError::new_err("k must be >= 1"));
         }
         let (raw_q, nq, d, is_1d) = extract_queries_raw(query)?;
-        let expected = self.live.rotation.cols();
+        let expected = self.db.dims();
         if d != expected {
             return Err(PyValueError::new_err(format!(
                 "query dim {d} does not match index dims {expected}"
@@ -389,8 +338,8 @@ impl PyMrlIndex {
         // Enforce locked shortlist floor (>= 256) and scale Stage-2 top-k with k.
         let sl = shortlist.max(k).max(256);
         let stage2_k = k.max(256);
-        let live = &self.live;
-        let passages = self.passages.as_ref();
+        let live = self.db.live();
+        let passages = self.db.passages();
 
         let batch_res: Result<Vec<(Vec<i64>, Vec<f32>, Option<Vec<String>>)>, String> =
             py.detach(move || {
@@ -471,7 +420,7 @@ impl PyMrlIndex {
             let mut ids_flat = Vec::with_capacity(nq * k);
             let mut scores_flat = Vec::with_capacity(nq * k);
             let mut texts_2d: Option<Vec<Vec<String>>> =
-                self.passages.as_ref().map(|_| Vec::with_capacity(nq));
+                self.db.passages().map(|_| Vec::with_capacity(nq));
             for (ids, scores, maybe_texts) in batch {
                 ids_flat.extend_from_slice(&ids);
                 scores_flat.extend_from_slice(&scores);
@@ -504,27 +453,28 @@ impl PyMrlIndex {
 
     /// Total number of live vectors (base IVF + WAL delta).
     fn len(&self) -> usize {
-        self.live.live_count()
+        self.db.len()
     }
 
     fn __len__(&self) -> usize {
-        self.live.live_count()
+        self.db.len()
     }
 
     /// Input embedding dimensionality `D`.
     #[getter]
     fn dims(&self) -> usize {
-        self.live.rotation.cols()
+        self.db.dims()
     }
 
     /// Effective Stage-2 dimensionality (auto-ranked via SVD).
     #[getter]
     fn stage2_dims(&self) -> usize {
-        self.live
+        self.db
+            .live()
             .stage2
             .as_ref()
             .map(|s2| s2.stage2_dims())
-            .unwrap_or_else(|| self.live.rotation.recommended_stage2_dims())
+            .unwrap_or_else(|| self.db.live().rotation.recommended_stage2_dims())
     }
 }
 

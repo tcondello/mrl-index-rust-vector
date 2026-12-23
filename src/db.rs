@@ -1,0 +1,612 @@
+//! Unified [`MrlDatabase`] facade and modality-agnostic [`VectorEmbedder`] trait.
+//!
+//! Combines [`LiveIvfIndex`] (mandatory `Q_init` SVD + IVF + `PaxBlock64` v2 + `DeltaBuffer` WAL +
+//! auto-rank `Int8` Stage-2), optional [`PassageStore`] (`FSST` UTF-8 payloads), and an optional
+//! pluggable [`VectorEmbedder`] behind a single ergonomic Rust API shared by applications, CLI,
+//! and Python bindings.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::block::source;
+use crate::builder::{BuildFromFilesOpts, BuiltIndex, IndexBuilder, StreamDtype};
+use crate::config::EngineConfig;
+use crate::eden::EdenFit;
+use crate::embed::HashingEmbedder;
+use crate::live_ivf::{CompactStats, LiveIvfError, LiveIvfIndex};
+use crate::passage::{PassageError, PassageRecord, PassageStore};
+use crate::scan::BlockFilter;
+
+/// Errors returned by [`MrlDatabase`] and [`VectorEmbedder`].
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error(transparent)]
+    Live(#[from] LiveIvfError),
+    #[error(transparent)]
+    Passage(#[from] PassageError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("embedder: {0}")]
+    Embedder(String),
+    #[error("db: {0}")]
+    Msg(String),
+}
+
+/// Modality-agnostic input payload accepted by [`VectorEmbedder`].
+#[derive(Debug, Clone, Copy)]
+pub enum EmbedInput<'a> {
+    /// UTF-8 text (query, passage, caption, transcript, or JSON metadata).
+    Text(&'a str),
+    /// Encoded image bytes (PNG, JPEG, WebP, etc.).
+    ImageBytes(&'a [u8]),
+    /// Mono/interleaved PCM audio samples with sample rate in Hz.
+    AudioPcm {
+        samples: &'a [f32],
+        sample_rate: u32,
+    },
+    /// Encoded video frame bytes with presentation timestamp in milliseconds.
+    VideoFrame { bytes: &'a [u8], timestamp_ms: u64 },
+    /// Arbitrary modality payload identified by MIME type.
+    Custom { mime: &'a str, bytes: &'a [u8] },
+}
+
+/// Pluggable modality-agnostic embedding adapter for [`MrlDatabase`].
+///
+/// The core index only speaks `f32`/`f16` vectors and opaque UTF-8 payloads; any encoder
+/// (EmbeddingGemma-2, Jina v5.1 Omni, SigLIP 2, Qwen3, ONNX, or remote API) plugs in by
+/// implementing this trait without touching indexing, storage, or search internals.
+pub trait VectorEmbedder: Send + Sync {
+    /// Output embedding dimensionality (must match the index's `dims()`).
+    fn dims(&self) -> usize;
+
+    /// Human-readable model identifier (e.g. `"google/embeddinggemma-2"`).
+    fn name(&self) -> &str;
+
+    /// Embed a query input into a normalized `f32` vector of length [`Self::dims`].
+    fn embed_query(&self, input: &EmbedInput<'_>) -> Result<Vec<f32>, DbError>;
+
+    /// Embed a document/item input into a normalized `f32` vector of length [`Self::dims`].
+    fn embed_doc(&self, input: &EmbedInput<'_>) -> Result<Vec<f32>, DbError>;
+
+    /// Embed a batch of documents/items (override for batched GPU/AMX/Metal inference).
+    fn embed_docs_batch(&self, inputs: &[EmbedInput<'_>]) -> Result<Vec<Vec<f32>>, DbError> {
+        let mut out = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            out.push(self.embed_doc(input)?);
+        }
+        Ok(out)
+    }
+}
+
+impl VectorEmbedder for HashingEmbedder {
+    fn dims(&self) -> usize {
+        HashingEmbedder::dims(self)
+    }
+
+    fn name(&self) -> &str {
+        "hashing-embedder"
+    }
+
+    fn embed_query(&self, input: &EmbedInput<'_>) -> Result<Vec<f32>, DbError> {
+        match input {
+            EmbedInput::Text(s) => Ok(crate::rerank::Embedder::embed(self, &[(*s).to_string()])
+                .into_iter()
+                .next()
+                .unwrap()),
+            _ => Err(DbError::Embedder(
+                "HashingEmbedder only supports EmbedInput::Text".into(),
+            )),
+        }
+    }
+
+    fn embed_doc(&self, input: &EmbedInput<'_>) -> Result<Vec<f32>, DbError> {
+        self.embed_query(input)
+    }
+}
+
+/// Query-time tuning and filtering knobs for [`MrlDatabase::search`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOpts {
+    /// Number of final top-k results to return (default `10`).
+    pub k: usize,
+    /// Number of IVF clusters to probe (default `64`).
+    pub nprobe: usize,
+    /// Stage-1 shortlist capacity forwarded to Stage-2 reranking (default `1024`).
+    pub shortlist: usize,
+    /// Optional block-level temporal and `source_mask` filter.
+    pub filter: BlockFilter,
+}
+
+impl Default for SearchOpts {
+    fn default() -> Self {
+        Self {
+            k: 10,
+            nprobe: 64,
+            shortlist: 1024,
+            filter: BlockFilter::default(),
+        }
+    }
+}
+
+/// One ranked search hit returned by [`MrlDatabase::search`].
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub id: u64,
+    pub score: f32,
+    pub text: Option<String>,
+}
+
+/// Ranked hits plus per-stage wall-clock latency breakdown (ms).
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub hits: Vec<SearchHit>,
+    pub scan_ms: f64,
+    pub stage2_ms: f64,
+    pub centroid_ms: f64,
+    pub fetch_ms: f64,
+}
+
+/// Unified local vector database owning [`LiveIvfIndex`], optional [`PassageStore`],
+/// and optional [`VectorEmbedder`].
+pub struct MrlDatabase {
+    live: LiveIvfIndex,
+    passages: Option<PassageStore>,
+    embedder: Option<Arc<dyn VectorEmbedder>>,
+}
+
+impl MrlDatabase {
+    /// Wrap a freshly built [`BuiltIndex`].
+    pub fn from_built(built: BuiltIndex) -> Self {
+        Self {
+            live: built.live,
+            passages: built.passages,
+            embedder: None,
+        }
+    }
+
+    /// Build a zero-config index from an in-memory row-major `n × dims` `f32` slice.
+    pub fn build_from_slice(
+        dir: impl AsRef<Path>,
+        vectors: &[f32],
+        n: usize,
+        dims: usize,
+        texts: Option<&[String]>,
+        nlist: Option<usize>,
+    ) -> Result<Self, DbError> {
+        let built = IndexBuilder::build_from_slice(dir, vectors, n, dims, texts, nlist)
+            .map_err(DbError::Msg)?;
+        Ok(Self::from_built(built))
+    }
+
+    /// Build a zero-OOM streaming index directly from raw binary embeddings (`f32`/`f16`)
+    /// and an optional line-delimited text file (`tsv`, `jsonl`, or `txt`).
+    pub fn build_from_files(
+        dir: impl AsRef<Path>,
+        vectors_path: impl AsRef<Path>,
+        dims: usize,
+        dtype: StreamDtype,
+        opts: BuildFromFilesOpts<'_>,
+    ) -> Result<Self, DbError> {
+        let built = IndexBuilder::build_from_files(dir, vectors_path, dims, dtype, opts)
+            .map_err(DbError::Msg)?;
+        Ok(Self::from_built(built))
+    }
+
+    /// Open an existing index directory (`config.json` + `eden_prefix.json` + `LiveIvfIndex` +
+    /// optional `passages/`).
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, DbError> {
+        let dir = dir.as_ref();
+        let cfg_bytes = fs::read_to_string(dir.join("config.json"))
+            .map_err(|e| DbError::Msg(format!("read config.json in {}: {e}", dir.display())))?;
+        let cfg: EngineConfig = serde_json::from_str(&cfg_bytes)
+            .map_err(|e| DbError::Msg(format!("parse config.json: {e}")))?;
+        let eden = EdenFit::load_json(dir.join("eden_prefix.json"))
+            .map_err(|e| DbError::Msg(format!("load eden_prefix.json: {e}")))?;
+        let live = LiveIvfIndex::open(dir, cfg, eden)?;
+        let pdir = dir.join("passages");
+        let passages = if pdir.join("passages.idx").is_file() {
+            Some(PassageStore::open(&pdir)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            live,
+            passages,
+            embedder: None,
+        })
+    }
+
+    /// Attach a [`VectorEmbedder`] for [`Self::add_input`] and [`Self::search_input`].
+    pub fn with_embedder(mut self, embedder: Arc<dyn VectorEmbedder>) -> Result<Self, DbError> {
+        let expected = self.dims();
+        if embedder.dims() != expected {
+            return Err(DbError::Embedder(format!(
+                "embedder '{}' dims ({}) != index dims ({expected})",
+                embedder.name(),
+                embedder.dims()
+            )));
+        }
+        self.embedder = Some(embedder);
+        Ok(self)
+    }
+
+    /// Input embedding dimensionality expected by this index.
+    pub fn dims(&self) -> usize {
+        self.live.rotation.cols()
+    }
+
+    /// Number of live (non-tombstoned) vectors across main IVF slab + delta buffer.
+    pub fn len(&self) -> usize {
+        self.live.live_count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of live vectors currently buffered in the WAL-backed delta buffer.
+    pub fn delta_len(&self) -> usize {
+        self.live.delta_len()
+    }
+
+    /// Whether this database stores UTF-8 passage/payload strings.
+    pub fn has_texts(&self) -> bool {
+        self.passages.is_some()
+    }
+
+    pub fn live(&self) -> &LiveIvfIndex {
+        &self.live
+    }
+
+    pub fn live_mut(&mut self) -> &mut LiveIvfIndex {
+        &mut self.live
+    }
+
+    pub fn passages(&self) -> Option<&PassageStore> {
+        self.passages.as_ref()
+    }
+
+    pub fn passages_mut(&mut self) -> Option<&mut PassageStore> {
+        self.passages.as_mut()
+    }
+
+    pub fn embedder(&self) -> Option<&Arc<dyn VectorEmbedder>> {
+        self.embedder.as_ref()
+    }
+
+    /// Fetch a stored UTF-8 text/payload by corpus ID.
+    pub fn fetch_text(&self, id: u64) -> Result<Option<String>, DbError> {
+        match self.passages.as_ref() {
+            Some(ps) => Ok(Some(ps.fetch_text(id)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Live-append a single precomputed embedding (and optional UTF-8 text payload).
+    pub fn add(
+        &mut self,
+        vector: &[f32],
+        text: Option<&str>,
+        timestamp: u32,
+        source_mask: u32,
+    ) -> Result<u64, DbError> {
+        let texts_owned = text.map(|t| vec![t.to_string()]);
+        let ids = self.add_batch(vector, 1, texts_owned.as_deref(), timestamp, source_mask)?;
+        Ok(ids[0])
+    }
+
+    /// Live-append a row-major `n × dims` batch of precomputed embeddings (and optional texts).
+    ///
+    /// If `PassageStore` append or flush fails after vector insertion, newly inserted delta IDs
+    /// are tombstoned so vector and passage stores remain consistent.
+    pub fn add_batch(
+        &mut self,
+        vectors: &[f32],
+        n: usize,
+        texts: Option<&[String]>,
+        timestamp: u32,
+        source_mask: u32,
+    ) -> Result<Vec<u64>, DbError> {
+        let expected = self.dims();
+        if vectors.len() != n * expected {
+            return Err(DbError::Msg(format!(
+                "vectors len ({}) != n*dims ({n}*{expected}={})",
+                vectors.len(),
+                n * expected
+            )));
+        }
+        if self.passages.is_some() {
+            match texts {
+                Some(ts) if ts.len() == n => {}
+                Some(ts) => {
+                    return Err(DbError::Msg(format!(
+                        "texts length ({}) must match vectors rows ({n})",
+                        ts.len()
+                    )));
+                }
+                None => {
+                    return Err(DbError::Msg(
+                        "index was built with texts; `texts` must be provided to add_batch()"
+                            .into(),
+                    ));
+                }
+            }
+        } else if texts.is_some() {
+            return Err(DbError::Msg(
+                "index was built without texts; cannot attach texts in add_batch()".into(),
+            ));
+        }
+
+        let src = if source_mask == 0 {
+            source::DOC
+        } else {
+            source_mask
+        };
+        let ids = self.live.insert_vectors_batch(vectors, n, timestamp, src)?;
+        if let (Some(ps), Some(ts)) = (self.passages.as_mut(), texts) {
+            for (&id, text) in ids.iter().zip(ts.iter()) {
+                if let Err(e) = ps.append(PassageRecord {
+                    id,
+                    text: text.clone(),
+                    timestamp,
+                    source: src,
+                    meta: serde_json::Value::Null,
+                    tokens: Vec::new(),
+                }) {
+                    for &rid in &ids {
+                        let _ = self.live.tombstone(rid);
+                    }
+                    return Err(DbError::Passage(e));
+                }
+            }
+            if let Err(e) = ps.flush() {
+                for &rid in &ids {
+                    let _ = self.live.tombstone(rid);
+                }
+                return Err(DbError::Passage(e));
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Embed a modality input via the attached [`VectorEmbedder`] and live-append it.
+    pub fn add_input(
+        &mut self,
+        input: &EmbedInput<'_>,
+        payload: Option<&str>,
+        timestamp: u32,
+        source_mask: u32,
+    ) -> Result<u64, DbError> {
+        let emb = {
+            let embedder = self.embedder.as_ref().ok_or_else(|| {
+                DbError::Embedder("no VectorEmbedder attached to MrlDatabase".into())
+            })?;
+            embedder.embed_doc(input)?
+        };
+        self.add(&emb, payload, timestamp, source_mask)
+    }
+
+    /// Soft-delete a vector by corpus ID (durable via WAL tombstone).
+    pub fn delete(&mut self, id: u64) -> Result<bool, DbError> {
+        Ok(self.live.tombstone(id)?)
+    }
+
+    /// Compact buffered delta rows into the main IVF slab + Stage-2 store.
+    pub fn compact(&mut self) -> Result<CompactStats, DbError> {
+        Ok(self.live.compact_delta()?)
+    }
+
+    /// Search with a precomputed query embedding, returning ranked [`SearchHit`]s and timings.
+    pub fn search(&self, query: &[f32], opts: SearchOpts) -> Result<SearchResult, DbError> {
+        let expected = self.dims();
+        if query.len() != expected {
+            return Err(DbError::Msg(format!(
+                "query dim ({}) != index dims ({expected})",
+                query.len()
+            )));
+        }
+        let k = opts.k.max(1);
+        let eff_sl = opts.shortlist.max(k);
+        let res = self.live.query_vector_scored_filtered(
+            query,
+            opts.nprobe.max(1),
+            eff_sl,
+            k,
+            opts.filter,
+        )?;
+        let t_fetch = Instant::now();
+        let mut hits = Vec::with_capacity(res.hits.len().min(k));
+        for &(id, score) in res.hits.iter().take(k) {
+            let text = match self.passages.as_ref() {
+                Some(ps) => Some(ps.fetch_text(id as u64)?),
+                None => None,
+            };
+            hits.push(SearchHit {
+                id: id as u64,
+                score,
+                text,
+            });
+        }
+        let fetch_ms = t_fetch.elapsed().as_secs_f64() * 1000.0;
+        Ok(SearchResult {
+            hits,
+            scan_ms: res.scan_ms,
+            stage2_ms: res.stage2_ms,
+            centroid_ms: res.centroid_ms,
+            fetch_ms,
+        })
+    }
+
+    /// Embed a modality query via the attached [`VectorEmbedder`] and run [`Self::search`].
+    pub fn search_input(
+        &self,
+        input: &EmbedInput<'_>,
+        opts: SearchOpts,
+    ) -> Result<SearchResult, DbError> {
+        let embedder = self
+            .embedder
+            .as_ref()
+            .ok_or_else(|| DbError::Embedder("no VectorEmbedder attached to MrlDatabase".into()))?;
+        let q = embedder.embed_query(input)?;
+        self.search(&q, opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::Rng;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use tempfile::tempdir;
+
+    fn make_unit_vecs(n: usize, dims: usize, seed: u64) -> Vec<f32> {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut out = vec![0.0f32; n * dims];
+        for row in out.chunks_exact_mut(dims) {
+            let mut n2 = 0.0f32;
+            for v in row.iter_mut() {
+                let x = rng.gen::<f32>() * 2.0 - 1.0;
+                *v = x;
+                n2 += x * x;
+            }
+            let inv = 1.0 / n2.sqrt().max(1e-12);
+            for v in row.iter_mut() {
+                *v *= inv;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mrl_database_build_open_add_delete_compact_search_roundtrip() {
+        let dir = tempdir().unwrap();
+        let n = 64;
+        let dims = 256;
+        let vecs = make_unit_vecs(n, dims, 42);
+        let texts: Vec<String> = (0..n).map(|i| format!("doc payload {i}")).collect();
+
+        let db = MrlDatabase::build_from_slice(dir.path(), &vecs, n, dims, Some(&texts), Some(16))
+            .unwrap();
+        assert_eq!(db.len(), n);
+        assert!(db.has_texts());
+        drop(db);
+
+        let mut db = MrlDatabase::open(dir.path()).unwrap();
+        assert_eq!(db.len(), n);
+
+        // Search existing doc
+        let res = db
+            .search(
+                &vecs[12 * dims..13 * dims],
+                SearchOpts {
+                    k: 5,
+                    nprobe: 16,
+                    shortlist: 64,
+                    filter: BlockFilter::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(res.hits[0].id, 12);
+        assert_eq!(res.hits[0].text.as_deref(), Some("doc payload 12"));
+
+        // Live add + immediate search + source filter
+        let extra = make_unit_vecs(1, dims, 999);
+        let new_id = db
+            .add(&extra, Some("live code snippet"), 5000, source::CODE)
+            .unwrap();
+        assert_eq!(new_id, n as u64);
+        assert_eq!(db.delta_len(), 1);
+
+        let code_res = db
+            .search(
+                &extra,
+                SearchOpts {
+                    k: 5,
+                    nprobe: 16,
+                    shortlist: 64,
+                    filter: BlockFilter {
+                        time_lo: Some(4000),
+                        time_hi: Some(6000),
+                        source_mask: Some(source::CODE),
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(code_res.hits.len(), 1);
+        assert_eq!(code_res.hits[0].id, new_id);
+        assert_eq!(code_res.hits[0].text.as_deref(), Some("live code snippet"));
+
+        // Delete doc 12, compact, reopen
+        assert!(db.delete(12).unwrap());
+        let stats = db.compact().unwrap();
+        assert_eq!(stats.n_compacted, 1);
+        drop(db);
+
+        let db2 = MrlDatabase::open(dir.path()).unwrap();
+        assert_eq!(db2.len(), n); // 64 - 1 + 1
+        assert_eq!(
+            db2.fetch_text(new_id).unwrap().as_deref(),
+            Some("live code snippet")
+        );
+    }
+
+    #[test]
+    fn mrl_database_pluggable_vector_embedder_end_to_end() {
+        let dir = tempdir().unwrap();
+        let dims = 256;
+        let embedder = Arc::new(HashingEmbedder::new(dims));
+        let docs: Vec<String> = (0..32)
+            .map(|i| format!("rust vector database article topic_{i} retrieval"))
+            .collect();
+        let mut flat = Vec::with_capacity(docs.len() * dims);
+        for d in &docs {
+            flat.extend_from_slice(&embedder.embed_doc(&EmbedInput::Text(d)).unwrap());
+        }
+
+        let mut db = MrlDatabase::build_from_slice(
+            dir.path(),
+            &flat,
+            docs.len(),
+            dims,
+            Some(&docs),
+            Some(16),
+        )
+        .unwrap()
+        .with_embedder(embedder.clone())
+        .unwrap();
+
+        let new_id = db
+            .add_input(
+                &EmbedInput::Text("apple silicon metal flashattention omni nano"),
+                Some("apple silicon metal flashattention omni nano"),
+                100,
+                source::DOC,
+            )
+            .unwrap();
+        assert_eq!(new_id, 32);
+
+        let res = db
+            .search_input(
+                &EmbedInput::Text("apple silicon metal flashattention omni nano"),
+                SearchOpts {
+                    k: 3,
+                    nprobe: 16,
+                    shortlist: 64,
+                    filter: BlockFilter::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(res.hits[0].id, 32);
+        assert_eq!(
+            res.hits[0].text.as_deref(),
+            Some("apple silicon metal flashattention omni nano")
+        );
+
+        // Wrong-dim embedder must be rejected
+        let bad = Arc::new(HashingEmbedder::new(384));
+        assert!(db.with_embedder(bad).is_err());
+    }
+}
