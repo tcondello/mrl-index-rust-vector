@@ -15,7 +15,7 @@ use crate::builder::{BuildFromFilesOpts, BuiltIndex, IndexBuilder, StreamDtype};
 use crate::config::EngineConfig;
 use crate::eden::EdenFit;
 use crate::embed::HashingEmbedder;
-use crate::live_ivf::{CompactStats, LiveIvfError, LiveIvfIndex};
+use crate::live_ivf::{CompactStats, LiveIvfError, LiveIvfIndex, QueryDiagnostics};
 use crate::passage::{PassageError, PassageRecord, PassageStore};
 use crate::scan::BlockFilter;
 
@@ -439,6 +439,34 @@ impl MrlDatabase {
         })
     }
 
+    /// Run a diagnostic search exposing probed IVF clusters, shortlist IDs, microsecond
+    /// per-stage timings, and optional per-stage recall ceilings (`cluster_cov@k`,
+    /// `shortlist_cov@k`, `recall@k`, `stage2_retention@k`).
+    pub fn explain_search(
+        &self,
+        query: &[f32],
+        opts: SearchOpts,
+        ground_truth: Option<&[usize]>,
+    ) -> Result<QueryDiagnostics, DbError> {
+        let expected = self.dims();
+        if query.len() != expected {
+            return Err(DbError::Msg(format!(
+                "query dim ({}) != index dims ({expected})",
+                query.len()
+            )));
+        }
+        let k = opts.k.max(1);
+        let eff_sl = opts.shortlist.max(k);
+        Ok(self.live.explain_query_vector(
+            query,
+            opts.nprobe.max(1),
+            eff_sl,
+            k,
+            opts.filter,
+            ground_truth,
+        )?)
+    }
+
     /// Embed a modality query via the attached [`VectorEmbedder`] and run [`Self::search`].
     pub fn search_input(
         &self,
@@ -608,5 +636,72 @@ mod tests {
         // Wrong-dim embedder must be rejected
         let bad = Arc::new(HashingEmbedder::new(384));
         assert!(db.with_embedder(bad).is_err());
+    }
+
+    #[test]
+    fn mrl_database_explain_search_reports_stage_ceilings_and_timings() {
+        let dir = tempdir().unwrap();
+        let n = 128;
+        let dims = 256;
+        let vecs = make_unit_vecs(n, dims, 777);
+
+        let db = MrlDatabase::build_from_slice(dir.path(), &vecs, n, dims, None, Some(16)).unwrap();
+        let q = &vecs[5 * dims..6 * dims];
+
+        // Compute exact top-10 ground truth by brute-force FP32 dot product.
+        let mut exact: Vec<(usize, f32)> = (0..n)
+            .map(|i| {
+                let sc: f32 = q
+                    .iter()
+                    .zip(&vecs[i * dims..(i + 1) * dims])
+                    .map(|(a, b)| a * b)
+                    .sum();
+                (i, sc)
+            })
+            .collect();
+        exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let gt: Vec<usize> = exact.iter().take(10).map(|&(id, _)| id).collect();
+
+        // Exhaustive nprobe=16 should hit 100% cluster_cov@10 and near-100% recall@10.
+        let diag = db
+            .explain_search(
+                q,
+                SearchOpts {
+                    k: 10,
+                    nprobe: 16,
+                    shortlist: 128,
+                    filter: BlockFilter::default(),
+                },
+                Some(&gt),
+            )
+            .unwrap();
+        assert_eq!(diag.probed_clusters.len(), 16);
+        assert!(diag.blocks_scanned > 0);
+        assert_eq!(diag.vectors_in_probed_clusters, n);
+        assert!(diag.total_us > 0.0);
+        assert_eq!(diag.final_hits[0].0, 5);
+        let c = diag.ceiling.expect("ceiling must be computed");
+        assert!((c.cluster_cov_at_k - 1.0).abs() < 1e-9);
+        assert!(c.cluster_cov_at_k >= c.shortlist_cov_at_k);
+        assert!(c.shortlist_cov_at_k >= c.recall_at_k);
+        assert!(c.stage2_retention_at_k > 0.8);
+        assert_eq!(c.bottleneck(), "at_ceiling");
+
+        // Tight nprobe=1 should identify ivf_routing when cluster coverage drops.
+        let tight = db
+            .explain_search(
+                q,
+                SearchOpts {
+                    k: 10,
+                    nprobe: 1,
+                    shortlist: 128,
+                    filter: BlockFilter::default(),
+                },
+                Some(&gt),
+            )
+            .unwrap();
+        let ct = tight.ceiling.unwrap();
+        assert!(ct.cluster_cov_at_k >= ct.shortlist_cov_at_k);
+        assert!(ct.shortlist_cov_at_k >= ct.recall_at_k);
     }
 }

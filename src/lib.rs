@@ -56,7 +56,8 @@ pub use gemma_embed::{Gemma2Config, Gemma2Embedder, PrefixKVCache};
 pub use geometry::SketchGeometry;
 pub use ivf::IvfIndex;
 pub use live_ivf::{
-    CompactStats, LiveIvfError, LiveIvfIndex, QueryVectorResult, ScoredQueryResult,
+    CompactStats, LiveIvfError, LiveIvfIndex, QueryDiagnostics, QueryVectorResult,
+    ScoredQueryResult, StageCeiling,
 };
 pub use passage::{
     OwnedPackedTokenBatch, PassageIndexEntry, PassageManifest, PassageRecord, PassageStore,
