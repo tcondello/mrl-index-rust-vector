@@ -11,7 +11,7 @@ env:
 
 jobs:
   rust:
-    name: fmt, clippy & test
+    name: Rust Linux (fmt, clippy & test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,3 +31,36 @@ jobs:
         run: cargo test --release --all-features
       - name: Check benchmarks crate
         run: cargo check --manifest-path benchmarks/Cargo.toml --all-targets
+
+  rust-macos:
+    name: Rust macOS ARM64 (NEON)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Release tests (default features)
+        run: cargo test --release
+
+  python:
+    name: Python bindings (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "python -> target"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install maturin, numpy & pytest
+        run: python -m pip install --upgrade pip maturin numpy pytest
+      - name: Build Python extension (release)
+        run: maturin develop --release --manifest-path python/Cargo.toml
+      - name: Run pytest
+        run: pytest -v python/tests/
