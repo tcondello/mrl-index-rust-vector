@@ -282,6 +282,10 @@ pub struct EngineConfig {
     /// Coarse cells probed in o-means Stage A (default 16 ≈ 2,048 fine centroids).
     #[serde(default = "default_omeans_probe_cells")]
     pub omeans_probe_cells: usize,
+    /// Call `sync_all()` after every WAL append/tombstone frame (strict crash durability;
+    /// default `false` uses buffered `flush()` for sub-ms live insert latency).
+    #[serde(default)]
+    pub wal_sync_all: bool,
 }
 
 fn default_passages_zstd_dict_bytes() -> usize {
@@ -366,6 +370,7 @@ impl Default for EngineConfig {
             prefault_pax: false,
             omeans_nlist_threshold: default_omeans_nlist_threshold(),
             omeans_probe_cells: default_omeans_probe_cells(),
+            wal_sync_all: false,
         }
     }
 }

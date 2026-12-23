@@ -629,10 +629,17 @@ impl IndexEngine {
             time_hi,
         );
 
-        // Merge exact ring hits (0 ms index latency path).
+        // Merge exact ring hits (0 ms index latency path), honoring temporal filters.
         {
             let ring = self.ring.lock();
-            for (local_i, score, pending) in ring.search_exact(query, self.config.shortlist_cand) {
+            let (r_lo, r_hi) = if self.config.temporal_filter_enable {
+                (time_lo, time_hi)
+            } else {
+                (None, None)
+            };
+            for (local_i, score, pending) in
+                ring.search_exact_filtered(query, self.config.shortlist_cand, r_lo, r_hi, None)
+            {
                 // Encode ring hits with high block id sentinel via passage id path later.
                 shortlist.push(crate::scan::ScoredHit {
                     id: VectorId::new(u32::MAX, local_i as u16),
@@ -753,10 +760,17 @@ impl IndexEngine {
             time_hi,
         );
 
-        // Merge exact ring hits (0 ms index latency path).
+        // Merge exact ring hits (0 ms index latency path), honoring temporal filters.
         {
             let ring = self.ring.lock();
-            for (local_i, score, _pending) in ring.search_exact(query, self.config.shortlist_cand) {
+            let (r_lo, r_hi) = if self.config.temporal_filter_enable {
+                (time_lo, time_hi)
+            } else {
+                (None, None)
+            };
+            for (local_i, score, _pending) in
+                ring.search_exact_filtered(query, self.config.shortlist_cand, r_lo, r_hi, None)
+            {
                 shortlist.push(crate::scan::ScoredHit {
                     id: VectorId::new(u32::MAX, local_i as u16),
                     score,

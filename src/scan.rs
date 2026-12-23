@@ -1901,6 +1901,48 @@ pub fn scan_block(
     scan_block_stats(block, block_idx, plan, cfg, shortlist, time_range, None);
 }
 
+/// Optional block-level temporal and modality/source channel filter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockFilter {
+    /// Inclusive lower bound on `timestamp` (`None` = unbounded).
+    pub time_lo: Option<u32>,
+    /// Inclusive upper bound on `timestamp` (`None` = unbounded).
+    pub time_hi: Option<u32>,
+    /// Optional required channel bitmask (`None` or `Some(0)` = match all sources).
+    /// A block passes if `(block.header.source_mask & mask) != 0`.
+    pub source_mask: Option<u32>,
+}
+
+impl BlockFilter {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.time_lo.is_none()
+            && self.time_hi.is_none()
+            && self.source_mask.map(|m| m == 0).unwrap_or(true)
+    }
+
+    /// Check whether a single row's `(timestamp, source)` passes this filter.
+    #[inline]
+    pub fn matches_row(&self, timestamp: u32, source: u32) -> bool {
+        if let Some(lo) = self.time_lo {
+            if timestamp < lo {
+                return false;
+            }
+        }
+        if let Some(hi) = self.time_hi {
+            if timestamp > hi {
+                return false;
+            }
+        }
+        if let Some(mask) = self.source_mask {
+            if mask != 0 && (source & mask) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Like [`scan_block`], optionally accumulating prune counters into `stats`.
 pub fn scan_block_stats(
     block: &PaxBlock64,
@@ -1909,19 +1951,48 @@ pub fn scan_block_stats(
     cfg: &EngineConfig,
     shortlist: &mut Shortlist,
     time_range: (Option<u32>, Option<u32>),
+    stats: Option<&mut ScanStats>,
+) {
+    scan_block_filtered(
+        block,
+        block_idx,
+        plan,
+        cfg,
+        shortlist,
+        BlockFilter {
+            time_lo: time_range.0,
+            time_hi: time_range.1,
+            source_mask: None,
+        },
+        stats,
+    );
+}
+
+/// Scan a single [`PaxBlock64`] with optional temporal and `source_mask` pruning.
+pub fn scan_block_filtered(
+    block: &PaxBlock64,
+    block_idx: u32,
+    plan: &QueryPlan,
+    cfg: &EngineConfig,
+    shortlist: &mut Shortlist,
+    filter: BlockFilter,
     mut stats: Option<&mut ScanStats>,
 ) {
-    let (time_lo, time_hi) = time_range;
     if cfg.temporal_filter_enable {
-        if let Some(lo) = time_lo {
+        if let Some(lo) = filter.time_lo {
             if block.header.max_timestamp < lo {
                 return;
             }
         }
-        if let Some(hi) = time_hi {
+        if let Some(hi) = filter.time_hi {
             if block.header.min_timestamp > hi {
                 return;
             }
+        }
+    }
+    if let Some(mask) = filter.source_mask {
+        if mask != 0 && (block.header.source_mask & mask) == 0 {
+            return;
         }
     }
 
@@ -2095,7 +2166,29 @@ pub fn scan_blocks_into(
     time_lo: Option<u32>,
     time_hi: Option<u32>,
 ) {
-    scan_blocks_into_stats(blocks, plan, cfg, shortlist, time_lo, time_hi, None);
+    scan_blocks_into_stats_filtered(
+        blocks,
+        plan,
+        cfg,
+        shortlist,
+        BlockFilter {
+            time_lo,
+            time_hi,
+            source_mask: None,
+        },
+        None,
+    );
+}
+
+/// Fill an existing [`Shortlist`] from a contiguous block slab with temporal & `source_mask` filter.
+pub fn scan_blocks_into_filtered(
+    blocks: &[PaxBlock64],
+    plan: &QueryPlan,
+    cfg: &EngineConfig,
+    shortlist: &mut Shortlist,
+    filter: BlockFilter,
+) {
+    scan_blocks_into_stats_filtered(blocks, plan, cfg, shortlist, filter, None);
 }
 
 /// Like [`scan_blocks`], optionally accumulating prune counters (parallel-safe).
@@ -2108,17 +2201,27 @@ pub fn scan_blocks_stats(
     stats: Option<&mut ScanStats>,
 ) -> Vec<ScoredHit> {
     let mut shortlist = Shortlist::new(cfg.shortlist_cand);
-    scan_blocks_into_stats(blocks, plan, cfg, &mut shortlist, time_lo, time_hi, stats);
+    scan_blocks_into_stats_filtered(
+        blocks,
+        plan,
+        cfg,
+        &mut shortlist,
+        BlockFilter {
+            time_lo,
+            time_hi,
+            source_mask: None,
+        },
+        stats,
+    );
     shortlist.into_sorted()
 }
 
-fn scan_blocks_into_stats(
+fn scan_blocks_into_stats_filtered(
     blocks: &[PaxBlock64],
     plan: &QueryPlan,
     cfg: &EngineConfig,
     shortlist: &mut Shortlist,
-    time_lo: Option<u32>,
-    time_hi: Option<u32>,
+    filter: BlockFilter,
     mut stats: Option<&mut ScanStats>,
 ) {
     if blocks.is_empty() {
@@ -2132,13 +2235,13 @@ fn scan_blocks_into_stats(
             .clamp(4, 16)
             .min(blocks.len());
         for i in 0..warmup {
-            scan_block_stats(
+            scan_block_filtered(
                 &blocks[i],
                 i as u32,
                 plan,
                 cfg,
                 shortlist,
-                (time_lo, time_hi),
+                filter,
                 stats.as_deref_mut(),
             );
         }
@@ -2162,13 +2265,13 @@ fn scan_blocks_into_stats(
                     } else {
                         None
                     };
-                    scan_block_stats(
+                    scan_block_filtered(
                         block,
                         base_idx + j as u32,
                         plan,
                         cfg,
                         &mut local,
-                        (time_lo, time_hi),
+                        filter,
                         st,
                     );
                 }
@@ -2189,13 +2292,13 @@ fn scan_blocks_into_stats(
         if let Some(next) = blocks.get(i + 1) {
             prefetch_block(next);
         }
-        scan_block_stats(
+        scan_block_filtered(
             block,
             i as u32,
             plan,
             cfg,
             shortlist,
-            (time_lo, time_hi),
+            filter,
             stats.as_deref_mut(),
         );
     }

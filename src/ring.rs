@@ -106,14 +106,100 @@ impl RingBuffer {
 
     /// Brute-force scan of unflushed embeddings (exact dots) for 0 ms build latency.
     pub fn search_exact(&self, query: &[f32], top_k: usize) -> Vec<(usize, f32, &PendingVector)> {
+        self.search_exact_filtered(query, top_k, None, None, None)
+    }
+
+    /// Brute-force scan of unflushed embeddings with optional temporal and `source_mask` filter.
+    pub fn search_exact_filtered(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        time_lo: Option<u32>,
+        time_hi: Option<u32>,
+        source_mask: Option<u32>,
+    ) -> Vec<(usize, f32, &PendingVector)> {
         let mut scored: Vec<(usize, f32, &PendingVector)> = self
             .pending
             .iter()
             .enumerate()
+            .filter(|(_, p)| {
+                if let Some(lo) = time_lo {
+                    if p.timestamp < lo {
+                        return false;
+                    }
+                }
+                if let Some(hi) = time_hi {
+                    if p.timestamp > hi {
+                        return false;
+                    }
+                }
+                if let Some(mask) = source_mask {
+                    let src = if p.source == 0 { source::DOC } else { p.source };
+                    if mask != 0 && (src & mask) == 0 {
+                        return false;
+                    }
+                }
+                true
+            })
             .map(|(i, p)| (i, dot(&p.embedding, query), p))
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored.truncate(top_k);
         scored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_exact_filtered_honors_time_and_source() {
+        let mut ring = RingBuffer::new(16);
+        let q = vec![1.0f32, 0.0, 0.0, 0.0];
+        ring.push(
+            PendingVector {
+                passage_id: 1,
+                text: "old code".into(),
+                embedding: q.clone(),
+                embedding_f16: None,
+                embedding_i8: None,
+                timestamp: 100,
+                source: source::CODE,
+            },
+            None,
+        );
+        ring.push(
+            PendingVector {
+                passage_id: 2,
+                text: "new doc".into(),
+                embedding: q.clone(),
+                embedding_f16: None,
+                embedding_i8: None,
+                timestamp: 200,
+                source: source::DOC,
+            },
+            None,
+        );
+        ring.push(
+            PendingVector {
+                passage_id: 3,
+                text: "future code".into(),
+                embedding: q.clone(),
+                embedding_f16: None,
+                embedding_i8: None,
+                timestamp: 300,
+                source: source::CODE,
+            },
+            None,
+        );
+
+        let hits = ring.search_exact_filtered(&q, 10, Some(150), Some(250), None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].2.passage_id, 2);
+
+        let code_hits = ring.search_exact_filtered(&q, 10, None, None, Some(source::CODE));
+        assert_eq!(code_hits.len(), 2);
+        assert!(code_hits.iter().all(|h| h.2.source == source::CODE));
     }
 }

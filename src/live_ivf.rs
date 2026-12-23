@@ -13,12 +13,12 @@ use crate::config::EngineConfig;
 use crate::delta::{DeltaBuffer, DeltaError};
 use crate::eden::EdenFit;
 use crate::ivf::{
-    assign_centroids_auto_batch, scan_ivf_blocks_with_clusters, IvfIndex, ASSIGN_BATCH,
+    assign_centroids_auto_batch, scan_ivf_blocks_with_clusters_filtered, IvfIndex, ASSIGN_BATCH,
 };
 use crate::pipeline::QueryPipeline;
 use crate::quantize::encode_block_with_fit;
 use crate::rotation::OrthogonalRotation;
-use crate::scan::{scan_blocks_into, ScoredHit, Shortlist};
+use crate::scan::{scan_blocks_into_filtered, BlockFilter, ScoredHit, Shortlist};
 use crate::stage2::{Stage2Bits, Stage2Store};
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +86,7 @@ impl LiveIvfIndex {
             None
         };
         let mut delta = DeltaBuffer::open_or_create(dir.join("delta"), dims, Some(eden.clone()))?;
+        delta.set_wal_sync_all(config.wal_sync_all);
         // Replay durable main-slab tombstones persisted in delta WAL.
         if !delta.external_tombstones().is_empty() && !ivf.row_perm.is_empty() {
             let ext: HashSet<u64> = delta.external_tombstones().iter().copied().collect();
@@ -200,7 +201,8 @@ impl LiveIvfIndex {
             )));
         }
         rotation.save_dir(&dir)?;
-        let delta = DeltaBuffer::create(dir.join("delta"), dims, Some(eden.clone()))?;
+        let mut delta = DeltaBuffer::create(dir.join("delta"), dims, Some(eden.clone()))?;
+        delta.set_wal_sync_all(config.wal_sync_all);
         let ivf = IvfIndex::empty(dims);
         crate::ivf::save_ivf_index(&dir, &[], &ivf)?;
         Ok(Self {
@@ -370,10 +372,32 @@ impl LiveIvfIndex {
         shortlist_cand: usize,
         stage2_top_k: usize,
     ) -> Result<ScoredQueryResult, LiveIvfError> {
+        self.query_vector_scored_filtered(
+            query,
+            nprobe,
+            shortlist_cand,
+            stage2_top_k,
+            BlockFilter::default(),
+        )
+    }
+
+    /// Scan IVF + delta with optional temporal (`time_lo`/`time_hi`) and `source_mask` filtering;
+    /// optional Stage-2; return `(corpus_id, score)` pairs + timers.
+    pub fn query_vector_scored_filtered(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        shortlist_cand: usize,
+        stage2_top_k: usize,
+        filter: BlockFilter,
+    ) -> Result<ScoredQueryResult, LiveIvfError> {
         let q_rot = self.rotation.rotate_query(query);
         let query: &[f32] = &q_rot;
         let mut cfg = self.config.clone();
         cfg.shortlist_cand = shortlist_cand;
+        if filter.time_lo.is_some() || filter.time_hi.is_some() {
+            cfg.temporal_filter_enable = true;
+        }
         let pipe = QueryPipeline::with_eden(&cfg, &self.eden);
         let plan = pipe.build_plan(query);
 
@@ -388,8 +412,14 @@ impl LiveIvfIndex {
                     nprobe,
                     self.config.omeans_probe_cells,
                 );
-                let hits =
-                    scan_ivf_blocks_with_clusters(&self.blocks, &plan, &cfg, &self.ivf, &clusters);
+                let hits = scan_ivf_blocks_with_clusters_filtered(
+                    &self.blocks,
+                    &plan,
+                    &cfg,
+                    &self.ivf,
+                    &clusters,
+                    filter,
+                );
                 let mut out = Vec::with_capacity(hits.len());
                 for h in &hits {
                     let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
@@ -411,9 +441,14 @@ impl LiveIvfIndex {
                     nprobe,
                     self.config.omeans_probe_cells,
                 );
-                for h in
-                    scan_ivf_blocks_with_clusters(&self.blocks, &plan, &cfg, &self.ivf, &clusters)
-                {
+                for h in scan_ivf_blocks_with_clusters_filtered(
+                    &self.blocks,
+                    &plan,
+                    &cfg,
+                    &self.ivf,
+                    &clusters,
+                    filter,
+                ) {
                     shortlist.push(h);
                 }
                 centroid_ms
@@ -426,7 +461,7 @@ impl LiveIvfIndex {
             let delta_base = self.blocks.len() as u32;
             if !sealed.is_empty() {
                 let mut delta_sl = Shortlist::new(shortlist_cand);
-                scan_blocks_into(sealed, &plan, &cfg, &mut delta_sl, None, None);
+                scan_blocks_into_filtered(sealed, &plan, &cfg, &mut delta_sl, filter);
                 for h in delta_sl.into_sorted() {
                     shortlist.push(ScoredHit {
                         id: crate::block::VectorId::new(delta_base + h.id.block, h.id.slot),
@@ -437,13 +472,12 @@ impl LiveIvfIndex {
             }
             if let Some(open_blk) = self.delta.encode_open_block_opt() {
                 let mut open_sl = Shortlist::new(shortlist_cand);
-                scan_blocks_into(
+                scan_blocks_into_filtered(
                     std::slice::from_ref(&open_blk),
                     &plan,
                     &cfg,
                     &mut open_sl,
-                    None,
-                    None,
+                    filter,
                 );
                 for h in open_sl.into_sorted() {
                     shortlist.push(ScoredHit {
@@ -456,6 +490,7 @@ impl LiveIvfIndex {
             let scanned = shortlist.into_sorted();
             let slot_ids = self.delta.slot_ids();
             let open_ids = self.delta.open_ids();
+            let check_row_filter = !filter.is_empty();
             let mut out = Vec::with_capacity(scanned.len());
             for h in &scanned {
                 if h.id.block >= delta_base {
@@ -468,6 +503,13 @@ impl LiveIvfIndex {
                     };
                     if let Some(id) = id_opt {
                         if id != u64::MAX {
+                            if check_row_filter {
+                                if let Some((ts, src)) = self.delta.meta_for_id(id) {
+                                    if !filter.matches_row(ts, src) {
+                                        continue;
+                                    }
+                                }
+                            }
                             out.push((id as usize, h.score, h.prefix_ip));
                         }
                     }
@@ -579,8 +621,13 @@ impl LiveIvfIndex {
             let (w1_clusters, w2_clusters) = clusters.split_at(wave1_n);
 
             // Wave 1 Stage-1 scan on closest clusters.
-            let w1_hits =
-                scan_ivf_blocks_with_clusters(&self.blocks, &plan, &cfg, &self.ivf, w1_clusters);
+            let w1_hits = crate::ivf::scan_ivf_blocks_with_clusters(
+                &self.blocks,
+                &plan,
+                &cfg,
+                &self.ivf,
+                w1_clusters,
+            );
             let mut prefetch_pairs: Vec<(usize, f32)> = Vec::with_capacity(w1_hits.len().min(256));
             for h in w1_hits.iter().take(256) {
                 let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
@@ -597,7 +644,7 @@ impl LiveIvfIndex {
             // Wave 2 Stage-1 scan overlaps with in-flight Wave-1 NVMe I/O!
             let mut merged_hits = w1_hits;
             if !w2_clusters.is_empty() {
-                let w2_hits = scan_ivf_blocks_with_clusters(
+                let w2_hits = crate::ivf::scan_ivf_blocks_with_clusters(
                     &self.blocks,
                     &plan,
                     &cfg,
@@ -1546,5 +1593,88 @@ mod tests {
         assert_eq!(reopened.stage2.as_ref().unwrap().meta().n, 65);
         let res = reopened.query_vector_scored(&extra, 16, 64, 5).unwrap();
         assert_eq!(res.hits[0].0, 64);
+    }
+
+    #[test]
+    fn filtered_query_enforces_source_mask_temporal_and_wal_sync_all() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(16);
+        cfg.stage2_rerank = true;
+        cfg.stage2_dims = Some(256);
+        cfg.wal_sync_all = true;
+
+        let mut live = LiveIvfIndex::create_bootstrap(
+            dir.path(),
+            cfg.clone(),
+            eden.clone(),
+            test_orthogonal(dims),
+        )
+        .unwrap();
+        assert!(live.delta.wal_sync_all());
+
+        // 64 compacted CODE rows with timestamps 1000..1063
+        let mut code_embs = Vec::new();
+        for i in 0..64u64 {
+            let e = rand_emb(dims, 9000 + i);
+            live.insert_vector(&e, 1000 + i as u32, source::CODE)
+                .unwrap();
+            code_embs.push(e);
+        }
+        live.build_ivf(16, 1).unwrap();
+
+        // 8 delta DOC rows with timestamps 2000..2007
+        let mut doc_embs = Vec::new();
+        for i in 0..8u64 {
+            let e = rand_emb(dims, 9500 + i);
+            live.insert_vector(&e, 2000 + i as u32, source::DOC)
+                .unwrap();
+            doc_embs.push(e);
+        }
+
+        // Filter to DOC only: must exclude all compacted CODE blocks (0..64).
+        let doc_res = live
+            .query_vector_scored_filtered(
+                &doc_embs[3],
+                16,
+                64,
+                10,
+                BlockFilter {
+                    time_lo: None,
+                    time_hi: None,
+                    source_mask: Some(source::DOC),
+                },
+            )
+            .unwrap();
+        assert!(!doc_res.hits.is_empty());
+        assert_eq!(doc_res.hits[0].0, 67);
+        assert!(doc_res.hits.iter().all(|&(id, _)| id >= 64));
+
+        // Filter to temporal window [1000, 1063] + CODE: must exclude all delta CHAT rows (64..72).
+        let code_res = live
+            .query_vector_scored_filtered(
+                &code_embs[10],
+                16,
+                64,
+                10,
+                BlockFilter {
+                    time_lo: Some(1000),
+                    time_hi: Some(1063),
+                    source_mask: Some(source::CODE),
+                },
+            )
+            .unwrap();
+        assert!(!code_res.hits.is_empty());
+        assert_eq!(code_res.hits[0].0, 10);
+        assert!(code_res.hits.iter().all(|&(id, _)| id < 64));
+
+        // Reopen with wal_sync_all=true and verify delta rows survived.
+        drop(live);
+        let reopened = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
+        assert!(reopened.delta.wal_sync_all());
+        assert_eq!(reopened.live_count(), 72);
     }
 }
