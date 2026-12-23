@@ -53,6 +53,7 @@ pub struct DeltaBuffer {
     /// until the next compaction/save_main + `clear_atomic`.
     external_tombstones: Vec<u64>,
     wal: File,
+    wal_sync_all: bool,
     len: usize,
 }
 
@@ -83,6 +84,7 @@ impl DeltaBuffer {
             open_src: Vec::new(),
             external_tombstones: Vec::new(),
             wal,
+            wal_sync_all: false,
             len: 0,
         })
     }
@@ -140,6 +142,7 @@ impl DeltaBuffer {
             open_src: Vec::new(),
             external_tombstones: Vec::new(),
             wal: tmp_wal,
+            wal_sync_all: false,
             len: 0,
         };
         let mut off = WAL_HEADER_BYTES;
@@ -210,6 +213,16 @@ impl DeltaBuffer {
         self.dims
     }
 
+    /// Enable or disable per-frame `sync_all()` on WAL appends and tombstones.
+    pub fn set_wal_sync_all(&mut self, enabled: bool) {
+        self.wal_sync_all = enabled;
+    }
+
+    /// Whether per-frame WAL `sync_all()` is enabled.
+    pub fn wal_sync_all(&self) -> bool {
+        self.wal_sync_all
+    }
+
     /// Sealed blocks only (query also merges an ephemeral open block via [`Self::encode_open_block_opt`]).
     pub fn sealed_blocks(&self) -> &[PaxBlock64] {
         &self.blocks
@@ -265,6 +278,17 @@ impl DeltaBuffer {
         }
         if let Some(pos) = self.slot_ids.iter().position(|&x| x == id) {
             return Some(&self.embeddings[pos * self.dims..(pos + 1) * self.dims]);
+        }
+        None
+    }
+
+    /// Look up the `(timestamp, source_mask)` metadata for a live delta ID.
+    pub fn meta_for_id(&self, id: u64) -> Option<(u32, u32)> {
+        if let Some(pos) = self.open_ids.iter().position(|&x| x == id) {
+            return Some((self.open_ts[pos], self.open_src[pos]));
+        }
+        if let Some(pos) = self.slot_ids.iter().position(|&x| x == id) {
+            return Some((self.slot_ts[pos], self.slot_src[pos]));
         }
         None
     }
@@ -521,12 +545,18 @@ impl DeltaBuffer {
     ) -> Result<(), DeltaError> {
         write_wal_append_to(&mut self.wal, id, emb, timestamp, source)?;
         self.wal.flush()?;
+        if self.wal_sync_all {
+            self.wal.sync_all()?;
+        }
         Ok(())
     }
 
     fn write_wal_tombstone(&mut self, id: u64) -> Result<(), DeltaError> {
         write_wal_tombstone_to(&mut self.wal, id)?;
         self.wal.flush()?;
+        if self.wal_sync_all {
+            self.wal.sync_all()?;
+        }
         Ok(())
     }
 }

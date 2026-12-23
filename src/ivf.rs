@@ -37,7 +37,7 @@ use std::time::Instant;
 use crate::block::{PaxBlock64, BLOCK_BYTES, VECTORS_PER_BLOCK};
 use crate::config::EngineConfig;
 use crate::encoder::Encoder;
-use crate::scan::{scan_block, QueryPlan, ScoredHit, Shortlist};
+use crate::scan::{QueryPlan, ScoredHit, Shortlist};
 
 /// Mandatory MRL centroid-prefix width (always scored in Stage A).
 pub const MRL_CENTROID_DIMS: usize = 64;
@@ -383,6 +383,25 @@ pub fn scan_ivf_blocks_with_clusters(
     ivf: &IvfIndex,
     clusters: &[usize],
 ) -> Vec<ScoredHit> {
+    scan_ivf_blocks_with_clusters_filtered(
+        blocks,
+        plan,
+        cfg,
+        ivf,
+        clusters,
+        crate::scan::BlockFilter::default(),
+    )
+}
+
+/// Scan using a precomputed cluster list with optional temporal and `source_mask` pruning.
+pub fn scan_ivf_blocks_with_clusters_filtered(
+    blocks: &[PaxBlock64],
+    plan: &QueryPlan,
+    cfg: &EngineConfig,
+    ivf: &IvfIndex,
+    clusters: &[usize],
+    filter: crate::scan::BlockFilter,
+) -> Vec<ScoredHit> {
     // Preserve closest-centroid-first order so `Shortlist::threshold()` rises
     // within the first few clusters; deduplicate clusters without sorting blocks.
     let mut seen = vec![false; ivf.cluster_ranges.len()];
@@ -412,13 +431,14 @@ pub fn scan_ivf_blocks_with_clusters(
             if let Some(&next) = idxs.get(i + 1) {
                 crate::scan::prefetch_block(&blocks[next]);
             }
-            scan_block(
+            crate::scan::scan_block_filtered(
                 &blocks[bi],
                 bi as u32,
                 plan,
                 cfg,
                 &mut shortlist,
-                (None, None),
+                filter,
+                None,
             );
         }
         return shortlist.into_sorted();
@@ -433,13 +453,14 @@ pub fn scan_ivf_blocks_with_clusters(
         if let Some(&next) = head.get(i + 1) {
             crate::scan::prefetch_block(&blocks[next]);
         }
-        scan_block(
+        crate::scan::scan_block_filtered(
             &blocks[bi],
             bi as u32,
             plan,
             cfg,
             &mut shortlist,
-            (None, None),
+            filter,
+            None,
         );
     }
     if tail.is_empty() {
@@ -456,7 +477,15 @@ pub fn scan_ivf_blocks_with_clusters(
                 if let Some(&next) = chunk_idxs.get(i + 1) {
                     crate::scan::prefetch_block(&blocks[next]);
                 }
-                scan_block(&blocks[bi], bi as u32, plan, cfg, &mut local, (None, None));
+                crate::scan::scan_block_filtered(
+                    &blocks[bi],
+                    bi as u32,
+                    plan,
+                    cfg,
+                    &mut local,
+                    filter,
+                    None,
+                );
             }
             local
         })
