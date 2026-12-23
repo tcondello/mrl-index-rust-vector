@@ -286,6 +286,15 @@ impl IndexBuilder {
 
         let dir = dir.as_ref();
         fs::create_dir_all(dir).map_err(|e| format!("create dir failed: {e}"))?;
+        // Remove stale delta/passages from any previous build in the same directory so
+        // `LiveIvfIndex::open` or `MrlIndex.open` never replays obsolete WAL or text rows.
+        for stale in ["delta", "passages"] {
+            let p = dir.join(stale);
+            if p.exists() {
+                fs::remove_dir_all(&p)
+                    .map_err(|e| format!("clean stale {} failed: {e}", p.display()))?;
+            }
+        }
 
         // 1. Mandatory orthogonal SVD rotation + auto-rank stage2_dims.
         let (raw_sample, sample_n) = build_sample(vectors, n, dims, DEFAULT_SVD_SAMPLE);
@@ -400,6 +409,8 @@ impl IndexBuilder {
             );
             save_ivf_index(dir, &blocks, &ivf)
                 .map_err(|e| format!("save IVF index failed: {e}"))?;
+            // Free build-time slabs before reopening so peak build RAM is not doubled.
+            drop((blocks, ivf, rotated));
             LiveIvfIndex::open(dir, cfg, eden)
                 .map_err(|e| format!("open built index failed: {e}"))?
         };
@@ -453,6 +464,15 @@ impl IndexBuilder {
         }
 
         fs::create_dir_all(dir).map_err(|e| format!("create dir failed: {e}"))?;
+        // Remove stale delta/passages from any previous build in the same directory so
+        // `LiveIvfIndex::open` or `MrlIndex.open` never replays obsolete WAL or text rows.
+        for stale in ["delta", "passages"] {
+            let p = dir.join(stale);
+            if p.exists() {
+                fs::remove_dir_all(&p)
+                    .map_err(|e| format!("clean stale {} failed: {e}", p.display()))?;
+            }
+        }
 
         // --- Pass 1: Bounded-RAM sampling (SVD + auto-rank stage2_dims + EDEN + e-means + FSST) ---
         let t_p1 = Instant::now();
@@ -488,7 +508,8 @@ impl IndexBuilder {
         let requested_nlist = opts
             .nlist
             .unwrap_or_else(|| ((total_rows as f64).sqrt().round() as usize).clamp(16, 4096))
-            .min(total_rows);
+            .min(total_rows)
+            .min(n_sample);
         let use_bootstrap = total_rows < 16 || requested_nlist < 16;
 
         let (ivf_nlist, ivf_nprobe) = if use_bootstrap {
@@ -583,6 +604,9 @@ impl IndexBuilder {
                     fw.write_text(&txt)
                         .map_err(|e| format!("write FSST passage {i} failed: {e}"))?;
                 }
+            }
+            if let Some(tr) = text_reader.as_mut() {
+                ensure_no_extra_text_lines(tr, opts.texts_format, total_rows)?;
             }
             live.next_id = total_rows as u64;
             drop(live);
@@ -767,6 +791,9 @@ impl IndexBuilder {
             }
             done += take;
         }
+        if let Some(tr) = text_reader.as_mut() {
+            ensure_no_extra_text_lines(tr, opts.texts_format, total_rows)?;
+        }
 
         for (c, slot) in pending.iter_mut().enumerate() {
             if let Some(p) = slot.as_mut() {
@@ -832,10 +859,38 @@ impl IndexBuilder {
         };
         save_ivf_index(dir, &all_blocks, &ivf)
             .map_err(|e| format!("save IVF index failed: {e}"))?;
+        // Free build-time slabs and per-cluster buffers BEFORE reopening so peak build RAM
+        // stays bounded (avoids 2x-3x RAM duplication during `LiveIvfIndex::open`).
+        drop((all_blocks, ivf, cluster_blocks, cluster_perms));
 
         let live = LiveIvfIndex::open(dir, cfg, eden)
             .map_err(|e| format!("open built index failed: {e}"))?;
         Ok(BuiltIndex { live, passages })
+    }
+}
+
+/// Fail fast if `texts_path` contains extra data lines beyond `total_rows` (e.g. an unstripped
+/// TSV header row), preventing silent 1-row passage/vector misalignment.
+fn ensure_no_extra_text_lines(
+    reader: &mut BufReader<File>,
+    fmt: TextsFormat,
+    total_rows: usize,
+) -> Result<(), String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let nread = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read trailing texts line failed: {e}"))?;
+        if nread == 0 {
+            return Ok(());
+        }
+        if fmt == TextsFormat::Jsonl && line.trim().is_empty() {
+            continue;
+        }
+        return Err(format!(
+            "texts file has extra lines beyond total_rows ({total_rows}); check for an unstripped header or row mismatch"
+        ));
     }
 }
 
@@ -949,5 +1004,93 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn build_from_files_rejects_extra_text_lines_and_handles_small_sample_size() {
+        let dir = temp_dir("files_hardening");
+        let data_dir = temp_dir("files_hardening_data");
+        let n = 64;
+        let dims = 256;
+        let vecs = make_unit_vecs(n, dims, 23);
+
+        let vec_path = data_dir.join("docs.f32bin");
+        {
+            let mut f = File::create(&vec_path).unwrap();
+            for &v in &vecs {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+        // TSV with 1 extra line (e.g. unstripped header) must be rejected.
+        let bad_tsv = data_dir.join("bad.tsv");
+        {
+            let mut f = File::create(&bad_tsv).unwrap();
+            writeln!(f, "id\ttext").unwrap();
+            for i in 0..n {
+                writeln!(f, "{i}\trow {i}").unwrap();
+            }
+        }
+        let err = IndexBuilder::build_from_files(
+            &dir,
+            &vec_path,
+            dims,
+            StreamDtype::F32,
+            BuildFromFilesOpts {
+                texts_path: Some(&bad_tsv),
+                texts_format: TextsFormat::Tsv,
+                nlist: Some(32),
+                sample_size: 20, // smaller than requested nlist=32: must clamp, not panic
+            },
+        )
+        .err()
+        .expect("extra TSV line must error");
+        assert!(err.contains("extra lines"), "unexpected err: {err}");
+
+        // Without texts, sample_size=20 < nlist=32 must succeed cleanly by clamping nlist.
+        let built = IndexBuilder::build_from_files(
+            &dir,
+            &vec_path,
+            dims,
+            StreamDtype::F32,
+            BuildFromFilesOpts {
+                texts_path: None,
+                texts_format: TextsFormat::Txt,
+                nlist: Some(32),
+                sample_size: 20,
+            },
+        )
+        .unwrap();
+        assert_eq!(built.live.live_count(), n);
+        assert!(built.live.ivf.nlist <= 20);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn rebuild_in_existing_dir_clears_stale_delta_and_passages() {
+        let dir = temp_dir("rebuild_clean");
+        let n = 32;
+        let dims = 256;
+        let vecs = make_unit_vecs(n, dims, 31);
+        let texts: Vec<String> = (0..n).map(|i| format!("old passage {i}")).collect();
+
+        let mut built1 =
+            IndexBuilder::build_from_slice(&dir, &vecs, n, dims, Some(&texts), Some(16)).unwrap();
+        built1
+            .live
+            .insert_vector(&vecs[0..dims], 99, source::DOC)
+            .unwrap();
+        assert_eq!(built1.live.delta_len(), 1);
+        assert!(dir.join("passages").exists());
+        drop(built1);
+
+        // Rebuild in the exact same directory WITHOUT texts; stale delta & passages must be cleared.
+        let built2 = IndexBuilder::build_from_slice(&dir, &vecs, n, dims, None, Some(16)).unwrap();
+        assert_eq!(built2.live.live_count(), n);
+        assert_eq!(built2.live.delta_len(), 0);
+        assert!(!dir.join("passages").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -293,8 +293,8 @@ impl FsstCodec {
     }
 
     fn from_table_bytes(bytes: &[u8]) -> Result<Self, PassageError> {
-        if bytes.len() < 2 {
-            return Err(PassageError::Fsst("fsst.table too short".into()));
+        if bytes.is_empty() {
+            return Err(PassageError::Fsst("fsst.table is empty".into()));
         }
         let n = bytes[0] as usize;
         if n > 255 {
@@ -1825,5 +1825,19 @@ mod tests {
                 tokens: Vec::new(),
             })
             .is_err());
+    }
+
+    #[test]
+    fn fsst_empty_table_roundtrip() {
+        let texts: Vec<String> = vec![String::new(); 8];
+        let dir = tempfile::tempdir().unwrap();
+        let fdir = dir.path().join("fsst_empty");
+        let (store, _) = PassageStore::build_fsst_texts(&fdir, &texts, 8).unwrap();
+        drop(store);
+
+        let reopened = PassageStore::open(&fdir).unwrap();
+        assert!(reopened.is_fsst());
+        assert_eq!(reopened.len(), 8);
+        assert_eq!(reopened.fetch_text(0).unwrap(), "");
     }
 }

@@ -76,7 +76,7 @@ pub fn fold_tail(vec: &[f32]) -> [f32; TAIL_FOLD_DIMS] {
         return u;
     }
     let available = vec.len() - TAIL_START;
-    let n_blocks = (available / MRL_PREFIX_DIMS).min(TAIL_FOLD_BLOCKS);
+    let n_blocks = available / MRL_PREFIX_DIMS;
     if n_blocks == 0 {
         return u;
     }
@@ -286,5 +286,23 @@ mod tests {
             assert!((y[192 + d] - exp_tail[d] / 3.0).abs() < 1e-4);
             assert_eq!(y[192 + d] >= 0.0, exp_tail[d] >= 0.0);
         }
+    }
+
+    #[test]
+    fn fold_tail_1024_includes_dims_above_768() {
+        let mut v = vec![0.0f32; 1024];
+        for (i, x) in v[768..1024].iter_mut().enumerate() {
+            *x = ((i * 7 + 1) % 19) as f32 * 0.02 - 0.15;
+        }
+        let folded = fold_tail(&v);
+        let energy: f32 = folded.iter().map(|x| x * x).sum();
+        assert!(
+            energy > 1e-4,
+            "1024-d tail dims 768..1024 must be folded into Stratum-4 (energy={energy})"
+        );
+        assert_eq!(
+            crate::geometry::SketchGeometry::for_embed_dims(1024).tail_fold_blocks,
+            13
+        );
     }
 }

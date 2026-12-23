@@ -335,18 +335,26 @@ impl PyMrlIndex {
                 .map_err(|e| format!("insert_vectors_batch failed: {e}"))?;
             if let (Some(ps), Some(ts)) = (passages.as_mut(), texts.as_ref()) {
                 for (&id, text) in out.iter().zip(ts.iter()) {
-                    ps.append(PassageRecord {
+                    if let Err(e) = ps.append(PassageRecord {
                         id,
                         text: text.clone(),
                         timestamp: 0,
                         source: source::DOC,
                         meta: serde_json::Value::Null,
                         tokens: Vec::new(),
-                    })
-                    .map_err(|e| format!("passage append failed: {e}"))?;
+                    }) {
+                        for &rid in &out {
+                            let _ = live.tombstone(rid);
+                        }
+                        return Err(format!("passage append failed: {e}"));
+                    }
                 }
-                ps.flush()
-                    .map_err(|e| format!("passage flush failed: {e}"))?;
+                if let Err(e) = ps.flush() {
+                    for &rid in &out {
+                        let _ = live.tombstone(rid);
+                    }
+                    return Err(format!("passage flush failed: {e}"));
+                }
             }
             Ok(out)
         });
