@@ -417,18 +417,29 @@ impl MrlDatabase {
             opts.filter,
         )?;
         let t_fetch = Instant::now();
-        let mut hits = Vec::with_capacity(res.hits.len().min(k));
-        for &(id, score) in res.hits.iter().take(k) {
-            let text = match self.passages.as_ref() {
-                Some(ps) => Some(ps.fetch_text(id as u64)?),
-                None => None,
-            };
-            hits.push(SearchHit {
-                id: id as u64,
-                score,
-                text,
-            });
-        }
+        let top_hits = &res.hits[..res.hits.len().min(k)];
+        let hits = if let Some(ps) = self.passages.as_ref() {
+            let fetch_ids: Vec<u64> = top_hits.iter().map(|&(id, _)| id as u64).collect();
+            let fetched = ps.fetch_many(&fetch_ids)?;
+            top_hits
+                .iter()
+                .zip(fetched)
+                .map(|(&(id, score), (_, text))| SearchHit {
+                    id: id as u64,
+                    score,
+                    text: Some(text),
+                })
+                .collect()
+        } else {
+            top_hits
+                .iter()
+                .map(|&(id, score)| SearchHit {
+                    id: id as u64,
+                    score,
+                    text: None,
+                })
+                .collect()
+        };
         let fetch_ms = t_fetch.elapsed().as_secs_f64() * 1000.0;
         Ok(SearchResult {
             hits,
