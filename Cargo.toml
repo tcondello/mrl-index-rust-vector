@@ -59,8 +59,10 @@ io-uring = "0.7"
 
 [features]
 default = []
-# Optional CLI binary (`mrl-index`) pulling in `clap` and `anyhow`.
-cli = ["dep:anyhow", "dep:clap"]
+# Optional local EmbeddingGemma-2 transformer adapter (`Gemma2Embedder`, `PrefixKVCache`).
+embed-gemma = []
+# Optional CLI binary (`mrl-index`) pulling in `clap`, `anyhow`, and `embed-gemma`.
+cli = ["dep:anyhow", "dep:clap", "embed-gemma"]
 # Experimental / ablation-only paths (MidCodec::EdenB1, StrataDepth::L0Only, unrotated identity bypass).
 ablation = []
 

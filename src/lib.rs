@@ -17,6 +17,7 @@ pub mod eden;
 pub mod embed;
 pub mod encoder;
 pub mod engine;
+#[cfg(feature = "embed-gemma")]
 pub mod gemma_embed;
 pub mod geometry;
 pub mod ivf;
@@ -50,6 +51,7 @@ pub use encoder::{
     AugmentedEncoder, EdenPrefixEncoder, Encoder, FusedPackedEncoder, QuantizeEncoder,
 };
 pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};
+#[cfg(feature = "embed-gemma")]
 pub use gemma_embed::{Gemma2Config, Gemma2Embedder, PrefixKVCache};
 pub use geometry::SketchGeometry;
 pub use ivf::IvfIndex;

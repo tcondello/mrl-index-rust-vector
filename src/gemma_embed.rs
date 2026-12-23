@@ -2576,6 +2576,61 @@ impl Embedder for Gemma2Embedder {
     }
 }
 
+impl crate::db::VectorEmbedder for Gemma2Embedder {
+    fn dims(&self) -> usize {
+        EMBED_DIMS_768
+    }
+
+    fn name(&self) -> &str {
+        "google/embeddinggemma-2"
+    }
+
+    fn embed_query(
+        &self,
+        input: &crate::db::EmbedInput<'_>,
+    ) -> Result<Vec<f32>, crate::db::DbError> {
+        match input {
+            crate::db::EmbedInput::Text(s) => {
+                Ok(UnifiedEmbedder::begin_query(self, s).query_f32.to_vec())
+            }
+            _ => Err(crate::db::DbError::Embedder(
+                "Gemma2Embedder only supports EmbedInput::Text".into(),
+            )),
+        }
+    }
+
+    fn embed_doc(&self, input: &crate::db::EmbedInput<'_>) -> Result<Vec<f32>, crate::db::DbError> {
+        match input {
+            crate::db::EmbedInput::Text(s) => {
+                let mut out = Embedder::embed(self, &[(*s).to_string()]);
+                out.pop()
+                    .ok_or_else(|| crate::db::DbError::Embedder("empty gemma2 output".into()))
+            }
+            _ => Err(crate::db::DbError::Embedder(
+                "Gemma2Embedder only supports EmbedInput::Text".into(),
+            )),
+        }
+    }
+
+    fn embed_docs_batch(
+        &self,
+        inputs: &[crate::db::EmbedInput<'_>],
+    ) -> Result<Vec<Vec<f32>>, crate::db::DbError> {
+        let mut texts = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            match input {
+                crate::db::EmbedInput::Text(s) => texts.push((*s).to_string()),
+                _ => {
+                    return Err(crate::db::DbError::Embedder(
+                        "Gemma2Embedder only supports EmbedInput::Text".into(),
+                    ))
+                }
+            }
+        }
+        Ok(Embedder::embed(self, &texts))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2698,5 +2753,25 @@ mod tests {
                 "coord {i} mismatch vs PyTorch reference: got {got}, expected {exp} (diff {diff})"
             );
         }
+    }
+
+    #[test]
+    fn gemma2_implements_vector_embedder_trait() {
+        use crate::db::{EmbedInput, VectorEmbedder};
+
+        let model = Gemma2Embedder::new_deterministic(Gemma2Config::micro_test(), 77);
+        assert_eq!(VectorEmbedder::dims(&model), EMBED_DIMS_768);
+        assert_eq!(VectorEmbedder::name(&model), "google/embeddinggemma-2");
+        let q = model.embed_query(&EmbedInput::Text("hello world")).unwrap();
+        let d = model.embed_doc(&EmbedInput::Text("hello world")).unwrap();
+        assert_eq!(q.len(), EMBED_DIMS_768);
+        assert_eq!(d.len(), EMBED_DIMS_768);
+        let batch = model
+            .embed_docs_batch(&[EmbedInput::Text("one"), EmbedInput::Text("two")])
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(model
+            .embed_doc(&EmbedInput::ImageBytes(&[1, 2, 3]))
+            .is_err());
     }
 }

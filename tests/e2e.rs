@@ -157,6 +157,7 @@ fn page_align_helper() {
     assert_eq!(mrl_index::passage::align(100, 64), 128);
 }
 
+#[cfg(feature = "embed-gemma")]
 #[test]
 fn unified_gemma2_ingest_and_query_roundtrip() {
     use mrl_index::{Gemma2Config, Gemma2Embedder};
