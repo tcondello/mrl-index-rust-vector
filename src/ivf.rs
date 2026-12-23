@@ -402,15 +402,77 @@ pub fn scan_ivf_blocks_with_clusters_filtered(
     clusters: &[usize],
     filter: crate::scan::BlockFilter,
 ) -> Vec<ScoredHit> {
+    let n_ranges = ivf.cluster_ranges.len();
+    let mut shortlist = Shortlist::new(cfg.shortlist_cand);
+    if n_ranges == 0 || clusters.is_empty() {
+        return shortlist.into_sorted();
+    }
+
+    // Stack bitset avoids a 4–16 KiB per-query heap allocation for all standard nlist <= 16_384.
+    const STACK_WORDS: usize = 256; // 16,384 bits
+    let mut stack_seen = [0u64; STACK_WORDS];
+    let mut heap_seen: Vec<u64> = if n_ranges > STACK_WORDS * 64 {
+        vec![0u64; n_ranges.div_ceil(64)]
+    } else {
+        Vec::new()
+    };
+    let seen_words: &mut [u64] = if heap_seen.is_empty() {
+        &mut stack_seen
+    } else {
+        &mut heap_seen
+    };
+
+    let n_threads = rayon::current_num_threads();
+    if n_threads <= 1 {
+        // Zero-allocation 1T fast path: iterate cluster block ranges directly without
+        // materializing an intermediate `idxs: Vec<usize>`.
+        for &c in clusters {
+            if c >= n_ranges {
+                continue;
+            }
+            let word = &mut seen_words[c >> 6];
+            let bit = 1u64 << (c & 63);
+            if (*word & bit) != 0 {
+                continue;
+            }
+            *word |= bit;
+            let (lo, hi) = ivf.cluster_ranges[c];
+            if lo >= hi {
+                continue;
+            }
+            let lo_i = lo as usize;
+            let hi_i = (hi as usize).min(blocks.len());
+            for bi in lo_i..hi_i {
+                if bi + 1 < hi_i {
+                    crate::scan::prefetch_block(&blocks[bi + 1]);
+                }
+                crate::scan::scan_block_filtered(
+                    &blocks[bi],
+                    bi as u32,
+                    plan,
+                    cfg,
+                    &mut shortlist,
+                    filter,
+                    None,
+                );
+            }
+        }
+        return shortlist.into_sorted();
+    }
+
     // Preserve closest-centroid-first order so `Shortlist::threshold()` rises
     // within the first few clusters; deduplicate clusters without sorting blocks.
-    let mut seen = vec![false; ivf.cluster_ranges.len()];
     let mut idxs: Vec<usize> = Vec::with_capacity(clusters.len() * 24);
     for &c in clusters {
-        if c >= seen.len() || seen[c] {
+        if c >= n_ranges {
             continue;
         }
-        seen[c] = true;
+        let word = &mut seen_words[c >> 6];
+        let bit = 1u64 << (c & 63);
+        if (*word & bit) != 0 {
+            continue;
+        }
+        *word |= bit;
         let (lo, hi) = ivf.cluster_ranges[c];
         if lo >= hi {
             continue;
@@ -420,13 +482,10 @@ pub fn scan_ivf_blocks_with_clusters_filtered(
         idxs.extend(lo_i..hi_i);
     }
 
-    let mut shortlist = Shortlist::new(cfg.shortlist_cand);
     if idxs.is_empty() {
         return shortlist.into_sorted();
     }
-
-    let n_threads = rayon::current_num_threads();
-    if n_threads <= 1 || idxs.len() <= 64 {
+    if idxs.len() <= 64 {
         for (i, &bi) in idxs.iter().enumerate() {
             if let Some(&next) = idxs.get(i + 1) {
                 crate::scan::prefetch_block(&blocks[next]);
@@ -1806,15 +1865,30 @@ fn select_clusters_omeans(
     cells.truncate(probe);
 
     let mut fine: Vec<(f32, usize)> = Vec::with_capacity(probe * OMEANS_CENTROIDS_PER_CELL);
+    let use_packed = !coarse.members_mrl.is_empty();
     for &(_, cell) in &cells {
-        for &cid in coarse.cell_members(cell) {
-            let c = cid as usize;
-            let ip = dot_full(
-                &batch_mrl,
-                &centroids_mrl[c * MRL_CENTROID_DIMS..(c + 1) * MRL_CENTROID_DIMS],
-                MRL_CENTROID_DIMS,
-            );
-            fine.push((ip, c));
+        let members = coarse.cell_members(cell);
+        if use_packed {
+            // Contiguous CSR member prefixes: sequential L1/L2 cache-line scan.
+            let mem_mrl = coarse.cell_members_mrl(cell);
+            for (j, &cid) in members.iter().enumerate() {
+                let ip = dot_full(
+                    &batch_mrl,
+                    &mem_mrl[j * MRL_CENTROID_DIMS..(j + 1) * MRL_CENTROID_DIMS],
+                    MRL_CENTROID_DIMS,
+                );
+                fine.push((ip, cid as usize));
+            }
+        } else {
+            for &cid in members {
+                let c = cid as usize;
+                let ip = dot_full(
+                    &batch_mrl,
+                    &centroids_mrl[c * MRL_CENTROID_DIMS..(c + 1) * MRL_CENTROID_DIMS],
+                    MRL_CENTROID_DIMS,
+                );
+                fine.push((ip, c));
+            }
         }
     }
     if fine.is_empty() {

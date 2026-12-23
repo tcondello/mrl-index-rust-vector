@@ -755,11 +755,11 @@ impl Stage2Store {
                 score_mmap_monomorphic(mmap, pairs, n, bpv, q_eff, qsum, mode, bits)
             }
             Stage2Backing::File(file) => {
+                let mut order: Vec<(usize, f32)> =
+                    pairs.iter().copied().filter(|&(id, _)| id < n).collect();
+                order.sort_unstable_by_key(|&(id, _)| id);
                 #[cfg(target_os = "linux")]
                 if self.io_mode == Stage2IoMode::IoUring {
-                    let mut order: Vec<(usize, f32)> =
-                        pairs.iter().copied().filter(|&(id, _)| id < n).collect();
-                    order.sort_unstable_by_key(|&(id, _)| id);
                     if let Ok(scored) = self.score_sorted_iouring(file, query, &order, bpv) {
                         let mut scored = scored;
                         if scored.len() > k {
@@ -770,9 +770,6 @@ impl Stage2Store {
                         return scored;
                     }
                 }
-                let mut order: Vec<(usize, f32)> =
-                    pairs.iter().copied().filter(|&(id, _)| id < n).collect();
-                order.sort_unstable_by_key(|&(id, _)| id);
                 score_pread_monomorphic(file, &order, bpv, q_eff, qsum, mode, bits)
             }
         };
@@ -811,7 +808,7 @@ impl Stage2Store {
                 ));
             }
             const WAVE: usize = IOURING_WAVE_SIZE;
-            let mut results = vec![0i32; WAVE];
+            let mut results = [0i32; WAVE];
             for wave in order.chunks(WAVE) {
                 let n_wave = wave.len();
                 let need = n_wave * bpv;
