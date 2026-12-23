@@ -977,6 +977,343 @@ impl LiveIvfIndex {
         crate::ivf::save_ivf_index(&self.dir, &self.blocks, &self.ivf)?;
         Ok(())
     }
+
+    /// Run a diagnostic search that records per-stage microsecond timings, probed IVF clusters,
+    /// Stage-1 shortlist IDs, Stage-2 hits, and—when `ground_truth` is provided—exact per-stage
+    /// coverage ceilings (`cluster_cov@k`, `shortlist_cov@k`, `recall@k`, `stage2_retention@k`).
+    pub fn explain_query_vector(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        shortlist_cand: usize,
+        stage2_top_k: usize,
+        filter: BlockFilter,
+        ground_truth: Option<&[usize]>,
+    ) -> Result<QueryDiagnostics, LiveIvfError> {
+        let t_total = Instant::now();
+        let t_rot = Instant::now();
+        let q_rot = self.rotation.rotate_query(query);
+        let rotate_us = t_rot.elapsed().as_secs_f64() * 1e6;
+        let query: &[f32] = &q_rot;
+
+        let mut cfg = self.config.clone();
+        cfg.shortlist_cand = shortlist_cand;
+        if filter.time_lo.is_some() || filter.time_hi.is_some() {
+            cfg.temporal_filter_enable = true;
+        }
+        let pipe = QueryPipeline::with_eden(&cfg, &self.eden);
+        let plan = pipe.build_plan(query);
+
+        let t_scan = Instant::now();
+        let (probed_clusters, centroid_ms) = if self.ivf.nlist > 0 && !self.blocks.is_empty() {
+            self.ivf
+                .select_clusters_timed_with_probe(query, nprobe, self.config.omeans_probe_cells)
+        } else {
+            (Vec::new(), 0.0)
+        };
+        let centroid_us = centroid_ms * 1000.0;
+
+        let mut blocks_scanned = 0usize;
+        let mut vectors_in_probed_clusters = 0usize;
+        let mut seen_clusters = vec![false; self.ivf.cluster_ranges.len()];
+        for &c in &probed_clusters {
+            if c >= seen_clusters.len() || seen_clusters[c] {
+                continue;
+            }
+            seen_clusters[c] = true;
+            let (lo, hi) = self.ivf.cluster_ranges[c];
+            if lo < hi {
+                let lo_i = lo as usize;
+                let hi_i = (hi as usize).min(self.blocks.len());
+                blocks_scanned += hi_i - lo_i;
+                for bi in lo_i..hi_i {
+                    vectors_in_probed_clusters += self.blocks[bi].active_count() as usize;
+                }
+            }
+        }
+        blocks_scanned += self.delta.sealed_blocks().len();
+        if !self.delta.open_ids().is_empty() {
+            blocks_scanned += 1;
+        }
+        vectors_in_probed_clusters += self.delta.len();
+
+        let candidates: Vec<(usize, f32, f32)> = if self.delta.is_empty() {
+            if !probed_clusters.is_empty() {
+                let hits = scan_ivf_blocks_with_clusters_filtered(
+                    &self.blocks,
+                    &plan,
+                    &cfg,
+                    &self.ivf,
+                    &probed_clusters,
+                    filter,
+                );
+                let mut out = Vec::with_capacity(hits.len());
+                for h in &hits {
+                    let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
+                    if let Some(&r) = self.ivf.row_perm.get(packed) {
+                        if r != u32::MAX {
+                            out.push((r as usize, h.score, h.prefix_ip));
+                        }
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            }
+        } else {
+            let mut shortlist = Shortlist::new(shortlist_cand);
+            if !probed_clusters.is_empty() {
+                for h in scan_ivf_blocks_with_clusters_filtered(
+                    &self.blocks,
+                    &plan,
+                    &cfg,
+                    &self.ivf,
+                    &probed_clusters,
+                    filter,
+                ) {
+                    shortlist.push(h);
+                }
+            }
+            let sealed = self.delta.sealed_blocks();
+            let sealed_count = sealed.len() as u32;
+            let delta_base = self.blocks.len() as u32;
+            if !sealed.is_empty() {
+                let mut delta_sl = Shortlist::new(shortlist_cand);
+                scan_blocks_into_filtered(sealed, &plan, &cfg, &mut delta_sl, filter);
+                for h in delta_sl.into_sorted() {
+                    shortlist.push(ScoredHit {
+                        id: crate::block::VectorId::new(delta_base + h.id.block, h.id.slot),
+                        score: h.score,
+                        prefix_ip: h.prefix_ip,
+                    });
+                }
+            }
+            if let Some(open_blk) = self.delta.encode_open_block_opt() {
+                let mut open_sl = Shortlist::new(shortlist_cand);
+                scan_blocks_into_filtered(
+                    std::slice::from_ref(&open_blk),
+                    &plan,
+                    &cfg,
+                    &mut open_sl,
+                    filter,
+                );
+                for h in open_sl.into_sorted() {
+                    shortlist.push(ScoredHit {
+                        id: crate::block::VectorId::new(delta_base + sealed_count, h.id.slot),
+                        score: h.score,
+                        prefix_ip: h.prefix_ip,
+                    });
+                }
+            }
+            let scanned = shortlist.into_sorted();
+            let slot_ids = self.delta.slot_ids();
+            let open_ids = self.delta.open_ids();
+            let check_row_filter = !filter.is_empty();
+            let mut out = Vec::with_capacity(scanned.len());
+            for h in &scanned {
+                if h.id.block >= delta_base {
+                    let local = (h.id.block - delta_base) as usize;
+                    let id_opt = if local < sealed.len() {
+                        let packed = local * VECTORS_PER_BLOCK + h.id.slot as usize;
+                        slot_ids.get(packed).copied()
+                    } else {
+                        open_ids.get(h.id.slot as usize).copied()
+                    };
+                    if let Some(id) = id_opt {
+                        if id != u64::MAX {
+                            if check_row_filter {
+                                if let Some((ts, src)) = self.delta.meta_for_id(id) {
+                                    if !filter.matches_row(ts, src) {
+                                        continue;
+                                    }
+                                }
+                            }
+                            out.push((id as usize, h.score, h.prefix_ip));
+                        }
+                    }
+                } else {
+                    let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
+                    if let Some(&r) = self.ivf.row_perm.get(packed) {
+                        if r != u32::MAX {
+                            out.push((r as usize, h.score, h.prefix_ip));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let scan_us = (t_scan.elapsed().as_secs_f64() * 1e6 - centroid_us).max(0.0);
+        let shortlist_ids: Vec<usize> = candidates.iter().map(|&(id, _, _)| id).collect();
+
+        let mut final_hits: Vec<(usize, f32)> = Vec::new();
+        let mut stage2_us = 0.0;
+        let eff_k = stage2_top_k.max(1);
+        if self.config.stage2_rerank {
+            if let Some(s2) = self.stage2.as_ref() {
+                let t1 = Instant::now();
+                let n_s2 = s2.meta().n;
+                let s2_dims = s2.meta().dims.min(query.len());
+                let mut pending_new: Vec<(usize, f32)> = Vec::new();
+                let mut in_range: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
+                for &(id, scan_sc, prefix_ip) in &candidates {
+                    if id < n_s2 {
+                        in_range.push((id, prefix_ip));
+                    } else {
+                        let exact_sc = self
+                            .delta
+                            .embedding_for_id(id as u64)
+                            .map(|emb| {
+                                let d = s2_dims.min(emb.len());
+                                crate::embed::dot(&query[..d], &emb[..d])
+                            })
+                            .unwrap_or(scan_sc);
+                        pending_new.push((id, exact_sc));
+                    }
+                }
+                let mut top = s2.rerank_top_k_with_prefix(query, &in_range, eff_k);
+                stage2_us = t1.elapsed().as_secs_f64() * 1e6;
+                if !pending_new.is_empty() {
+                    top.extend(pending_new);
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    top.truncate(eff_k);
+                }
+                final_hits = top;
+            }
+        }
+        if final_hits.is_empty() && !candidates.is_empty() {
+            final_hits = candidates
+                .into_iter()
+                .take(eff_k)
+                .map(|(id, sc, _)| (id, sc))
+                .collect();
+        }
+        let total_us = t_total.elapsed().as_secs_f64() * 1e6;
+
+        let ceiling = ground_truth.and_then(|gt| {
+            let k = eff_k.min(gt.len());
+            if k == 0 {
+                return None;
+            }
+            let gt_set: HashSet<usize> = gt[..k].iter().copied().collect();
+            let mut in_cluster: HashSet<usize> = HashSet::with_capacity(k);
+            let mut seen_c = vec![false; self.ivf.cluster_ranges.len()];
+            for &c in &probed_clusters {
+                if c >= seen_c.len() || seen_c[c] {
+                    continue;
+                }
+                seen_c[c] = true;
+                let (lo, hi) = self.ivf.cluster_ranges[c];
+                if lo < hi {
+                    let start = lo as usize * VECTORS_PER_BLOCK;
+                    let end = (hi as usize * VECTORS_PER_BLOCK).min(self.ivf.row_perm.len());
+                    for &r in &self.ivf.row_perm[start..end] {
+                        if r != u32::MAX && gt_set.contains(&(r as usize)) {
+                            in_cluster.insert(r as usize);
+                        }
+                    }
+                }
+            }
+            for &id in self.delta.slot_ids() {
+                if id != u64::MAX && gt_set.contains(&(id as usize)) {
+                    in_cluster.insert(id as usize);
+                }
+            }
+            for &id in self.delta.open_ids() {
+                if gt_set.contains(&(id as usize)) {
+                    in_cluster.insert(id as usize);
+                }
+            }
+            let sl_hits = shortlist_ids
+                .iter()
+                .filter(|id| gt_set.contains(id))
+                .collect::<HashSet<_>>()
+                .len();
+            let final_gt_hits = final_hits
+                .iter()
+                .take(k)
+                .filter(|&&(id, _)| gt_set.contains(&id))
+                .count();
+            let cluster_cov_at_k = in_cluster.len() as f64 / k as f64;
+            let shortlist_cov_at_k = sl_hits as f64 / k as f64;
+            let recall_at_k = final_gt_hits as f64 / k as f64;
+            let stage2_retention_at_k = if shortlist_cov_at_k > 0.0 {
+                recall_at_k / shortlist_cov_at_k
+            } else {
+                0.0
+            };
+            Some(StageCeiling {
+                k,
+                cluster_cov_at_k,
+                shortlist_cov_at_k,
+                recall_at_k,
+                stage2_retention_at_k,
+            })
+        });
+
+        Ok(QueryDiagnostics {
+            probed_clusters,
+            blocks_scanned,
+            vectors_in_probed_clusters,
+            shortlist_ids,
+            final_hits,
+            rotate_us,
+            centroid_us,
+            scan_us,
+            stage2_us,
+            total_us,
+            ceiling,
+        })
+    }
+}
+
+/// Per-stage recall ceiling breakdown against exact ground truth (`cluster_cov >= shortlist_cov >= recall`).
+#[derive(Debug, Clone, Copy)]
+pub struct StageCeiling {
+    pub k: usize,
+    /// Fraction of true top-`k` present in the probed IVF clusters (+ live delta).
+    pub cluster_cov_at_k: f64,
+    /// Fraction of true top-`k` surviving Stage-1 `PaxBlock64` shortlist filtering.
+    pub shortlist_cov_at_k: f64,
+    /// Final `Recall@k` after Stage-2 reranking.
+    pub recall_at_k: f64,
+    /// Fraction of shortlisted true top-`k` retained by Stage-2 (`recall@k / shortlist_cov@k`).
+    pub stage2_retention_at_k: f64,
+}
+
+impl StageCeiling {
+    /// Identify which compartment is currently losing the most recall (`ivf_routing`,
+    /// `stage1_shortlist`, `stage2_quantization`, or `at_ceiling`).
+    pub fn bottleneck(&self) -> &'static str {
+        let ivf_loss = (1.0 - self.cluster_cov_at_k).max(0.0);
+        let stage1_loss = (self.cluster_cov_at_k - self.shortlist_cov_at_k).max(0.0);
+        let stage2_loss = (self.shortlist_cov_at_k - self.recall_at_k).max(0.0);
+        if ivf_loss <= 0.01 && stage1_loss <= 0.01 && stage2_loss <= 0.01 {
+            "at_ceiling"
+        } else if ivf_loss >= stage1_loss && ivf_loss >= stage2_loss {
+            "ivf_routing"
+        } else if stage1_loss >= stage2_loss {
+            "stage1_shortlist"
+        } else {
+            "stage2_quantization"
+        }
+    }
+}
+
+/// Full per-stage telemetry returned by [`LiveIvfIndex::explain_query_vector`] and
+/// [`crate::db::MrlDatabase::explain_search`].
+#[derive(Debug, Clone)]
+pub struct QueryDiagnostics {
+    pub probed_clusters: Vec<usize>,
+    pub blocks_scanned: usize,
+    pub vectors_in_probed_clusters: usize,
+    pub shortlist_ids: Vec<usize>,
+    pub final_hits: Vec<(usize, f32)>,
+    pub rotate_us: f64,
+    pub centroid_us: f64,
+    pub scan_us: f64,
+    pub stage2_us: f64,
+    pub total_us: f64,
+    pub ceiling: Option<StageCeiling>,
 }
 
 #[derive(Debug, Clone)]
