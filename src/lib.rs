@@ -11,6 +11,7 @@
 pub mod block;
 pub mod builder;
 pub mod config;
+pub mod db;
 pub mod delta;
 pub mod eden;
 pub mod embed;
@@ -38,6 +39,9 @@ pub use config::{
     EngineConfig, MidCodec, PassageCompression, PrefixCodec, ScanConfig, SlabResidency,
     Stage2IoMode, StrataDepth,
 };
+pub use db::{
+    DbError, EmbedInput, MrlDatabase, SearchHit, SearchOpts, SearchResult, VectorEmbedder,
+};
 pub use delta::{DeltaBuffer, DeltaError};
 pub use embed::HashingEmbedder;
 #[cfg(feature = "ablation")]
@@ -62,7 +66,7 @@ pub use rotation::{
     RotationMeta, AUTO_RANK_VARIANCE_THRESHOLD,
 };
 pub use scan::{
-    avx2_prefix_fastscan_available, set_force_scalar_prefix_scan, QueryPlan, ScanStats, ScoredHit,
-    Shortlist,
+    avx2_prefix_fastscan_available, set_force_scalar_prefix_scan, BlockFilter, QueryPlan,
+    ScanStats, ScoredHit, Shortlist,
 };
 pub use stage2::{Stage2Bits, Stage2Fp16Store, Stage2Meta, Stage2QuantMode, Stage2Store};
