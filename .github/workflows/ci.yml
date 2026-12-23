@@ -58,9 +58,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install maturin, numpy & pytest
-        run: python -m pip install --upgrade pip maturin numpy pytest
+      - name: Create venv and install maturin, numpy & pytest
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip maturin numpy pytest
       - name: Build Python extension (release)
-        run: maturin develop --release --manifest-path python/Cargo.toml
+        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path python/Cargo.toml
       - name: Run pytest
-        run: pytest -v python/tests/
+        run: .venv/bin/pytest -v python/tests/
