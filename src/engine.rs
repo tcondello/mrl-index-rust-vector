@@ -16,6 +16,7 @@ use crate::config::{EngineConfig, PrefixCodec};
 use crate::eden::EdenFit;
 use crate::embed::HashingEmbedder;
 use crate::encoder::FusedPackedEncoder;
+#[cfg(feature = "embed-gemma")]
 use crate::gemma_embed::Gemma2Embedder;
 use crate::passage::{PassageManifest, PassageRecord, PassageStore};
 use crate::pipeline::QueryPipeline;
@@ -145,6 +146,7 @@ impl IndexEngine {
     }
 
     /// Attach a local Apple Silicon [`Gemma2Embedder`] to this engine.
+    #[cfg(feature = "embed-gemma")]
     pub fn with_gemma2_embedder(mut self, embedder: Gemma2Embedder) -> Self {
         self.embedder = Box::new(embedder.clone());
         self.unified_embedder = Some(Box::new(embedder));
