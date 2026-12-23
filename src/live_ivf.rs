@@ -84,7 +84,7 @@ impl LiveIvfIndex {
         } else {
             None
         };
-        let delta = DeltaBuffer::open_or_create(dir.join("delta"), dims, Some(eden.clone()))?;
+        let mut delta = DeltaBuffer::open_or_create(dir.join("delta"), dims, Some(eden.clone()))?;
         // Replay durable main-slab tombstones persisted in delta WAL.
         if !delta.external_tombstones().is_empty() && !ivf.row_perm.is_empty() {
             let ext: HashSet<u64> = delta.external_tombstones().iter().copied().collect();
@@ -98,6 +98,18 @@ impl LiveIvfIndex {
                     }
                 }
             }
+        }
+        // Deduplicate any replayed delta rows already committed to the main IVF slab
+        // (crash recovery window between `save_main()` and `delta.clear_atomic()`).
+        if !delta.is_empty() && !ivf.row_perm.is_empty() {
+            let main_live_ids: HashSet<u64> = ivf
+                .row_perm
+                .iter()
+                .copied()
+                .filter(|&r| r != u32::MAX)
+                .map(|r| r as u64)
+                .collect();
+            delta.remove_already_compacted(&main_live_ids)?;
         }
         let rotation = match OrthogonalRotation::load_dir(&dir)? {
             Some(rot) => {
@@ -125,14 +137,35 @@ impl LiveIvfIndex {
             }
         };
         let next_id = ivf
-            .row_perm
-            .iter()
-            .copied()
-            .filter(|&r| r != u32::MAX)
-            .map(|r| r as u64 + 1)
-            .max()
-            .unwrap_or(0)
-            .max(delta.live_rows().0.iter().map(|x| x + 1).max().unwrap_or(0));
+            .next_id
+            .max(
+                ivf.row_perm
+                    .iter()
+                    .copied()
+                    .filter(|&r| r != u32::MAX)
+                    .map(|r| r as u64 + 1)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .max(
+                delta
+                    .live_rows()
+                    .0
+                    .iter()
+                    .map(|&x| x + 1)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .max(
+                delta
+                    .external_tombstones()
+                    .iter()
+                    .map(|&x| x + 1)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .max(stage2.as_ref().map(|s| s.meta().n as u64).unwrap_or(0));
+        ivf.next_id = next_id;
         Ok(Self {
             dir,
             config,
@@ -264,13 +297,13 @@ impl LiveIvfIndex {
         source_mask: u32,
     ) -> Result<u64, LiveIvfError> {
         let id = self.next_id;
-        self.next_id += 1;
         let src = if source_mask == 0 {
             source::DOC
         } else {
             source_mask
         };
         self.delta.append(id, emb_rot, timestamp, src)?;
+        self.next_id += 1;
         if self.ivf.nlist == 0 {
             if self.live_count() >= self.config.ivf_auto_promote_threshold {
                 let nlist = self
@@ -456,6 +489,7 @@ impl LiveIvfIndex {
             if let Some(s2) = self.stage2.as_ref() {
                 let t1 = Instant::now();
                 let n_s2 = s2.meta().n;
+                let s2_dims = s2.meta().dims.min(query.len());
                 let mut pending_new: Vec<(usize, f32)> = Vec::new();
                 let mut in_range: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
                 for &(id, scan_sc, prefix_ip) in &candidates {
@@ -465,7 +499,10 @@ impl LiveIvfIndex {
                         let exact_sc = self
                             .delta
                             .embedding_for_id(id as u64)
-                            .map(|emb| crate::embed::dot(query, emb))
+                            .map(|emb| {
+                                let d = s2_dims.min(emb.len());
+                                crate::embed::dot(&query[..d], &emb[..d])
+                            })
                             .unwrap_or(scan_sc);
                         pending_new.push((id, exact_sc));
                     }
@@ -583,12 +620,12 @@ impl LiveIvfIndex {
             }
             let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
 
-            let mut final_pairs: Vec<(usize, f32)> = Vec::with_capacity(merged_hits.len());
+            let mut final_pairs: Vec<(usize, f32, f32)> = Vec::with_capacity(merged_hits.len());
             for h in &merged_hits {
                 let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
                 if let Some(&r) = self.ivf.row_perm.get(packed) {
                     if r != u32::MAX {
-                        final_pairs.push((r as usize, h.prefix_ip));
+                        final_pairs.push((r as usize, h.score, h.prefix_ip));
                     }
                 }
             }
@@ -596,12 +633,12 @@ impl LiveIvfIndex {
             let n_s2 = s2.meta().n;
             let final_set: HashSet<usize> = final_pairs
                 .iter()
-                .map(|&(id, _)| id)
+                .map(|&(id, _, _)| id)
                 .filter(|&id| id < n_s2)
                 .collect();
 
             // Drain Wave-1 completions (already serviced during Wave-2 scan!).
-            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(final_set.len());
+            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(final_pairs.len());
             let mut already_scored: HashSet<usize> = HashSet::with_capacity(prefetch_pairs.len());
             if let Some(wave) = inflight {
                 let w1_scored = s2.iouring_finish_wave(query, wave)?;
@@ -614,21 +651,30 @@ impl LiveIvfIndex {
             }
 
             // Submit io_uring reads ONLY for newly discovered Wave-2 shortlist candidates.
-            let remaining: Vec<(usize, f32)> = final_pairs
-                .iter()
-                .copied()
-                .filter(|&(id, _)| id < n_s2 && !already_scored.contains(&id))
-                .collect();
+            let mut remaining: Vec<(usize, f32)> = Vec::new();
+            for &(id, scan_sc, prefix_ip) in &final_pairs {
+                if id < n_s2 {
+                    if !already_scored.contains(&id) {
+                        remaining.push((id, prefix_ip));
+                    }
+                } else {
+                    // Preserve fallback scoring for any compacted row beyond `stage2.meta().n`,
+                    // matching `query_vector_scored`.
+                    scored.push((id, scan_sc));
+                }
+            }
             if !remaining.is_empty() {
                 scored.extend(s2.score_pairs_all(query, &remaining));
             }
 
             let k = self.config.stage2_top_k.min(scored.len()).max(1);
             if scored.len() > k {
-                scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+                scored.select_nth_unstable_by(k, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
                 scored.truncate(k);
             }
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let stage2_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
             let ids = scored.into_iter().map(|(i, _)| i).collect();
 
@@ -681,17 +727,16 @@ impl LiveIvfIndex {
                 *slot = ids[*slot as usize] as u32;
             }
         }
-        self.blocks = blocks;
-        self.ivf = remapped;
-        self.delta.clear_atomic()?;
-        // Rebuild Stage-2 aligned by dense corpus-id ordinal (0..=max_id), zero-padding any
-        // tombstoned gaps so sparse-delta promotion retains Stage-2 scoring for every live row.
-        if self.config.stage2_rerank {
+        let max_id = ids.iter().copied().max().unwrap_or(0);
+        remapped.next_id = self.next_id.max(max_id + 1);
+
+        // Build Stage-2 aligned by dense corpus-id ordinal (0..=max_id) BEFORE committing
+        // main slab or clearing `delta.wal`, so any failure leaves the WAL intact.
+        let new_stage2 = if self.config.stage2_rerank {
             let bits = Stage2Bits::from_u8(self.config.stage2_bits).ok_or_else(|| {
                 LiveIvfError::Msg(format!("bad stage2 bits {}", self.config.stage2_bits))
             })?;
-            let max_id = ids.iter().copied().max().unwrap_or(0) as usize;
-            let total_slots = max_id + 1;
+            let total_slots = max_id as usize + 1;
             let mut id_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
             for (idx, &id) in ids.iter().enumerate() {
                 id_to_idx.insert(id as usize, idx);
@@ -711,9 +756,17 @@ impl LiveIvfIndex {
                 self.config.stage2_quant_mode,
                 bits,
             )?;
-            self.stage2 = Some(store);
-        }
+            Some(store)
+        } else {
+            None
+        };
+
+        self.blocks = blocks;
+        self.ivf = remapped;
+        self.stage2 = new_stage2;
+        // Persist main slab atomically BEFORE clearing delta WAL for crash safety.
         self.save_main()?;
+        self.delta.clear_atomic()?;
         Ok(())
     }
 
@@ -734,8 +787,9 @@ impl LiveIvfIndex {
         }
         let (ids, embs, ts_vec, src_vec) = self.delta.live_rows_with_meta();
         if ids.is_empty() {
-            // Persist any main-slab tombstones before clearing WAL.
-            if !self.delta.external_tombstones().is_empty() {
+            // Persist any main-slab tombstones and updated `next_id` before clearing WAL.
+            if !self.delta.external_tombstones().is_empty() || self.ivf.next_id < self.next_id {
+                self.ivf.next_id = self.ivf.next_id.max(self.next_id);
                 self.save_main()?;
             }
             self.delta.clear_atomic()?;
@@ -767,6 +821,37 @@ impl LiveIvfIndex {
             i += bsz;
         }
 
+        // Append Stage-2 rows FIRST (using the on-disk store's own `bits`) before mutating
+        // `self.blocks`/`self.ivf` or clearing `delta.wal`, so any I/O error leaves state intact.
+        if self.config.stage2_rerank {
+            if let Some(s2) = self.stage2.as_mut() {
+                let bits = s2.meta().bits;
+                // Append aligned by corpus-id ordinal (`expected_start..=max_id`), zero-padding
+                // any tombstoned delta gaps so sparse deltas remain ordinal-aligned in Stage-2.
+                let expected_start = s2.meta().n as u64;
+                if ids.iter().all(|&id| id >= expected_start) {
+                    let max_id = ids.iter().copied().max().unwrap();
+                    let n_append = (max_id - expected_start) as usize + 1;
+                    let mut off_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
+                    for (idx, &id) in ids.iter().enumerate() {
+                        off_to_idx.insert((id - expected_start) as usize, idx);
+                    }
+                    let zero = vec![0.0f32; d];
+                    s2.append_rows(
+                        |off| match off_to_idx.get(&off) {
+                            Some(&idx) => &embs[idx * d..(idx + 1) * d],
+                            None => &zero,
+                        },
+                        n_append,
+                        bits,
+                    )?;
+                } else {
+                    // Fall back only if out-of-order ids precede `s2.meta().n`.
+                    // Caller should rebuild stage2 for full parity when ids are sparse.
+                }
+            }
+        }
+
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); nlist];
         for (j, &c) in assigns.iter().enumerate() {
             buckets[c as usize].push(j);
@@ -796,40 +881,11 @@ impl LiveIvfIndex {
         }
 
         self.repack_blocks_by_cluster();
+        self.ivf.next_id = self.ivf.next_id.max(self.next_id);
 
-        if self.config.stage2_rerank {
-            if let Some(s2) = self.stage2.as_mut() {
-                let bits = Stage2Bits::from_u8(self.config.stage2_bits).ok_or_else(|| {
-                    LiveIvfError::Msg(format!("bad stage2 bits {}", self.config.stage2_bits))
-                })?;
-                // Append aligned by corpus-id ordinal (`expected_start..=max_id`), zero-padding
-                // any tombstoned delta gaps so sparse deltas remain ordinal-aligned in Stage-2.
-                let expected_start = s2.meta().n as u64;
-                if ids.iter().all(|&id| id >= expected_start) {
-                    let max_id = ids.iter().copied().max().unwrap();
-                    let n_append = (max_id - expected_start) as usize + 1;
-                    let mut off_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
-                    for (idx, &id) in ids.iter().enumerate() {
-                        off_to_idx.insert((id - expected_start) as usize, idx);
-                    }
-                    let zero = vec![0.0f32; d];
-                    s2.append_rows(
-                        |off| match off_to_idx.get(&off) {
-                            Some(&idx) => &embs[idx * d..(idx + 1) * d],
-                            None => &zero,
-                        },
-                        n_append,
-                        bits,
-                    )?;
-                } else {
-                    // Fall back only if out-of-order ids precede `s2.meta().n`.
-                    // Caller should rebuild stage2 for full parity when ids are sparse.
-                }
-            }
-        }
-
-        self.delta.clear_atomic()?;
+        // Persist main slab atomically BEFORE clearing delta WAL for crash safety.
         self.save_main()?;
+        self.delta.clear_atomic()?;
         Ok(CompactStats {
             n_compacted: n,
             secs: t0.elapsed().as_secs_f64(),
@@ -1295,5 +1351,199 @@ mod tests {
             (s2_sc - delta_sc).abs() < 0.05,
             "Stage-2 ({s2_sc}) and Delta ({delta_sc}) must align on uncentered inner product"
         );
+    }
+
+    #[test]
+    fn tombstone_max_id_reopen_never_reuses_id_or_corrupts_stage2() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(16);
+        cfg.stage2_rerank = true;
+        cfg.stage2_dims = Some(256);
+        cfg.stage2_top_k = 16;
+
+        let mut live = LiveIvfIndex::create_bootstrap(
+            dir.path(),
+            cfg.clone(),
+            eden.clone(),
+            test_orthogonal(dims),
+        )
+        .unwrap();
+
+        let mut embs = Vec::new();
+        for i in 0..64u64 {
+            let e = rand_emb(dims, 5000 + i);
+            assert_eq!(live.insert_vector(&e, i as u32, source::DOC).unwrap(), i);
+            embs.push(e);
+        }
+        live.build_ivf(16, 1).unwrap();
+
+        // Tombstone the current max ID (63), drop, reopen, and insert a brand new vector.
+        assert!(live.tombstone(63).unwrap());
+        drop(live);
+
+        let mut reopened = LiveIvfIndex::open(dir.path(), cfg.clone(), eden.clone()).unwrap();
+        let new_vec = rand_emb(dims, 99_999);
+        let new_id = reopened.insert_vector(&new_vec, 100, source::DOC).unwrap();
+        assert_eq!(
+            new_id, 64,
+            "must never reuse tombstoned max ID 63 after reopen"
+        );
+
+        let res = reopened.query_vector_scored(&new_vec, 16, 64, 10).unwrap();
+        assert_eq!(res.hits[0].0, 64);
+        assert!(res.hits.iter().all(|&(id, _)| id != 63));
+
+        // Second and third reopens must retain ID 64 and keep ID 63 tombstoned.
+        drop(reopened);
+        let reopened2 = LiveIvfIndex::open(dir.path(), cfg.clone(), eden.clone()).unwrap();
+        assert_eq!(reopened2.live_count(), 64);
+        drop(reopened2);
+        let reopened3 = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
+        assert_eq!(reopened3.live_count(), 64);
+        let res3 = reopened3.query_vector_scored(&new_vec, 16, 64, 10).unwrap();
+        assert_eq!(res3.hits[0].0, 64);
+        assert!(res3.hits.iter().all(|&(id, _)| id != 63));
+    }
+
+    #[test]
+    fn crash_between_save_main_and_wal_clear_recovers_without_duplicates() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(16);
+        cfg.stage2_rerank = true;
+        cfg.stage2_dims = Some(256);
+        cfg.stage2_top_k = 16;
+
+        let mut live = LiveIvfIndex::create_bootstrap(
+            dir.path(),
+            cfg.clone(),
+            eden.clone(),
+            test_orthogonal(dims),
+        )
+        .unwrap();
+
+        let mut embs = Vec::new();
+        for i in 0..64u64 {
+            let e = rand_emb(dims, 6000 + i);
+            live.insert_vector(&e, i as u32, source::DOC).unwrap();
+            embs.push(e);
+        }
+        live.build_ivf(16, 1).unwrap();
+
+        // Insert 8 delta rows and snapshot `delta.wal` BEFORE `compact_delta` clears it.
+        for i in 64..72u64 {
+            let e = rand_emb(dims, 6000 + i);
+            live.insert_vector(&e, i as u32, source::DOC).unwrap();
+            embs.push(e);
+        }
+        let wal_path = dir.path().join("delta").join("delta.wal");
+        let pre_clear_wal = std::fs::read(&wal_path).unwrap();
+
+        live.compact_delta().unwrap();
+        drop(live);
+
+        // Simulate a crash right after `save_main()` and before `delta.clear_atomic()`.
+        std::fs::write(&wal_path, &pre_clear_wal).unwrap();
+
+        let reopened = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
+        assert_eq!(reopened.live_count(), 72);
+        assert_eq!(reopened.delta_len(), 0);
+        let res = reopened.query_vector_scored(&embs[70], 16, 64, 16).unwrap();
+        assert_eq!(res.hits[0].0, 70);
+        let count_70 = res.hits.iter().filter(|&&(id, _)| id == 70).count();
+        assert_eq!(count_70, 1, "reopened index must not emit duplicate hits");
+    }
+
+    #[test]
+    fn truncated_stage2_and_delta_scores_do_not_invert() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(16);
+        cfg.stage2_rerank = true;
+        cfg.stage2_dims = Some(256); // Truncates 384-d -> 256-d in Stage-2
+        cfg.stage2_top_k = 10;
+
+        let mut live =
+            LiveIvfIndex::create_bootstrap(dir.path(), cfg, eden, test_orthogonal(dims)).unwrap();
+
+        // Full-rank 384-d unit vectors where dims 256..384 carry ~1/3 of the L2 norm.
+        let mut corpus = Vec::new();
+        for i in 0..80u64 {
+            let e = rand_emb(dims, 7000 + i);
+            live.insert_vector(&e, i as u32, source::DOC).unwrap();
+            corpus.push(e);
+        }
+        live.build_ivf(16, 1).unwrap();
+
+        // Construct a delta vector with true inner product ~0.95 with corpus[3] (< 1.0 self-hit).
+        let target = &corpus[3];
+        let noise = rand_emb(dims, 7999);
+        let mut near: Vec<f32> = target
+            .iter()
+            .zip(noise.iter())
+            .map(|(&a, &b)| 0.95 * a + 0.312 * b)
+            .collect();
+        let norm = near.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        for x in &mut near {
+            *x /= norm;
+        }
+        let delta_id = live.insert_vector(&near, 80, source::DOC).unwrap();
+        assert_eq!(delta_id, 80);
+
+        let res = live.query_vector_scored(target, 16, 64, 10).unwrap();
+        assert_eq!(
+            res.hits[0].0, 3,
+            "exact self-match in Stage-2 (row 3) must beat lower-similarity delta row 80; hits={:?}",
+            &res.hits[..3]
+        );
+    }
+
+    #[test]
+    fn compact_delta_uses_existing_stage2_bits_not_config() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(16);
+        cfg.stage2_rerank = true;
+        cfg.stage2_bits = 8;
+        cfg.stage2_dims = Some(256);
+
+        let mut live = LiveIvfIndex::create_bootstrap(
+            dir.path(),
+            cfg.clone(),
+            eden.clone(),
+            test_orthogonal(dims),
+        )
+        .unwrap();
+        for i in 0..64u64 {
+            let e = rand_emb(dims, 8000 + i);
+            live.insert_vector(&e, i as u32, source::DOC).unwrap();
+        }
+        live.build_ivf(16, 1).unwrap();
+        drop(live);
+
+        // Reopen with a mismatched config.stage2_bits (4 vs on-disk 8); compact_delta must
+        // use the on-disk Stage2Store's bits rather than failing.
+        cfg.stage2_bits = 4;
+        let mut reopened = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
+        let extra = rand_emb(dims, 8999);
+        let id = reopened.insert_vector(&extra, 64, source::DOC).unwrap();
+        assert_eq!(id, 64);
+        reopened.compact_delta().unwrap();
+        assert_eq!(reopened.stage2.as_ref().unwrap().meta().n, 65);
+        let res = reopened.query_vector_scored(&extra, 16, 64, 5).unwrap();
+        assert_eq!(res.hits[0].0, 64);
     }
 }

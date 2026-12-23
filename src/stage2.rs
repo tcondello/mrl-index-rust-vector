@@ -696,17 +696,21 @@ impl Stage2Store {
         let quant_mode = self.meta.quant_mode;
         let bpv = self.meta.bytes_per_vec;
         let mode = self.io_mode;
-        let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        let start_off = STAGE2_HEADER_BYTES as u64 + (self.meta.n as u64) * (bpv as u64);
+        let new_n = self.meta.n + n;
+        let new_end = STAGE2_HEADER_BYTES as u64 + (new_n as u64) * (bpv as u64);
+        // Seek explicitly to `64 + meta.n * bpv` (never `O_APPEND`) so orphaned trailing bytes
+        // from an interrupted prior append are overwritten instead of shifting row offsets.
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        file.seek(std::io::SeekFrom::Start(start_off))?;
         let mut buf = vec![0u8; bpv];
         for i in 0..n {
             encode_row(&rows(i)[..dims], quant_mode, bits, dims, &mut buf);
             file.write_all(&buf)?;
         }
+        file.set_len(new_end)?;
         file.sync_all()?;
-        drop(file);
-        // Rewrite header n.
-        let new_n = self.meta.n + n;
-        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        // Rewrite header n only after payload bytes are durable on disk.
         file.seek(std::io::SeekFrom::Start(8))?;
         file.write_all(&(new_n as u64).to_le_bytes())?;
         file.sync_all()?;
@@ -915,7 +919,8 @@ impl Stage2Store {
                     Ok(_) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        let _ = reap_all_cqes(worker, n_wave, |_, _| {});
+                        // Leave `worker.in_flight > 0` so `iouring_with_worker` closes and
+                        // discards this ring instead of hanging on unsubmitted SQEs or poisoning.
                         return Err(e);
                     }
                 }
@@ -1011,12 +1016,23 @@ fn iouring_with_worker<R>(
                 in_flight: 0,
             });
         }
-        f(slot.as_mut().unwrap())
+        let res = f(slot.as_mut().unwrap());
+        if res.is_err() {
+            if let Some(w) = slot.as_ref() {
+                if w.in_flight > 0 {
+                    // Tear down the ring first (`ring` is declared before `bufs` in
+                    // `IoUringWorker`, so dropping closes the io_uring fd before freeing `bufs`)
+                    // and unpoison the thread-local slot for future queries.
+                    *slot = None;
+                }
+            }
+        }
+        res
     })
 }
 
-/// Reap exactly `n_wave` CQEs from `worker.ring`, retrying on `EINTR` and keeping
-/// `worker.in_flight` synchronized. Must complete before accessing `worker.bufs`.
+/// Reap exactly `n_wave` CQEs from `worker.ring`, retrying on `EINTR`/`EAGAIN`/`EBUSY` and
+/// keeping `worker.in_flight` synchronized. Must complete before accessing `worker.bufs`.
 #[cfg(target_os = "linux")]
 fn reap_all_cqes(
     worker: &mut IoUringWorker,
@@ -1028,6 +1044,13 @@ fn reap_all_cqes(
         match worker.ring.submit_and_wait(n_wave - done) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || matches!(e.raw_os_error(), Some(11 | 16)) =>
+            {
+                std::thread::yield_now();
+                continue;
+            }
             Err(e) => return Err(e),
         }
         let mut cq = worker.ring.completion();
@@ -2057,6 +2080,50 @@ mod tests {
                     baselines = Some(top);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn append_rows_overwrites_orphaned_trailing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s2_append_seek.bin");
+        let rows: Vec<Vec<f32>> = (0..20).map(unit_vec).collect();
+        Stage2Store::build_from_f32(
+            &path,
+            |i| rows[i].as_slice(),
+            16,
+            EMBED_DIMS_768,
+            Stage2Bits::Bit8,
+        )
+        .unwrap();
+
+        // Simulate a crash mid-append that left 200 garbage bytes past `64 + 16 * bpv`
+        // without updating header `n`.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[0xABu8; 200]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let mut store = Stage2Store::open(&path).unwrap();
+        assert_eq!(store.meta().n, 16);
+        store
+            .append_rows(|i| rows[16 + i].as_slice(), 4, Stage2Bits::Bit8)
+            .unwrap();
+        assert_eq!(store.meta().n, 20);
+
+        let expected_len = STAGE2_HEADER_BYTES as u64 + 20 * store.meta().bytes_per_vec as u64;
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), expected_len);
+
+        // Every newly appended row must score ~1.0 against itself (no offset shift).
+        for idx in 16..20 {
+            let top = store.rerank_top_k(&rows[idx], &(0..20).collect::<Vec<_>>(), 1);
+            assert_eq!(top[0].0, idx, "row {idx} misaligned after append");
+            assert!(
+                (top[0].1 - 1.0).abs() < 0.03,
+                "row {idx} score={} expected ~1.0",
+                top[0].1
+            );
         }
     }
 }

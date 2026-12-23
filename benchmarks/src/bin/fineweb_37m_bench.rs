@@ -668,6 +668,7 @@ fn build_index(cli: &Cli, shards: &[ShardInfo]) -> Result<BuildReport> {
         cluster_radius,
         pass1_secs: pass1_s,
         active_per_block,
+        next_id: total_rows as u64,
     };
     save_ivf_index(&cli.index_dir, &all_blocks, &ivf)?;
     let pass2_s = t_p2.elapsed().as_secs_f64();

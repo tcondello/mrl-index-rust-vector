@@ -8,11 +8,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use half::f16;
-use rayon::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::usearchwiki::{
+    hf_download_file, reservoir_update, try_remove, write_hub_catalog, F16BinBatchIter,
+    F16BinReader, GroundTruthIbin, ShardCatalog, NOMIC_DIMS, VEC_BYTES,
+};
 use mrl_index::block::{PaxBlock64, EMBED_DIMS_768, VECTORS_PER_BLOCK};
 use mrl_index::config::{EngineConfig, Stage2IoMode, StrataDepth};
 use mrl_index::eden::EdenFit;
@@ -26,10 +30,6 @@ use mrl_index::scan::{avx2_prefix_fastscan_available, QueryPlan};
 use mrl_index::stage2::{
     encode_row, Stage2Bits, Stage2Fp16Store, Stage2Meta, Stage2QuantMode, Stage2Store,
     STAGE2_HEADER_BYTES,
-};
-use crate::usearchwiki::{
-    hf_download_file, reservoir_update, try_remove, write_hub_catalog, F16BinBatchIter,
-    F16BinReader, GroundTruthIbin, ShardCatalog, NOMIC_DIMS, VEC_BYTES,
 };
 
 pub const DEFAULT_SAMPLE: usize = 200_000;
@@ -919,6 +919,7 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
             pass1_secs: 0.0,
             active_per_block: 0.0,
             omeans: None,
+            next_id: 0,
         };
         tmp.ensure_mrl_prefix();
         tmp.ensure_omeans(params.seed ^ 0x0C0A_85E5);
@@ -1022,8 +1023,7 @@ pub fn run_omeans_e2e_build(params: &OmeansE2eBuildParams) -> Result<OmeansE2eBu
                     let base = ci * NOMIC_DIMS * 16;
                     for (j, out_v) in dst.iter_mut().enumerate() {
                         let idx = base + j;
-                        let bits =
-                            u16::from_le_bytes([f16_slice[idx * 2], f16_slice[idx * 2 + 1]]);
+                        let bits = u16::from_le_bytes([f16_slice[idx * 2], f16_slice[idx * 2 + 1]]);
                         *out_v = f16::from_bits(bits).to_f32();
                     }
                 });
@@ -1296,6 +1296,13 @@ fn pack_ivf_sequential_from_corpus(
         cluster_ranges[c] = (start, blocks.len() as u32);
     }
 
+    let next_id = row_perm
+        .iter()
+        .copied()
+        .filter(|&r| r != u32::MAX)
+        .map(|r| r as u64 + 1)
+        .max()
+        .unwrap_or(0);
     Ok((
         blocks,
         IvfIndex {
@@ -1309,6 +1316,7 @@ fn pack_ivf_sequential_from_corpus(
             pass1_secs,
             active_per_block: 0.0,
             omeans,
+            next_id,
         },
     ))
 }
@@ -1900,9 +1908,7 @@ pub fn run_omeans_e2e_ttfq(
     // Ensure mandatory rotation.f32 exists (legacy USearchWiki indexes may not have written one).
     if !index_dir.join("rotation.f32").is_file() {
         let rot = mrl_index::rotation::OrthogonalRotation::fit_svd_from_sample(
-            queries,
-            n_q_file,
-            NOMIC_DIMS,
+            queries, n_q_file, NOMIC_DIMS,
         )
         .map_err(|e| format!("fit fallback rotation.f32 for TTFQ: {e}"))?;
         rot.save_dir(index_dir).map_err(|e| e.to_string())?;

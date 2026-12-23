@@ -828,6 +828,7 @@ impl IndexBuilder {
             cluster_radius,
             pass1_secs: pass1_s,
             active_per_block,
+            next_id: total_rows as u64,
         };
         save_ivf_index(dir, &all_blocks, &ivf)
             .map_err(|e| format!("save IVF index failed: {e}"))?;
