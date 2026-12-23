@@ -52,7 +52,7 @@ impl LiveIvfIndex {
     /// and delta under `dir`.
     pub fn open(
         dir: impl AsRef<Path>,
-        config: EngineConfig,
+        mut config: EngineConfig,
         eden: EdenFit,
     ) -> Result<Self, LiveIvfError> {
         let dir = dir.as_ref().to_path_buf();
@@ -66,6 +66,7 @@ impl LiveIvfIndex {
         };
         ivf.ensure_mrl_prefix();
         let dims = if ivf.cluster_dims > 0 {
+            config.embed_dims = ivf.cluster_dims;
             ivf.cluster_dims
         } else {
             config.embed_dims

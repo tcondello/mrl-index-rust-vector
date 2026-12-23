@@ -36,7 +36,7 @@ impl SketchGeometry {
     /// Geometry for an arbitrary embed width (≥ prefix + RaBitQ).
     pub fn for_embed_dims(embed_dims: usize) -> Self {
         let available_tail = embed_dims.saturating_sub(TAIL_START);
-        let tail_fold_blocks = (available_tail / MRL_PREFIX_DIMS).min(TAIL_FOLD_BLOCKS);
+        let tail_fold_blocks = available_tail / MRL_PREFIX_DIMS;
         Self {
             embed_dims,
             mrl_prefix: MRL_PREFIX_DIMS,

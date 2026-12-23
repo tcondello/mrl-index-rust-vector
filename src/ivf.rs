@@ -246,6 +246,7 @@ impl IvfIndex {
             let coarse = self.omeans.as_ref().unwrap();
             select_clusters_omeans(
                 query,
+                self.cluster_dims,
                 d,
                 &self.centroids,
                 mrl,
@@ -262,10 +263,11 @@ impl IvfIndex {
                 coarse.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
                 coarse.truncate(k);
             }
+            let stride = self.cluster_dims;
             let mut refined: Vec<(f32, usize)> = coarse
                 .into_iter()
                 .map(|(_, c)| {
-                    let ip = dot_full(query, &self.centroids[c * d..c * d + d], d);
+                    let ip = dot_full(query, &self.centroids[c * stride..c * stride + d], d);
                     (ip, c)
                 })
                 .collect();
@@ -294,10 +296,11 @@ impl IvfIndex {
     }
 
     fn select_top_full(&self, query: &[f32], nprobe: usize, d: usize) -> Vec<usize> {
+        let stride = self.cluster_dims;
         let mut scores: Vec<(f32, usize)> = (0..self.nlist)
             .into_par_iter()
             .map(|c| {
-                let ip = dot_full(query, &self.centroids[c * d..c * d + d], d);
+                let ip = dot_full(query, &self.centroids[c * stride..c * stride + d], d);
                 (ip, c)
             })
             .collect();
@@ -1740,6 +1743,7 @@ pub fn build_omeans_coarse(centroids_mrl: &[f32], nlist: usize, seed: u64) -> OM
 #[allow(clippy::too_many_arguments)]
 fn select_clusters_omeans(
     query: &[f32],
+    centroid_stride: usize,
     d: usize,
     centroids: &[f32],
     centroids_mrl: &[f32],
@@ -1796,7 +1800,11 @@ fn select_clusters_omeans(
         .into_iter()
         .take(k)
         .map(|(_, c)| {
-            let ip = dot_full(query, &centroids[c * d..c * d + d], d);
+            let ip = dot_full(
+                query,
+                &centroids[c * centroid_stride..c * centroid_stride + d],
+                d,
+            );
             (ip, c)
         })
         .collect();
@@ -2088,5 +2096,35 @@ mod tests {
         q[0] = 1.0;
         let sel = ivf.select_clusters(&q, 64);
         assert_eq!(sel.len(), 64);
+    }
+
+    #[test]
+    fn select_clusters_uses_cluster_dims_stride_for_prefix_query() {
+        let nlist = 8;
+        let cluster_dims = 256;
+        let mut centroids = vec![0.0f32; nlist * cluster_dims];
+        for c in 0..nlist {
+            // Put distinct orthogonal unit spikes in dims 0..8 of each 256-d centroid.
+            centroids[c * cluster_dims + c] = 1.0;
+        }
+        let centroids_mrl = extract_mrl_prefixes(&centroids, nlist, cluster_dims);
+        let ivf = IvfIndex {
+            nlist,
+            cluster_dims,
+            centroids,
+            centroids_mrl,
+            cluster_ranges: (0..nlist as u32).map(|i| (i, i + 1)).collect(),
+            row_perm: (0..nlist as u32).collect(),
+            cluster_radius: vec![0.0; nlist],
+            pass1_secs: 0.0,
+            active_per_block: 1.0,
+            omeans: None,
+            next_id: nlist as u64,
+        };
+        // Query with only 128 dims (< cluster_dims=256) matching centroid 5.
+        let mut q = vec![0.0f32; 128];
+        q[5] = 1.0;
+        let sel = ivf.select_clusters(&q, 1);
+        assert_eq!(sel, vec![5]);
     }
 }
