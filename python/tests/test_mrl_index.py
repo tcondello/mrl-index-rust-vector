@@ -219,3 +219,48 @@ def test_build_from_files_f32_jsonl_and_validation(tmp_path):
         MrlIndex.build_from_files(str(tmp_path / "bad_dim"), str(vec_path), dims=128)
     with pytest.raises(RuntimeError):
         MrlIndex.build_from_files(str(tmp_path / "bad_size"), str(vec_path), dims=260)
+
+
+def test_delete_compact_filters_and_explain_search(tmp_path):
+    rng = np.random.default_rng(2026)
+    base = rng.standard_normal((128, 256), dtype=np.float32)
+    base /= np.linalg.norm(base, axis=1, keepdims=True)
+    texts = [f"base doc {i}" for i in range(128)]
+
+    idx_dir = str(tmp_path / "idx_parity")
+    idx = MrlIndex.build(idx_dir, base, texts=texts, nlist=16)
+
+    # Add a live vector with custom timestamp & source_mask=4 (CODE)
+    live = rng.standard_normal((1, 256), dtype=np.float32)
+    live /= np.linalg.norm(live, axis=1, keepdims=True)
+    added = idx.add(live, texts=["live code snippet"], timestamp=5000, source_mask=4)
+    assert added == [128]
+    assert len(idx) == 129
+
+    # Filtered search must return only the CODE hit in [4000, 6000]
+    ids_f, _, texts_f = idx.search(
+        live[0], k=5, nprobe=16, shortlist=256, time_lo=4000, time_hi=6000, source_mask=4
+    )
+    assert ids_f.tolist() == [128]
+    assert texts_f == ["live code snippet"]
+
+    # explain_search with exact ground truth
+    dots = base @ base[5]
+    gt = np.argsort(-dots)[:10].tolist()
+    diag = idx.explain_search(base[5], k=10, nprobe=16, shortlist=256, ground_truth=gt)
+    assert len(diag["probed_clusters"]) == 16
+    assert diag["blocks_scanned"] > 0
+    assert diag["total_us"] > 0.0
+    assert diag["ceiling"]["cluster_cov_at_k"] == pytest.approx(1.0)
+    assert diag["ceiling"]["bottleneck"] == "at_ceiling"
+
+    # Soft-delete + compact + reopen
+    assert idx.delete(5) is True
+    stats = idx.compact()
+    assert stats["n_compacted"] == 1
+    assert len(idx) == 128
+
+    reopened = MrlIndex.open(idx_dir)
+    assert len(reopened) == 128
+    ids_after, _, _ = reopened.search(base[5], k=5, nprobe=16, shortlist=256)
+    assert 5 not in ids_after.tolist()
