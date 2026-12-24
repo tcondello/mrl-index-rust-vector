@@ -36,18 +36,33 @@ pub fn set_force_scalar_prefix_scan(force: bool) {
 }
 
 /// Whether this process will use the AVX2 FastScan EDEN prefix kernel by default.
+///
+/// Resolved once per process via [`std::sync::OnceLock`] to avoid repeated CPUID
+/// / feature-bit checks inside per-block scan loops.
+#[inline]
 pub fn avx2_prefix_fastscan_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        // BMI2 `_pdep_u64` packs 4-bit codes; FMA dequantizes u16 sums.
-        is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("bmi2")
-            && is_x86_feature_detected!("fma")
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            // BMI2 `_pdep_u64` packs 4-bit codes; FMA dequantizes u16 sums.
+            is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("fma")
+        })
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         false
     }
+}
+
+/// Whether this process can run the AVX2+F16C+FMA full-block `v2` FastScan kernel.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn avx2_v2_fastscan_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| avx2_prefix_fastscan_available() && is_x86_feature_detected!("f16c"))
 }
 
 #[inline]
@@ -1976,9 +1991,30 @@ pub fn scan_block_filtered(
     cfg: &EngineConfig,
     shortlist: &mut Shortlist,
     filter: BlockFilter,
+    stats: Option<&mut ScanStats>,
+) {
+    scan_block_filtered_with_scan_cfg(
+        block,
+        block_idx,
+        plan,
+        cfg.scan_config(),
+        shortlist,
+        filter,
+        stats,
+    );
+}
+
+/// Scan a single [`PaxBlock64`] using a lightweight `Copy` [`ScanConfig`] (avoids cloning `EngineConfig`).
+pub(crate) fn scan_block_filtered_with_scan_cfg(
+    block: &PaxBlock64,
+    block_idx: u32,
+    plan: &QueryPlan,
+    scan: ScanConfig,
+    shortlist: &mut Shortlist,
+    filter: BlockFilter,
     mut stats: Option<&mut ScanStats>,
 ) {
-    if cfg.temporal_filter_enable {
+    if scan.temporal_filter_enable {
         if let Some(lo) = filter.time_lo {
             if block.header.max_timestamp < lo {
                 return;
@@ -1996,7 +2032,6 @@ pub fn scan_block_filtered(
         }
     }
 
-    let scan = cfg.scan_config();
     let tau = shortlist.threshold();
     let alpha = scan.cs_tolerance;
     let active = !block.header.tombstone_mask;
@@ -2095,10 +2130,9 @@ pub fn scan_block_filtered(
             && plan.has_quant_lut
             && plan.mid_codec == MidCodec::Rabitq
             && !force_scalar_prefix()
-            && avx2_prefix_fastscan_available()
-            && is_x86_feature_detected!("f16c")
+            && avx2_v2_fastscan_available()
         {
-            // SAFETY: gated by `is_x86_feature_detected!("avx2")` + `f16c` + `fma`.
+            // SAFETY: gated by `OnceLock`-cached `avx2` + `bmi2` + `fma` + `f16c`.
             unsafe {
                 scan_block_v2_avx2(block, block_idx, plan, scan, active, shortlist, stats);
             }
@@ -2166,10 +2200,10 @@ pub fn scan_blocks_into(
     time_lo: Option<u32>,
     time_hi: Option<u32>,
 ) {
-    scan_blocks_into_stats_filtered(
+    scan_blocks_into_stats_filtered_with_scan_cfg(
         blocks,
         plan,
-        cfg,
+        cfg.scan_config(),
         shortlist,
         BlockFilter {
             time_lo,
@@ -2188,7 +2222,25 @@ pub fn scan_blocks_into_filtered(
     shortlist: &mut Shortlist,
     filter: BlockFilter,
 ) {
-    scan_blocks_into_stats_filtered(blocks, plan, cfg, shortlist, filter, None);
+    scan_blocks_into_stats_filtered_with_scan_cfg(
+        blocks,
+        plan,
+        cfg.scan_config(),
+        shortlist,
+        filter,
+        None,
+    );
+}
+
+/// Fill an existing [`Shortlist`] using a `Copy` [`ScanConfig`] (avoids cloning `EngineConfig`).
+pub(crate) fn scan_blocks_into_filtered_with_scan_cfg(
+    blocks: &[PaxBlock64],
+    plan: &QueryPlan,
+    scan: ScanConfig,
+    shortlist: &mut Shortlist,
+    filter: BlockFilter,
+) {
+    scan_blocks_into_stats_filtered_with_scan_cfg(blocks, plan, scan, shortlist, filter, None);
 }
 
 /// Like [`scan_blocks`], optionally accumulating prune counters (parallel-safe).
@@ -2201,10 +2253,10 @@ pub fn scan_blocks_stats(
     stats: Option<&mut ScanStats>,
 ) -> Vec<ScoredHit> {
     let mut shortlist = Shortlist::new(cfg.shortlist_cand);
-    scan_blocks_into_stats_filtered(
+    scan_blocks_into_stats_filtered_with_scan_cfg(
         blocks,
         plan,
-        cfg,
+        cfg.scan_config(),
         &mut shortlist,
         BlockFilter {
             time_lo,
@@ -2216,10 +2268,10 @@ pub fn scan_blocks_stats(
     shortlist.into_sorted()
 }
 
-fn scan_blocks_into_stats_filtered(
+fn scan_blocks_into_stats_filtered_with_scan_cfg(
     blocks: &[PaxBlock64],
     plan: &QueryPlan,
-    cfg: &EngineConfig,
+    scan: ScanConfig,
     shortlist: &mut Shortlist,
     filter: BlockFilter,
     mut stats: Option<&mut ScanStats>,
@@ -2229,17 +2281,17 @@ fn scan_blocks_into_stats_filtered(
     }
 
     const PAR_THRESHOLD: usize = 64;
-    if cfg.numa_sharding && blocks.len() >= PAR_THRESHOLD {
+    if scan.numa_sharding && blocks.len() >= PAR_THRESHOLD {
         let want_stats = stats.is_some();
-        let warmup = (cfg.shortlist_cand / VECTORS_PER_BLOCK + 1)
+        let warmup = (scan.shortlist_cand / VECTORS_PER_BLOCK + 1)
             .clamp(4, 16)
             .min(blocks.len());
         for i in 0..warmup {
-            scan_block_filtered(
+            scan_block_filtered_with_scan_cfg(
                 &blocks[i],
                 i as u32,
                 plan,
-                cfg,
+                scan,
                 shortlist,
                 filter,
                 stats.as_deref_mut(),
@@ -2253,7 +2305,7 @@ fn scan_blocks_into_stats_filtered(
             .par_chunks(chunk_size)
             .enumerate()
             .map(|(ci, chunk)| {
-                let mut local = Shortlist::with_floor(cfg.shortlist_cand, floor_tau);
+                let mut local = Shortlist::with_floor(scan.shortlist_cand, floor_tau);
                 let mut local_stats = ScanStats::default();
                 let base_idx = (warmup + ci * chunk_size) as u32;
                 for (j, block) in chunk.iter().enumerate() {
@@ -2265,11 +2317,11 @@ fn scan_blocks_into_stats_filtered(
                     } else {
                         None
                     };
-                    scan_block_filtered(
+                    scan_block_filtered_with_scan_cfg(
                         block,
                         base_idx + j as u32,
                         plan,
-                        cfg,
+                        scan,
                         &mut local,
                         filter,
                         st,
@@ -2292,11 +2344,11 @@ fn scan_blocks_into_stats_filtered(
         if let Some(next) = blocks.get(i + 1) {
             prefetch_block(next);
         }
-        scan_block_filtered(
+        scan_block_filtered_with_scan_cfg(
             block,
             i as u32,
             plan,
-            cfg,
+            scan,
             shortlist,
             filter,
             stats.as_deref_mut(),

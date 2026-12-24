@@ -507,8 +507,27 @@ pub fn scan_ivf_blocks_with_clusters_filtered(
     clusters: &[usize],
     filter: crate::scan::BlockFilter,
 ) -> Vec<ScoredHit> {
+    scan_ivf_blocks_with_clusters_filtered_with_scan_cfg(
+        blocks,
+        plan,
+        cfg.scan_config(),
+        ivf,
+        clusters,
+        filter,
+    )
+}
+
+/// Scan using a precomputed cluster list and a `Copy` [`crate::config::ScanConfig`].
+pub(crate) fn scan_ivf_blocks_with_clusters_filtered_with_scan_cfg(
+    blocks: &[PaxBlock64],
+    plan: &QueryPlan,
+    scan: crate::config::ScanConfig,
+    ivf: &IvfIndex,
+    clusters: &[usize],
+    filter: crate::scan::BlockFilter,
+) -> Vec<ScoredHit> {
     let n_ranges = ivf.cluster_ranges.len();
-    let mut shortlist = Shortlist::new(cfg.shortlist_cand);
+    let mut shortlist = Shortlist::new(scan.shortlist_cand);
     if n_ranges == 0 || clusters.is_empty() {
         return shortlist.into_sorted();
     }
@@ -551,11 +570,11 @@ pub fn scan_ivf_blocks_with_clusters_filtered(
                 if bi + 1 < hi_i {
                     crate::scan::prefetch_block(&blocks[bi + 1]);
                 }
-                crate::scan::scan_block_filtered(
+                crate::scan::scan_block_filtered_with_scan_cfg(
                     &blocks[bi],
                     bi as u32,
                     plan,
-                    cfg,
+                    scan,
                     &mut shortlist,
                     filter,
                     None,
@@ -595,11 +614,11 @@ pub fn scan_ivf_blocks_with_clusters_filtered(
             if let Some(&next) = idxs.get(i + 1) {
                 crate::scan::prefetch_block(&blocks[next]);
             }
-            crate::scan::scan_block_filtered(
+            crate::scan::scan_block_filtered_with_scan_cfg(
                 &blocks[bi],
                 bi as u32,
                 plan,
-                cfg,
+                scan,
                 &mut shortlist,
                 filter,
                 None,
@@ -609,7 +628,7 @@ pub fn scan_ivf_blocks_with_clusters_filtered(
     }
 
     // Warm up `tau` on the closest-centroid blocks before sharding across threads.
-    let warmup = (cfg.shortlist_cand / VECTORS_PER_BLOCK)
+    let warmup = (scan.shortlist_cand / VECTORS_PER_BLOCK)
         .clamp(4, 16)
         .min(idxs.len());
     let (head, tail) = idxs.split_at(warmup);
@@ -617,11 +636,11 @@ pub fn scan_ivf_blocks_with_clusters_filtered(
         if let Some(&next) = head.get(i + 1) {
             crate::scan::prefetch_block(&blocks[next]);
         }
-        crate::scan::scan_block_filtered(
+        crate::scan::scan_block_filtered_with_scan_cfg(
             &blocks[bi],
             bi as u32,
             plan,
-            cfg,
+            scan,
             &mut shortlist,
             filter,
             None,
@@ -636,16 +655,16 @@ pub fn scan_ivf_blocks_with_clusters_filtered(
     let partials: Vec<Shortlist> = tail
         .par_chunks(chunk)
         .map(|chunk_idxs| {
-            let mut local = Shortlist::with_floor(cfg.shortlist_cand, floor_tau);
+            let mut local = Shortlist::with_floor(scan.shortlist_cand, floor_tau);
             for (i, &bi) in chunk_idxs.iter().enumerate() {
                 if let Some(&next) = chunk_idxs.get(i + 1) {
                     crate::scan::prefetch_block(&blocks[next]);
                 }
-                crate::scan::scan_block_filtered(
+                crate::scan::scan_block_filtered_with_scan_cfg(
                     &blocks[bi],
                     bi as u32,
                     plan,
-                    cfg,
+                    scan,
                     &mut local,
                     filter,
                     None,

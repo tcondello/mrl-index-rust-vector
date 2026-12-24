@@ -775,7 +775,9 @@ fn run_clean_bench_cell(cli: &Cli, mode_str: &str, threads: usize) -> Result<Vec
             let (clusters, _) = ivf.select_clusters_timed(&q_buf, 64.min(ivf.nlist));
             let hits = scan_ivf_blocks_with_clusters(&blocks, &plan, &cfg, &ivf, &clusters);
             let ids = ivf.remap_hits(&hits);
-            let _ = stage2.rerank_top_k(&q_buf, &ids, cfg.stage2_top_k);
+            let _ = stage2
+                .rerank_top_k(&q_buf, &ids, cfg.stage2_top_k)
+                .expect("stage2 warmup rerank");
         }
     }
     let query_rss_mib = (rss_gb() * 1024.0 - rss_before_mib).max(0.0);
@@ -803,7 +805,9 @@ fn run_clean_bench_cell(cli: &Cli, mode_str: &str, threads: usize) -> Result<Vec
             let (clusters, _) = ivf.select_clusters_timed(&q_buf, np);
             let hits = scan_ivf_blocks_with_clusters(&blocks, &plan, &cfg, &ivf, &clusters);
             let ids = ivf.remap_hits(&hits);
-            let top = stage2.rerank_top_k(&q_buf, &ids, cfg.stage2_top_k);
+            let top = stage2
+                .rerank_top_k(&q_buf, &ids, cfg.stage2_top_k)
+                .expect("stage2 rerank");
             times_ms.push(t_all.elapsed().as_secs_f64() * 1000.0);
 
             let pred: Vec<usize> = top.into_iter().map(|(id, _)| id).collect();

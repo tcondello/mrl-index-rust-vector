@@ -1597,8 +1597,8 @@ impl Stage2Backend {
 
     fn rerank_top_k(&self, q: &[f32], ids: &[usize], k: usize) -> Vec<(usize, f32)> {
         match self {
-            Self::Quantized(s) => s.rerank_top_k(q, ids, k),
-            Self::RawFp16(s) => s.rerank_top_k(q, ids, k),
+            Self::Quantized(s) => s.rerank_top_k(q, ids, k).expect("stage2 rerank"),
+            Self::RawFp16(s) => s.rerank_top_k(q, ids, k).expect("stage2 fp16 rerank"),
         }
     }
 

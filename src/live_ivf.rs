@@ -4,6 +4,7 @@
 //! with optional Stage-2 rerank. `compact_delta` assigns buffered vectors via
 //! [`crate::ivf::assign_centroids_auto_batch`] and appends them into cluster slabs.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -19,8 +20,62 @@ use crate::ivf::{
 use crate::pipeline::QueryPipeline;
 use crate::quantize::encode_block_with_fit;
 use crate::rotation::OrthogonalRotation;
-use crate::scan::{scan_blocks_into_filtered, BlockFilter, ScoredHit, Shortlist};
+use crate::scan::{BlockFilter, ScoredHit, Shortlist};
 use crate::stage2::{Stage2Bits, Stage2Store};
+
+/// Reusable per-thread scratch buffers for [`LiveIvfIndex`] queries.
+///
+/// Acquired via [`QueryScratchGuard`] which takes ownership out of the `RefCell`
+/// and restores it on drop, making it both panic-safe and re-entrancy-safe.
+#[derive(Default)]
+struct QueryScratch {
+    q_rot: Vec<f32>,
+    candidates: Vec<(usize, f32, f32)>,
+    in_range: Vec<(usize, f32)>,
+    pending_new: Vec<(usize, f32)>,
+    seen_clusters: Vec<bool>,
+}
+
+thread_local! {
+    static LIVE_QUERY_SCRATCH: RefCell<Option<QueryScratch>> = const { RefCell::new(None) };
+}
+
+struct QueryScratchGuard {
+    scratch: Option<QueryScratch>,
+}
+
+impl QueryScratchGuard {
+    #[inline]
+    fn acquire() -> Self {
+        let scratch = LIVE_QUERY_SCRATCH
+            .try_with(|cell| cell.borrow_mut().take())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut QueryScratch {
+        self.scratch.as_mut().unwrap()
+    }
+}
+
+impl Drop for QueryScratchGuard {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take() {
+            let _ = LIVE_QUERY_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if slot.is_none() {
+                        *slot = Some(scratch);
+                    }
+                }
+            });
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum LiveIvfError {
@@ -522,12 +577,13 @@ impl LiveIvfIndex {
         row_predicate: Option<&dyn Fn(usize) -> bool>,
         collect_diag: bool,
     ) -> Result<InternalQueryOutput, LiveIvfError> {
+        let mut scratch_guard = QueryScratchGuard::acquire();
+        let scratch = scratch_guard.get_mut();
         let t_rot = if collect_diag && !already_rotated {
             Some(Instant::now())
         } else {
             None
         };
-        let q_rot_buf;
         let query: &[f32] = if already_rotated {
             if query.len() != self.dims {
                 return Err(LiveIvfError::Msg(format!(
@@ -538,18 +594,19 @@ impl LiveIvfIndex {
             }
             query
         } else {
-            q_rot_buf = self.rotation.rotate_query(query);
-            &q_rot_buf
+            scratch.q_rot.resize(self.rotation.rows(), 0.0);
+            self.rotation.rotate_query_into(query, &mut scratch.q_rot);
+            &scratch.q_rot
         };
         let rotate_us = t_rot
             .map(|t| t.elapsed().as_secs_f64() * 1e6)
             .unwrap_or(0.0);
-        let mut cfg = self.config.clone();
-        cfg.shortlist_cand = shortlist_cand;
+        let mut scan_cfg = self.config.scan_config();
+        scan_cfg.shortlist_cand = shortlist_cand;
         if filter.time_lo.is_some() || filter.time_hi.is_some() {
-            cfg.temporal_filter_enable = true;
+            scan_cfg.temporal_filter_enable = true;
         }
-        let pipe = QueryPipeline::with_eden(&cfg, &self.eden);
+        let pipe = QueryPipeline::with_eden(&self.config, &self.eden);
         let plan = pipe.build_plan(query);
 
         // Scan timer matches retrieval-bench: excludes plan build, includes centroid select.
@@ -561,17 +618,21 @@ impl LiveIvfIndex {
             (Vec::new(), 0.0)
         };
         // (corpus_id, scan_score, prefix_ip)
-        let candidates: Vec<(usize, f32, f32)> = if let Some(pred) = row_predicate {
+        scratch.candidates.clear();
+        if let Some(pred) = row_predicate {
             let mut shortlist = Shortlist::new(shortlist_cand);
-            let mut per_blk_cfg = cfg.clone();
-            per_blk_cfg.shortlist_cand = VECTORS_PER_BLOCK;
+            let mut per_blk_scan = scan_cfg;
+            per_blk_scan.shortlist_cand = VECTORS_PER_BLOCK;
             if !probed_clusters.is_empty() {
-                let mut seen_clusters = vec![false; self.ivf.cluster_ranges.len()];
+                scratch.seen_clusters.clear();
+                scratch
+                    .seen_clusters
+                    .resize(self.ivf.cluster_ranges.len(), false);
                 for &c in &probed_clusters {
-                    if c >= seen_clusters.len() || seen_clusters[c] {
+                    if c >= scratch.seen_clusters.len() || scratch.seen_clusters[c] {
                         continue;
                     }
-                    seen_clusters[c] = true;
+                    scratch.seen_clusters[c] = true;
                     let (lo, hi) = self.ivf.cluster_ranges[c];
                     if lo >= hi {
                         continue;
@@ -584,11 +645,11 @@ impl LiveIvfIndex {
                         }
                         let mut blk_sl =
                             Shortlist::with_floor(VECTORS_PER_BLOCK, shortlist.threshold());
-                        crate::scan::scan_block_filtered(
+                        crate::scan::scan_block_filtered_with_scan_cfg(
                             &self.blocks[bi],
                             bi as u32,
                             &plan,
-                            &per_blk_cfg,
+                            per_blk_scan,
                             &mut blk_sl,
                             filter,
                             None,
@@ -617,11 +678,11 @@ impl LiveIvfIndex {
                     }
                     let mut blk_sl =
                         Shortlist::with_floor(VECTORS_PER_BLOCK, shortlist.threshold());
-                    crate::scan::scan_block_filtered(
+                    crate::scan::scan_block_filtered_with_scan_cfg(
                         blk,
                         bi as u32,
                         &plan,
-                        &per_blk_cfg,
+                        per_blk_scan,
                         &mut blk_sl,
                         filter,
                         None,
@@ -654,11 +715,11 @@ impl LiveIvfIndex {
                 if let Some(open_blk) = self.delta.encode_open_block_opt() {
                     let mut open_sl =
                         Shortlist::with_floor(VECTORS_PER_BLOCK, shortlist.threshold());
-                    crate::scan::scan_block_filtered(
+                    crate::scan::scan_block_filtered_with_scan_cfg(
                         &open_blk,
                         0,
                         &plan,
-                        &per_blk_cfg,
+                        per_blk_scan,
                         &mut open_sl,
                         filter,
                         None,
@@ -693,7 +754,7 @@ impl LiveIvfIndex {
             let slot_ids = self.delta.slot_ids();
             let open_ids = self.delta.open_ids();
             let scanned = shortlist.into_sorted();
-            let mut out = Vec::with_capacity(scanned.len());
+            scratch.candidates.reserve(scanned.len());
             for h in &scanned {
                 if h.id.block >= delta_base {
                     let local = (h.id.block - delta_base) as usize;
@@ -705,50 +766,46 @@ impl LiveIvfIndex {
                     };
                     if let Some(id) = id_opt {
                         if id != u64::MAX {
-                            out.push((id as usize, h.score, h.prefix_ip));
+                            scratch.candidates.push((id as usize, h.score, h.prefix_ip));
                         }
                     }
                 } else {
                     let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
                     if let Some(&r) = self.ivf.row_perm.get(packed) {
                         if r != u32::MAX {
-                            out.push((r as usize, h.score, h.prefix_ip));
+                            scratch.candidates.push((r as usize, h.score, h.prefix_ip));
                         }
                     }
                 }
             }
-            out
         } else if self.delta.is_empty() {
             // Fast path: identical to retrieval-bench IVF scan (no shortlist merge).
             if !probed_clusters.is_empty() {
-                let hits = scan_ivf_blocks_with_clusters_filtered(
+                let hits = crate::ivf::scan_ivf_blocks_with_clusters_filtered_with_scan_cfg(
                     &self.blocks,
                     &plan,
-                    &cfg,
+                    scan_cfg,
                     &self.ivf,
                     &probed_clusters,
                     filter,
                 );
-                let mut out = Vec::with_capacity(hits.len());
+                scratch.candidates.reserve(hits.len());
                 for h in &hits {
                     let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
                     if let Some(&r) = self.ivf.row_perm.get(packed) {
                         if r != u32::MAX {
-                            out.push((r as usize, h.score, h.prefix_ip));
+                            scratch.candidates.push((r as usize, h.score, h.prefix_ip));
                         }
                     }
                 }
-                out
-            } else {
-                Vec::new()
             }
         } else {
             let mut shortlist = Shortlist::new(shortlist_cand);
             if !probed_clusters.is_empty() {
-                for h in scan_ivf_blocks_with_clusters_filtered(
+                for h in crate::ivf::scan_ivf_blocks_with_clusters_filtered_with_scan_cfg(
                     &self.blocks,
                     &plan,
-                    &cfg,
+                    scan_cfg,
                     &self.ivf,
                     &probed_clusters,
                     filter,
@@ -762,7 +819,13 @@ impl LiveIvfIndex {
             let delta_base = self.blocks.len() as u32;
             if !sealed.is_empty() {
                 let mut delta_sl = Shortlist::new(shortlist_cand);
-                scan_blocks_into_filtered(sealed, &plan, &cfg, &mut delta_sl, filter);
+                crate::scan::scan_blocks_into_filtered_with_scan_cfg(
+                    sealed,
+                    &plan,
+                    scan_cfg,
+                    &mut delta_sl,
+                    filter,
+                );
                 for h in delta_sl.into_sorted() {
                     shortlist.push(ScoredHit {
                         id: crate::block::VectorId::new(delta_base + h.id.block, h.id.slot),
@@ -773,10 +836,10 @@ impl LiveIvfIndex {
             }
             if let Some(open_blk) = self.delta.encode_open_block_opt() {
                 let mut open_sl = Shortlist::new(shortlist_cand);
-                scan_blocks_into_filtered(
+                crate::scan::scan_blocks_into_filtered_with_scan_cfg(
                     std::slice::from_ref(&open_blk),
                     &plan,
-                    &cfg,
+                    scan_cfg,
                     &mut open_sl,
                     filter,
                 );
@@ -792,7 +855,7 @@ impl LiveIvfIndex {
             let slot_ids = self.delta.slot_ids();
             let open_ids = self.delta.open_ids();
             let check_row_filter = !filter.is_empty();
-            let mut out = Vec::with_capacity(scanned.len());
+            scratch.candidates.reserve(scanned.len());
             for h in &scanned {
                 if h.id.block >= delta_base {
                     let local = (h.id.block - delta_base) as usize;
@@ -811,23 +874,22 @@ impl LiveIvfIndex {
                                     }
                                 }
                             }
-                            out.push((id as usize, h.score, h.prefix_ip));
+                            scratch.candidates.push((id as usize, h.score, h.prefix_ip));
                         }
                     }
                 } else {
                     let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
                     if let Some(&r) = self.ivf.row_perm.get(packed) {
                         if r != u32::MAX {
-                            out.push((r as usize, h.score, h.prefix_ip));
+                            scratch.candidates.push((r as usize, h.score, h.prefix_ip));
                         }
                     }
                 }
             }
-            out
-        };
+        }
         let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
         let shortlist_ids = if collect_diag {
-            candidates.iter().map(|&(id, _, _)| id).collect()
+            scratch.candidates.iter().map(|&(id, _, _)| id).collect()
         } else {
             Vec::new()
         };
@@ -840,11 +902,12 @@ impl LiveIvfIndex {
                 let t1 = Instant::now();
                 let n_s2 = s2.meta().n;
                 let s2_dims = s2.meta().dims.min(query.len());
-                let mut pending_new: Vec<(usize, f32)> = Vec::new();
-                let mut in_range: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
-                for &(id, scan_sc, prefix_ip) in &candidates {
+                scratch.pending_new.clear();
+                scratch.in_range.clear();
+                scratch.in_range.reserve(scratch.candidates.len());
+                for &(id, scan_sc, prefix_ip) in &scratch.candidates {
                     if id < n_s2 {
-                        in_range.push((id, prefix_ip));
+                        scratch.in_range.push((id, prefix_ip));
                     } else {
                         let exact_sc = self
                             .delta
@@ -854,20 +917,21 @@ impl LiveIvfIndex {
                                 crate::embed::dot(&query[..d], &emb[..d])
                             })
                             .unwrap_or(scan_sc);
-                        pending_new.push((id, exact_sc));
+                        scratch.pending_new.push((id, exact_sc));
                     }
                 }
-                let mut top = s2.rerank_top_k_with_prefix(query, &in_range, eff_k);
+                let mut top = s2.rerank_top_k_with_prefix(query, &scratch.in_range, eff_k)?;
                 stage2_ms = t1.elapsed().as_secs_f64() * 1000.0;
-                if !pending_new.is_empty() {
-                    top.extend(pending_new);
+                if !scratch.pending_new.is_empty() {
+                    top.extend(scratch.pending_new.iter().copied());
                     top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     top.truncate(eff_k);
                 }
                 hits = top;
             } else if !self.delta.is_empty() {
                 let t1 = Instant::now();
-                let mut top: Vec<(usize, f32)> = candidates
+                let mut top: Vec<(usize, f32)> = scratch
+                    .candidates
                     .iter()
                     .map(|&(id, scan_sc, _)| {
                         let exact_sc = self
@@ -887,15 +951,20 @@ impl LiveIvfIndex {
                 hits = top;
             }
         }
-        if hits.is_empty() && !candidates.is_empty() {
+        if hits.is_empty() && !scratch.candidates.is_empty() {
             hits = if collect_diag {
-                candidates
-                    .into_iter()
+                scratch
+                    .candidates
+                    .iter()
                     .take(eff_k)
-                    .map(|(id, sc, _)| (id, sc))
+                    .map(|&(id, sc, _)| (id, sc))
                     .collect()
             } else {
-                candidates.into_iter().map(|(id, sc, _)| (id, sc)).collect()
+                scratch
+                    .candidates
+                    .iter()
+                    .map(|&(id, sc, _)| (id, sc))
+                    .collect()
             };
         }
 
@@ -945,11 +1014,14 @@ impl LiveIvfIndex {
                 _ => return self.query_vector(query, nprobe, shortlist_cand),
             };
 
-            let q_rot = self.rotation.rotate_query(query);
-            let query: &[f32] = &q_rot;
-            let mut cfg = self.config.clone();
-            cfg.shortlist_cand = shortlist_cand;
-            let pipe = QueryPipeline::with_eden(&cfg, &self.eden);
+            let mut scratch_guard = QueryScratchGuard::acquire();
+            let scratch = scratch_guard.get_mut();
+            scratch.q_rot.resize(self.rotation.rows(), 0.0);
+            self.rotation.rotate_query_into(query, &mut scratch.q_rot);
+            let query: &[f32] = &scratch.q_rot;
+            let mut scan_cfg = self.config.scan_config();
+            scan_cfg.shortlist_cand = shortlist_cand;
+            let pipe = QueryPipeline::with_eden(&self.config, &self.eden);
             let plan = pipe.build_plan(query);
 
             let t_scan = Instant::now();
@@ -962,12 +1034,13 @@ impl LiveIvfIndex {
             let (w1_clusters, w2_clusters) = clusters.split_at(wave1_n);
 
             // Wave 1 Stage-1 scan on closest clusters.
-            let w1_hits = crate::ivf::scan_ivf_blocks_with_clusters(
+            let w1_hits = crate::ivf::scan_ivf_blocks_with_clusters_filtered_with_scan_cfg(
                 &self.blocks,
                 &plan,
-                &cfg,
+                scan_cfg,
                 &self.ivf,
                 w1_clusters,
+                BlockFilter::default(),
             );
             let mut prefetch_pairs: Vec<(usize, f32)> = Vec::with_capacity(w1_hits.len().min(256));
             for h in w1_hits.iter().take(256) {
@@ -985,12 +1058,13 @@ impl LiveIvfIndex {
             // Wave 2 Stage-1 scan overlaps with in-flight Wave-1 NVMe I/O!
             let mut merged_hits = w1_hits;
             if !w2_clusters.is_empty() {
-                let w2_hits = crate::ivf::scan_ivf_blocks_with_clusters(
+                let w2_hits = crate::ivf::scan_ivf_blocks_with_clusters_filtered_with_scan_cfg(
                     &self.blocks,
                     &plan,
-                    &cfg,
+                    scan_cfg,
                     &self.ivf,
                     w2_clusters,
+                    BlockFilter::default(),
                 );
                 merged_hits.extend(w2_hits);
                 if merged_hits.len() > shortlist_cand {
@@ -1053,7 +1127,7 @@ impl LiveIvfIndex {
                 }
             }
             if !remaining.is_empty() {
-                scored.extend(s2.score_pairs_all(query, &remaining));
+                scored.extend(s2.score_pairs_all(query, &remaining)?);
             }
 
             let k = self.config.stage2_top_k.min(scored.len()).max(1);

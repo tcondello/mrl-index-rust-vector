@@ -816,20 +816,19 @@ impl Stage2Store {
     /// Asymmetric IP: fp32 query × quantized corpus row.
     /// Accepts `query.len() >= self.meta.dims` (auto-slices `&query[..self.meta.dims]`).
     #[inline]
-    pub fn score_one(&self, query: &[f32], row: usize) -> f32 {
+    pub fn score_one(&self, query: &[f32], row: usize) -> std::io::Result<f32> {
         debug_assert!(query.len() >= self.meta.dims);
         debug_assert!(row < self.meta.n);
         match &self.backing {
             Stage2Backing::Mmap(mmap) => {
                 let start = self.meta.data_offset + row * self.meta.bytes_per_vec;
-                self.score_bytes(query, &mmap[start..start + self.meta.bytes_per_vec], 0.0)
+                Ok(self.score_bytes(query, &mmap[start..start + self.meta.bytes_per_vec], 0.0))
             }
             Stage2Backing::File(file) => {
                 use std::os::unix::fs::FileExt;
                 let mut buf = vec![0u8; self.meta.bytes_per_vec];
-                file.read_exact_at(&mut buf, self.row_offset(row))
-                    .expect("stage2 pread");
-                self.score_bytes(query, &buf, 0.0)
+                file.read_exact_at(&mut buf, self.row_offset(row))?;
+                Ok(self.score_bytes(query, &buf, 0.0))
             }
         }
     }
@@ -886,7 +885,12 @@ impl Stage2Store {
     ///
     /// For residual quant modes use [`Self::rerank_top_k_with_prefix`] so
     /// Stage-1 prefix IP is included in the score.
-    pub fn rerank_top_k(&self, query: &[f32], ids: &[usize], k: usize) -> Vec<(usize, f32)> {
+    pub fn rerank_top_k(
+        &self,
+        query: &[f32],
+        ids: &[usize],
+        k: usize,
+    ) -> std::io::Result<Vec<(usize, f32)>> {
         let pairs: Vec<(usize, f32)> = ids.iter().copied().map(|id| (id, 0.0)).collect();
         self.rerank_top_k_with_prefix(query, &pairs, k)
     }
@@ -897,7 +901,7 @@ impl Stage2Store {
         query: &[f32],
         pairs: &[(usize, f32)],
         k: usize,
-    ) -> Vec<(usize, f32)> {
+    ) -> std::io::Result<Vec<(usize, f32)>> {
         debug_assert!(query.len() >= self.meta.dims);
         let k = k.min(pairs.len()).max(1);
         let q_full = &query[..self.meta.dims];
@@ -913,7 +917,7 @@ impl Stage2Store {
         let mode = self.meta.quant_mode;
         let bits = self.meta.bits;
 
-        let scored = match &self.backing {
+        let mut scored = match &self.backing {
             Stage2Backing::Mmap(mmap) => {
                 score_mmap_monomorphic(mmap, pairs, n, data_offset, bpv, q_eff, qsum, mode, bits)
             }
@@ -923,26 +927,24 @@ impl Stage2Store {
                 order.sort_unstable_by_key(|&(id, _)| id);
                 #[cfg(target_os = "linux")]
                 if self.io_mode == Stage2IoMode::IoUring {
-                    if let Ok(scored) = self.score_sorted_iouring(file, query, &order, bpv) {
-                        let mut scored = scored;
+                    if let Ok(mut scored) = self.score_sorted_iouring(file, query, &order, bpv) {
                         if scored.len() > k {
                             scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
                             scored.truncate(k);
                         }
                         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-                        return scored;
+                        return Ok(scored);
                     }
                 }
-                score_pread_monomorphic(file, &order, data_offset, bpv, q_eff, qsum, mode, bits)
+                score_pread_monomorphic(file, &order, data_offset, bpv, q_eff, qsum, mode, bits)?
             }
         };
-        let mut scored = scored;
         if scored.len() > k {
             scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
             scored.truncate(k);
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored
+        Ok(scored)
     }
 
     /// Score a pre-sorted slice of `(id, prefix_ip)` using batched `io_uring` reads on Linux.
@@ -1136,9 +1138,13 @@ impl Stage2Store {
     }
 
     /// Score arbitrary pairs (without truncating to `k`) using the active Stage-2 backend.
-    pub fn score_pairs_all(&self, query: &[f32], pairs: &[(usize, f32)]) -> Vec<(usize, f32)> {
+    pub fn score_pairs_all(
+        &self,
+        query: &[f32],
+        pairs: &[(usize, f32)],
+    ) -> std::io::Result<Vec<(usize, f32)>> {
         if pairs.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.rerank_top_k_with_prefix(query, pairs, pairs.len())
     }
@@ -1609,6 +1615,118 @@ fn score_mmap_monomorphic(
     }
 }
 
+/// Maximum skipped-row gap between consecutive sorted candidate IDs that will be
+/// coalesced into a single `read_exact_at` syscall.
+const COALESCE_MAX_GAP_ROWS: usize = 2;
+/// Maximum byte span for a single coalesced `read_exact_at` syscall (64 KiB).
+const COALESCE_MAX_SPAN_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+struct ReadSpan {
+    start_row: usize,
+    byte_len: usize,
+    start_idx: usize,
+    end_idx: usize,
+}
+
+/// Coalesce a sorted slice of `(row_id, prefix_ip)` pairs into contiguous `ReadSpan`s.
+fn coalesce_sorted_spans(order: &[(usize, f32)], bpv: usize) -> Vec<ReadSpan> {
+    if order.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::with_capacity(order.len());
+    let mut start_idx = 0usize;
+    let mut start_row = order[0].0;
+    let mut prev_row = start_row;
+
+    for (i, &(row, _)) in order.iter().enumerate().skip(1) {
+        let gap = row.saturating_sub(prev_row);
+        let new_rows = row - start_row + 1;
+        let new_bytes = new_rows.saturating_mul(bpv);
+        if gap <= COALESCE_MAX_GAP_ROWS + 1 && new_bytes <= COALESCE_MAX_SPAN_BYTES {
+            prev_row = row;
+        } else {
+            spans.push(ReadSpan {
+                start_row,
+                byte_len: (prev_row - start_row + 1) * bpv,
+                start_idx,
+                end_idx: i,
+            });
+            start_idx = i;
+            start_row = row;
+            prev_row = row;
+        }
+    }
+    spans.push(ReadSpan {
+        start_row,
+        byte_len: (prev_row - start_row + 1) * bpv,
+        start_idx,
+        end_idx: order.len(),
+    });
+    spans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_pread_spans<F>(
+    file: &File,
+    order: &[(usize, f32)],
+    spans: &[ReadSpan],
+    data_offset: usize,
+    bpv: usize,
+    score_row: F,
+) -> std::io::Result<Vec<(usize, f32)>>
+where
+    F: Fn(&[u8], f32) -> f32 + Sync,
+{
+    use std::os::unix::fs::FileExt;
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 1T sequential fast path (or single coalesced span): avoid Rayon dispatch overhead.
+    if rayon::current_num_threads() <= 1 || spans.len() <= 1 {
+        let mut buf = Vec::new();
+        let mut out = Vec::with_capacity(order.len());
+        for span in spans {
+            if buf.len() < span.byte_len {
+                buf.resize(span.byte_len, 0u8);
+            }
+            let off = (data_offset + span.start_row * bpv) as u64;
+            file.read_exact_at(&mut buf[..span.byte_len], off)?;
+            for &(id, prefix_ip) in &order[span.start_idx..span.end_idx] {
+                let rel = (id - span.start_row) * bpv;
+                out.push((id, score_row(&buf[rel..rel + bpv], prefix_ip)));
+            }
+        }
+        return Ok(out);
+    }
+
+    let chunks: Vec<Vec<(usize, f32)>> = spans
+        .par_iter()
+        .try_fold(
+            || (Vec::<u8>::new(), Vec::<(usize, f32)>::new()),
+            |(mut buf, mut local), span| -> std::io::Result<_> {
+                if buf.len() < span.byte_len {
+                    buf.resize(span.byte_len, 0u8);
+                }
+                let off = (data_offset + span.start_row * bpv) as u64;
+                file.read_exact_at(&mut buf[..span.byte_len], off)?;
+                for &(id, prefix_ip) in &order[span.start_idx..span.end_idx] {
+                    let rel = (id - span.start_row) * bpv;
+                    local.push((id, score_row(&buf[rel..rel + bpv], prefix_ip)));
+                }
+                Ok((buf, local))
+            },
+        )
+        .map(|res| res.map(|(_, local)| local))
+        .collect::<std::io::Result<Vec<_>>>()?;
+
+    let mut out = Vec::with_capacity(order.len());
+    for mut chunk in chunks {
+        out.append(&mut chunk);
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_pread_monomorphic(
     file: &File,
@@ -1619,113 +1737,51 @@ fn score_pread_monomorphic(
     qsum: f32,
     mode: Stage2QuantMode,
     bits: Stage2Bits,
-) -> Vec<(usize, f32)> {
-    use std::os::unix::fs::FileExt;
+) -> std::io::Result<Vec<(usize, f32)>> {
+    let spans = coalesce_sorted_spans(order, bpv);
     match (mode, bits) {
-        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit8) => order
-            .par_iter()
-            .map_init(
-                || vec![0u8; bpv],
-                |buf, &(id, _)| {
-                    file.read_exact_at(buf, (data_offset + id * bpv) as u64)
-                        .expect("stage2 parallel pread");
-                    let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
-                    let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
-                    (
-                        id,
-                        score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum),
-                    )
-                },
-            )
-            .collect(),
+        (Stage2QuantMode::Full4Bit, Stage2Bits::Bit8) => {
+            score_pread_spans(file, order, &spans, data_offset, bpv, |buf, _| {
+                let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
+                score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum)
+            })
+        }
         (Stage2QuantMode::Full4Bit, Stage2Bits::Bit4) => {
             let half = Stage2Bits::Bit4.half_levels();
-            order
-                .par_iter()
-                .map_init(
-                    || vec![0u8; bpv],
-                    |buf, &(id, _)| {
-                        file.read_exact_at(buf, (data_offset + id * bpv) as u64)
-                            .expect("stage2 parallel pread");
-                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
-                        (
-                            id,
-                            score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum),
-                        )
-                    },
-                )
-                .collect()
+            score_pread_spans(file, order, &spans, data_offset, bpv, |buf, _| {
+                let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum)
+            })
         }
         (Stage2QuantMode::Full4Bit, Stage2Bits::Bit2) => {
             let half = Stage2Bits::Bit2.half_levels();
-            order
-                .par_iter()
-                .map_init(
-                    || vec![0u8; bpv],
-                    |buf, &(id, _)| {
-                        file.read_exact_at(buf, (data_offset + id * bpv) as u64)
-                            .expect("stage2 parallel pread");
-                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
-                        (
-                            id,
-                            score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum),
-                        )
-                    },
-                )
-                .collect()
+            score_pread_spans(file, order, &spans, data_offset, bpv, |buf, _| {
+                let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum)
+            })
         }
         (Stage2QuantMode::Residual4Bit, Stage2Bits::Bit8)
-        | (Stage2QuantMode::Residual2Bit, Stage2Bits::Bit8) => order
-            .par_iter()
-            .map_init(
-                || vec![0u8; bpv],
-                |buf, &(id, prefix_ip)| {
-                    file.read_exact_at(buf, (data_offset + id * bpv) as u64)
-                        .expect("stage2 parallel pread");
-                    let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
-                    let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
-                    (
-                        id,
-                        prefix_ip + score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum),
-                    )
-                },
-            )
-            .collect(),
+        | (Stage2QuantMode::Residual2Bit, Stage2Bits::Bit8) => {
+            score_pread_spans(file, order, &spans, data_offset, bpv, |buf, prefix_ip| {
+                let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
+                prefix_ip + score_bit8_with_qsum(q_eff, &buf[4..], min_val, scale, qsum)
+            })
+        }
         (Stage2QuantMode::Residual4Bit, _) => {
             let half = Stage2Bits::Bit4.half_levels();
-            order
-                .par_iter()
-                .map_init(
-                    || vec![0u8; bpv],
-                    |buf, &(id, prefix_ip)| {
-                        file.read_exact_at(buf, (data_offset + id * bpv) as u64)
-                            .expect("stage2 parallel pread");
-                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
-                        (
-                            id,
-                            prefix_ip + score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum),
-                        )
-                    },
-                )
-                .collect()
+            score_pread_spans(file, order, &spans, data_offset, bpv, |buf, prefix_ip| {
+                let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                prefix_ip + score_bit4_with_qsum(q_eff, &buf[2..], scale, half, qsum)
+            })
         }
         (Stage2QuantMode::Residual2Bit, _) => {
             let half = Stage2Bits::Bit2.half_levels();
-            order
-                .par_iter()
-                .map_init(
-                    || vec![0u8; bpv],
-                    |buf, &(id, prefix_ip)| {
-                        file.read_exact_at(buf, (data_offset + id * bpv) as u64)
-                            .expect("stage2 parallel pread");
-                        let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
-                        (
-                            id,
-                            prefix_ip + score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum),
-                        )
-                    },
-                )
-                .collect()
+            score_pread_spans(file, order, &spans, data_offset, bpv, |buf, prefix_ip| {
+                let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
+                prefix_ip + score_bit2_with_qsum(q_eff, &buf[2..], scale, half, qsum)
+            })
         }
     }
 }
@@ -1798,6 +1854,13 @@ unsafe fn dot_f32_u8_avx2(query: &[f32], codes: &[u8]) -> f32 {
     acc
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn avx2_fma_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+}
+
 #[inline]
 fn score_bit8_with_qsum(query: &[f32], codes: &[u8], min_val: f32, scale: f32, qsum: f32) -> f32 {
     debug_assert!(codes.len() >= query.len());
@@ -1808,8 +1871,8 @@ fn score_bit8_with_qsum(query: &[f32], codes: &[u8], min_val: f32, scale: f32, q
         return min_val * qsum + scale * acc;
     }
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        // SAFETY: runtime-detected AVX2 + FMA.
+    if avx2_fma_available() {
+        // SAFETY: runtime-detected AVX2 + FMA cached via `OnceLock`.
         let acc = unsafe { dot_f32_u8_avx2(query, codes) };
         return min_val * qsum + scale * acc;
     }
@@ -1926,7 +1989,12 @@ impl Stage2Fp16Store {
     }
 
     /// Score `ids` via sorted-ID parallel `pread` against raw `f16` rows and return top-`k`.
-    pub fn rerank_top_k(&self, query: &[f32], ids: &[usize], k: usize) -> Vec<(usize, f32)> {
+    pub fn rerank_top_k(
+        &self,
+        query: &[f32],
+        ids: &[usize],
+        k: usize,
+    ) -> std::io::Result<Vec<(usize, f32)>> {
         use std::os::unix::fs::FileExt;
         let k = k.min(ids.len()).max(1);
         let bpv = self.bytes_per_vec;
@@ -1934,29 +2002,42 @@ impl Stage2Fp16Store {
         let n = self.n;
         let mut order: Vec<usize> = ids.iter().copied().filter(|&id| id < n).collect();
         order.sort_unstable();
-        let mut scored: Vec<(usize, f32)> = order
-            .par_iter()
-            .map_init(
-                || vec![0u8; bpv],
-                |buf, &id| {
-                    self.file
-                        .read_exact_at(buf, id as u64 * bpv as u64)
-                        .expect("stage2 fp16 parallel pread");
-                    let mut dot = 0.0f32;
-                    for d in 0..dims {
-                        let bits = u16::from_le_bytes([buf[d * 2], buf[d * 2 + 1]]);
-                        dot += query[d] * f16::from_bits(bits).to_f32();
-                    }
-                    (id, dot)
-                },
-            )
-            .collect();
+        let mut scored: Vec<(usize, f32)> = if rayon::current_num_threads() <= 1 {
+            let mut buf = vec![0u8; bpv];
+            let mut out = Vec::with_capacity(order.len());
+            for id in order {
+                self.file.read_exact_at(&mut buf, id as u64 * bpv as u64)?;
+                let mut dot = 0.0f32;
+                for d in 0..dims {
+                    let bits = u16::from_le_bytes([buf[d * 2], buf[d * 2 + 1]]);
+                    dot += query[d] * f16::from_bits(bits).to_f32();
+                }
+                out.push((id, dot));
+            }
+            out
+        } else {
+            order
+                .par_iter()
+                .map_init(
+                    || vec![0u8; bpv],
+                    |buf, &id| -> std::io::Result<(usize, f32)> {
+                        self.file.read_exact_at(buf, id as u64 * bpv as u64)?;
+                        let mut dot = 0.0f32;
+                        for d in 0..dims {
+                            let bits = u16::from_le_bytes([buf[d * 2], buf[d * 2 + 1]]);
+                            dot += query[d] * f16::from_bits(bits).to_f32();
+                        }
+                        Ok((id, dot))
+                    },
+                )
+                .collect::<std::io::Result<Vec<_>>>()?
+        };
         if scored.len() > k {
             scored.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
             scored.truncate(k);
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored
+        Ok(scored)
     }
 }
 
@@ -1998,7 +2079,9 @@ mod tests {
         )
         .unwrap();
         let q = unit_vec(3);
-        let top = store.rerank_top_k(&q, &(0..8).collect::<Vec<_>>(), 1);
+        let top = store
+            .rerank_top_k(&q, &(0..8).collect::<Vec<_>>(), 1)
+            .unwrap();
         assert_eq!(top[0].0, 3);
         assert!(top[0].1 > 0.5, "score={}", top[0].1);
     }
@@ -2043,7 +2126,7 @@ mod tests {
             assert_eq!(store.io_mode(), mode);
             assert_eq!(store.meta().bits, Stage2Bits::Bit8);
             assert_eq!(store.bytes_per_vec(), 772);
-            let top = store.rerank_top_k(q, &ids, 16);
+            let top = store.rerank_top_k(q, &ids, 16).unwrap();
             assert_eq!(top[0].0, 19, "self-match must rank #1 under {mode:?}");
             let exact_self: f32 = q.iter().map(|x| x * x).sum();
             assert!(
@@ -2104,7 +2187,7 @@ mod tests {
         assert_eq!(store.bytes_per_vec(), 516);
         let ids: Vec<usize> = (0..32).collect();
         // Pass full 768-d query; Stage2Store auto-slices &query[..512]
-        let top = store.rerank_top_k(&rows[11], &ids, 5);
+        let top = store.rerank_top_k(&rows[11], &ids, 5).unwrap();
         assert_eq!(top[0].0, 11);
 
         // Out-of-range stage2_dims must be rejected
@@ -2152,7 +2235,7 @@ mod tests {
         assert_eq!(store.n(), 16);
         assert_eq!(store.bytes_per_vec(), 1536);
         let ids: Vec<usize> = (0..16).collect();
-        let top = store.rerank_top_k(&rows[7], &ids, 5);
+        let top = store.rerank_top_k(&rows[7], &ids, 5).unwrap();
         assert_eq!(top[0].0, 7);
     }
 
@@ -2200,7 +2283,7 @@ mod tests {
         for mode in modes {
             let store = Stage2Store::open_with_mode(&path, mode, 0).unwrap();
             assert_eq!(store.io_mode(), mode);
-            let top = store.rerank_top_k(&q, &ids, 16);
+            let top = store.rerank_top_k(&q, &ids, 16).unwrap();
             if let Some(ref base) = baselines {
                 assert_eq!(top.len(), base.len());
                 for (a, b) in top.iter().zip(base.iter()) {
@@ -2269,7 +2352,7 @@ mod tests {
             for io in io_modes {
                 let store = Stage2Store::open_with_mode(&path, io, 0).unwrap();
                 assert_eq!(store.meta().quant_mode, mode_q);
-                let top = store.rerank_top_k_with_prefix(&q, &pairs, 16);
+                let top = store.rerank_top_k_with_prefix(&q, &pairs, 16).unwrap();
                 if let Some(ref base) = baselines {
                     assert_eq!(top.len(), base.len());
                     for (a, b) in top.iter().zip(base.iter()) {
@@ -2321,7 +2404,9 @@ mod tests {
 
         // Every newly appended row must score ~1.0 against itself (no offset shift).
         for idx in 16..20 {
-            let top = store.rerank_top_k(&rows[idx], &(0..20).collect::<Vec<_>>(), 1);
+            let top = store
+                .rerank_top_k(&rows[idx], &(0..20).collect::<Vec<_>>(), 1)
+                .unwrap();
             assert_eq!(top[0].0, idx, "row {idx} misaligned after append");
             assert!(
                 (top[0].1 - 1.0).abs() < 0.03,
@@ -2401,8 +2486,8 @@ mod tests {
             Stage2Store::open_with_mode(&path_builder, Stage2IoMode::ParallelPread, 0).unwrap();
         let ids: Vec<usize> = (0..n).collect();
         let q = &rows[7];
-        let r_mmap = s_mmap.rerank_top_k(q, &ids, 10);
-        let r_pread = s_pread.rerank_top_k(q, &ids, 10);
+        let r_mmap = s_mmap.rerank_top_k(q, &ids, 10).unwrap();
+        let r_pread = s_pread.rerank_top_k(q, &ids, 10).unwrap();
         assert_eq!(r_mmap[0].0, 7);
         assert!((r_mmap[0].1 - 1.0).abs() < 0.02);
         assert_eq!(r_mmap.len(), r_pread.len());
@@ -2422,7 +2507,9 @@ mod tests {
             std::fs::metadata(&path_builder).unwrap().len(),
             STAGE2_V3_HEADER_BYTES as u64 + ((n + 8) * 512) as u64
         );
-        let top_new = s_mut.rerank_top_k(&rows[n + 5], &(0..n + 8).collect::<Vec<_>>(), 1);
+        let top_new = s_mut
+            .rerank_top_k(&rows[n + 5], &(0..n + 8).collect::<Vec<_>>(), 1)
+            .unwrap();
         assert_eq!(top_new[0].0, n + 5);
         assert!((top_new[0].1 - 1.0).abs() < 0.02);
     }
