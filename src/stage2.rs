@@ -1277,8 +1277,23 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
             format!("unsupported stage2 version {version}"),
         ));
     }
-    let n = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
+    let n_u64 = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let n = usize::try_from(n_u64).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("stage2 n {n_u64} exceeds usize"),
+        )
+    })?;
     let dims = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+    if dims == 0 || dims > crate::rotation::MAX_ROTATION_DIMS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "stage2 dims {dims} out of allowed bounds [1, {}]",
+                crate::rotation::MAX_ROTATION_DIMS
+            ),
+        ));
+    }
     let bits_u = u32::from_le_bytes(header[20..24].try_into().unwrap()) as u8;
     let bits = Stage2Bits::from_u8(bits_u).ok_or_else(|| {
         std::io::Error::new(
@@ -1304,6 +1319,12 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
     } else {
         dims
     };
+    if stage2_dims == 0 || stage2_dims > dims {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("stage2 stage2_dims {stage2_dims} out of bounds [1, {dims}]"),
+        ));
+    }
     let raw_expected_bpv = quant_mode.bytes_per_vec(dims, bits);
     let (data_offset, expected_bpv) = if version == STAGE2_VERSION_V3 {
         let off = u32::from_le_bytes(header[36..40].try_into().unwrap()) as usize;
@@ -1325,7 +1346,13 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
             ),
         ));
     }
-    let expected = data_offset as u64 + n as u64 * bytes_per_vec as u64;
+    let expected = (data_offset as u64)
+        .checked_add(n_u64.checked_mul(bytes_per_vec as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "stage2 byte size overflow")
+        })?)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "stage2 file size overflow")
+        })?;
     if file_bytes < expected {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

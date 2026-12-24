@@ -133,6 +133,11 @@ pub struct IvfIndex {
     pub next_id: u64,
 }
 
+/// Maximum supported embedding dimensionality for untrusted index loading (`16,384`).
+pub const MAX_EMBED_DIMS: usize = 16_384;
+/// Maximum supported IVF `nlist` for untrusted index loading (`1,048,576`).
+pub const MAX_IVF_NLIST: usize = 1_048_576;
+
 impl IvfIndex {
     /// Empty (0-centroid) routing table for flat delta-only bootstrap indexes.
     pub fn empty(cluster_dims: usize) -> Self {
@@ -151,24 +156,123 @@ impl IvfIndex {
         }
     }
 
-    /// Rebuild `centroids_mrl` from the leading 64 dims of `centroids` if missing.
-    pub fn ensure_mrl_prefix(&mut self) {
+    /// Validate internal invariants of `ivf.json` against `n_blocks` from `blocks.bin`
+    /// before allocating `centroids_mrl` or indexing into `blocks` / `row_perm`.
+    pub fn validate_against_blocks(&self, n_blocks: usize) -> std::io::Result<()> {
+        let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+        if self.nlist > MAX_IVF_NLIST {
+            return Err(bad(format!(
+                "ivf nlist {} exceeds maximum allowed {}",
+                self.nlist, MAX_IVF_NLIST
+            )));
+        }
+        if self.nlist > 0 {
+            if self.cluster_dims < MRL_CENTROID_DIMS || self.cluster_dims > MAX_EMBED_DIMS {
+                return Err(bad(format!(
+                    "ivf cluster_dims {} out of allowed bounds [{}, {}]",
+                    self.cluster_dims, MRL_CENTROID_DIMS, MAX_EMBED_DIMS
+                )));
+            }
+            let expected_centroids = self
+                .nlist
+                .checked_mul(self.cluster_dims)
+                .ok_or_else(|| bad("ivf nlist * cluster_dims overflow".into()))?;
+            if self.centroids.len() != expected_centroids {
+                return Err(bad(format!(
+                    "ivf centroids len {} != nlist ({}) * cluster_dims ({}) = {}",
+                    self.centroids.len(),
+                    self.nlist,
+                    self.cluster_dims,
+                    expected_centroids
+                )));
+            }
+            if !self.centroids_mrl.is_empty() {
+                let expected_mrl = self
+                    .nlist
+                    .checked_mul(MRL_CENTROID_DIMS)
+                    .ok_or_else(|| bad("ivf centroids_mrl size overflow".into()))?;
+                if self.centroids_mrl.len() != expected_mrl {
+                    return Err(bad(format!(
+                        "ivf centroids_mrl len {} != expected {}",
+                        self.centroids_mrl.len(),
+                        expected_mrl
+                    )));
+                }
+            }
+            if self.cluster_ranges.len() != self.nlist {
+                return Err(bad(format!(
+                    "ivf cluster_ranges len {} != nlist {}",
+                    self.cluster_ranges.len(),
+                    self.nlist
+                )));
+            }
+            for (c, &(lo, hi)) in self.cluster_ranges.iter().enumerate() {
+                if lo > hi || (hi as usize) > n_blocks {
+                    return Err(bad(format!(
+                        "ivf cluster_ranges[{c}] = ({lo}, {hi}) out of bounds for n_blocks={n_blocks}"
+                    )));
+                }
+            }
+        } else if self.cluster_dims > MAX_EMBED_DIMS {
+            return Err(bad(format!(
+                "ivf cluster_dims {} exceeds maximum allowed {}",
+                self.cluster_dims, MAX_EMBED_DIMS
+            )));
+        }
+        let expected_perm = n_blocks
+            .checked_mul(VECTORS_PER_BLOCK)
+            .ok_or_else(|| bad("ivf row_perm size overflow".into()))?;
+        if n_blocks > 0 && self.row_perm.len() != expected_perm {
+            return Err(bad(format!(
+                "ivf row_perm len {} != n_blocks ({n_blocks}) * {VECTORS_PER_BLOCK} ({expected_perm})",
+                self.row_perm.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Fallible version of [`Self::ensure_mrl_prefix`] for untrusted index loading.
+    pub fn try_ensure_mrl_prefix(&mut self) -> std::io::Result<()> {
         if self.nlist == 0 {
             self.centroids_mrl.clear();
-            return;
+            return Ok(());
         }
-        if self.centroids_mrl.len() == self.nlist * MRL_CENTROID_DIMS
-            && self.cluster_dims >= MRL_CENTROID_DIMS
-        {
-            return;
+        if self.cluster_dims < MRL_CENTROID_DIMS || self.cluster_dims > MAX_EMBED_DIMS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "IVF cluster_dims {} out of allowed bounds [{}, {}]",
+                    self.cluster_dims, MRL_CENTROID_DIMS, MAX_EMBED_DIMS
+                ),
+            ));
         }
-        assert!(
-            self.cluster_dims >= MRL_CENTROID_DIMS,
-            "IVF cluster_dims {} < mandatory MRL {}",
-            self.cluster_dims,
-            MRL_CENTROID_DIMS
-        );
+        let expected_centroids = self.nlist.checked_mul(self.cluster_dims).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IVF nlist * cluster_dims overflow",
+            )
+        })?;
+        if self.centroids.len() != expected_centroids {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "IVF centroids len {} != expected {}",
+                    self.centroids.len(),
+                    expected_centroids
+                ),
+            ));
+        }
+        if self.centroids_mrl.len() == self.nlist * MRL_CENTROID_DIMS {
+            return Ok(());
+        }
         self.centroids_mrl = extract_mrl_prefixes(&self.centroids, self.nlist, self.cluster_dims);
+        Ok(())
+    }
+
+    /// Rebuild `centroids_mrl` from the leading 64 dims of `centroids` if missing.
+    pub fn ensure_mrl_prefix(&mut self) {
+        self.try_ensure_mrl_prefix()
+            .expect("invalid IvfIndex dimensions in ensure_mrl_prefix");
     }
 
     /// Build / refresh o-means coarse cells when `nlist` exceeds `OMEANS_NLIST_THRESHOLD`.
@@ -1374,6 +1478,15 @@ pub fn save_ivf_index(
 
 /// Load IVF slab + routing table previously written by [`save_ivf_index`].
 pub fn load_ivf_index(dir: impl AsRef<Path>) -> std::io::Result<(Vec<PaxBlock64>, IvfIndex)> {
+    load_ivf_index_verified(dir, false)
+}
+
+/// Like [`load_ivf_index`], optionally verifying every `PaxBlock64` CRC32 checksum in parallel
+/// when `verify_crcs` is `true` (recommended when opening downloaded/untrusted indexes).
+pub fn load_ivf_index_verified(
+    dir: impl AsRef<Path>,
+    verify_crcs: bool,
+) -> std::io::Result<(Vec<PaxBlock64>, IvfIndex)> {
     let dir = dir.as_ref();
     let meta = fs::metadata(dir.join("blocks.bin"))?;
     let size = meta.len() as usize;
@@ -1395,10 +1508,23 @@ pub fn load_ivf_index(dir: impl AsRef<Path>) -> std::io::Result<(Vec<PaxBlock64>
             "legacy v1 PaxBlock64 slab detected (missing BLOCK_FLAG_V2_FASTSCAN); rebuild index for v2 FastScan",
         ));
     }
+    if verify_crcs {
+        if let Some(bad_idx) = blocks
+            .par_iter()
+            .enumerate()
+            .find_map_first(|(i, b)| (!b.verify_crc()).then_some(i))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt PaxBlock64 CRC32 at block {bad_idx}"),
+            ));
+        }
+    }
     let meta = fs::read_to_string(dir.join("ivf.json"))?;
     let mut ivf: IvfIndex = serde_json::from_str(&meta)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    ivf.ensure_mrl_prefix();
+    ivf.validate_against_blocks(blocks.len())?;
+    ivf.try_ensure_mrl_prefix()?;
     ivf.ensure_omeans(1);
     if ivf.active_per_block == 0.0 && !blocks.is_empty() {
         let active: u64 = blocks.iter().map(|b| b.active_count() as u64).sum();

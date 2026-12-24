@@ -358,6 +358,27 @@ impl FsstCodec {
     }
 }
 
+/// Default per-passage byte ceiling (`16 MiB`) guarding against crafted `u32` lengths
+/// in untrusted `passages.idx` / `passages.bin` files.
+pub const DEFAULT_MAX_PASSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reject any manifest `dict_file` that escapes the `passages/` directory (absolute paths,
+/// `..` parent traversal, Windows prefixes, or nested path separators).
+fn validate_confined_filename(name: &str) -> Result<&str, PassageError> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return Err(PassageError::Fsst(format!(
+            "untrusted manifest dict_file '{name}' must be a single filename inside passages/"
+        )));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => Err(PassageError::Fsst(format!(
+            "untrusted manifest dict_file '{name}' escapes passages/ directory"
+        ))),
+    }
+}
+
 pub struct PassageStore {
     dir: PathBuf,
     data: File,
@@ -374,6 +395,10 @@ pub struct PassageStore {
     zstd_chunk_target: Option<usize>,
     /// Tiny LRU of recently decompressed chunks: (file_offset → plain bytes).
     chunk_cache: Mutex<std::collections::HashMap<u64, Vec<u8>>>,
+    /// Per-passage allocation / decompression ceiling (defaults to [`DEFAULT_MAX_PASSAGE_BYTES`]).
+    max_passage_bytes: usize,
+    /// True when opened read-only (no `create(true)` or write handle).
+    read_only: bool,
 }
 
 /// Streaming per-passage FSST writer for multi-million-document builds where the full
@@ -555,21 +580,58 @@ impl PassageStore {
 
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, PassageError> {
         let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
         let data_path = dir.join("passages.bin");
         let idx_path = dir.join("passages.idx");
 
-        let data = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(&data_path)?;
-        let mut idx = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(&idx_path)?;
+        // If both files already exist and the directory is read-only (e.g. downloaded/mounted
+        // read-only index), fall back cleanly to read-only open without mutating the directory.
+        let (data, idx, read_only) = if data_path.is_file() && idx_path.is_file() {
+            match (
+                OpenOptions::new().append(true).read(true).open(&data_path),
+                OpenOptions::new().append(true).read(true).open(&idx_path),
+            ) {
+                (Ok(d), Ok(i)) => (d, i, false),
+                (Err(e), _) | (_, Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let d = OpenOptions::new().read(true).open(&data_path)?;
+                    let i = OpenOptions::new().read(true).open(&idx_path)?;
+                    (d, i, true)
+                }
+                (Err(e), _) | (_, Err(e)) => return Err(PassageError::Io(e)),
+            }
+        } else {
+            std::fs::create_dir_all(&dir)?;
+            let d = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(&data_path)?;
+            let i = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(&idx_path)?;
+            (d, i, false)
+        };
+        Self::finish_open(dir, data, idx, read_only)
+    }
 
+    /// Open an existing passage store strictly read-only without `create(true)` or any
+    /// filesystem mutations. Returns `Err` if `passages.bin` or `passages.idx` is missing.
+    pub fn open_readonly(dir: impl AsRef<Path>) -> Result<Self, PassageError> {
+        let dir = dir.as_ref().to_path_buf();
+        let data_path = dir.join("passages.bin");
+        let idx_path = dir.join("passages.idx");
+        let data = OpenOptions::new().read(true).open(&data_path)?;
+        let idx = OpenOptions::new().read(true).open(&idx_path)?;
+        Self::finish_open(dir, data, idx, true)
+    }
+
+    fn finish_open(
+        dir: PathBuf,
+        data: File,
+        mut idx: File,
+        read_only: bool,
+    ) -> Result<Self, PassageError> {
         let flushed_offset = data.metadata()?.len();
         let mut idx_bytes = Vec::new();
         idx.seek(SeekFrom::Start(0))?;
@@ -594,13 +656,30 @@ impl PassageStore {
             idx,
             entries,
             flushed_offset,
-            unflushed_data: Vec::with_capacity(64 * 1024),
-            unflushed_idx: Vec::with_capacity(4 * 1024),
+            unflushed_data: Vec::with_capacity(if read_only { 0 } else { 64 * 1024 }),
+            unflushed_idx: Vec::with_capacity(if read_only { 0 } else { 4 * 1024 }),
             zstd,
             fsst,
             zstd_chunk_target: chunk_target,
             chunk_cache: Mutex::new(std::collections::HashMap::new()),
+            max_passage_bytes: DEFAULT_MAX_PASSAGE_BYTES,
+            read_only,
         })
+    }
+
+    /// Override the per-passage read/decompression byte ceiling (default `16 MiB`).
+    pub fn set_max_passage_bytes(&mut self, max_bytes: usize) {
+        self.max_passage_bytes = max_bytes;
+    }
+
+    /// Current per-passage read/decompression byte ceiling.
+    pub fn max_passage_bytes(&self) -> usize {
+        self.max_passage_bytes
+    }
+
+    /// Whether this store was opened strictly read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     #[allow(clippy::type_complexity)]
@@ -622,11 +701,12 @@ impl PassageStore {
             ));
         }
         if want_fsst {
-            let table_path = dir.join(if manifest.dict_file == "zstd.dict" {
-                FSST_TABLE_FILE.to_string()
+            let safe_name = if manifest.dict_file == "zstd.dict" {
+                FSST_TABLE_FILE
             } else {
-                manifest.dict_file.clone()
-            });
+                validate_confined_filename(&manifest.dict_file)?
+            };
+            let table_path = dir.join(safe_name);
             let table_path = if table_path.exists() {
                 table_path
             } else {
@@ -636,7 +716,8 @@ impl PassageStore {
             return Ok((None, None, Some(FsstCodec::from_table_bytes(&bytes)?)));
         }
         if want_zstd {
-            let dict_path = dir.join(&manifest.dict_file);
+            let safe_name = validate_confined_filename(&manifest.dict_file)?;
+            let dict_path = dir.join(safe_name);
             let dict = std::fs::read(&dict_path)?;
             return Ok((
                 Some(ZstdCodec::from_dict_bytes(dict, manifest.zstd_level)?),
@@ -723,6 +804,12 @@ impl PassageStore {
         mut record: PassageRecord,
         tokens: &[u16],
     ) -> Result<u64, PassageError> {
+        if self.read_only {
+            return Err(PassageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot append to read-only PassageStore",
+            )));
+        }
         if self.zstd.is_some() {
             return Err(PassageError::Zstd(
                 "append_with_tokens is unsupported on Zstd-compressed passage stores; rebuild via build_zstd_texts_chunked".into(),
@@ -807,6 +894,12 @@ impl PassageStore {
         mut record: PassageRecord,
         tokens: &[u32],
     ) -> Result<u64, PassageError> {
+        if self.read_only {
+            return Err(PassageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot append to read-only PassageStore",
+            )));
+        }
         if self.zstd.is_some() {
             return Err(PassageError::Zstd(
                 "append_with_tokens_u32 is unsupported on Zstd-compressed passage stores; rebuild via build_zstd_texts_chunked".into(),
@@ -904,13 +997,31 @@ impl PassageStore {
     }
 
     #[inline]
+    fn check_passage_len(&self, len: usize, context_offset: u64) -> Result<(), PassageError> {
+        if len > self.max_passage_bytes {
+            return Err(PassageError::CorruptIndex(context_offset));
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>, PassageError> {
+        self.check_passage_len(len, offset)?;
         if offset >= self.flushed_offset {
             let local_start = (offset - self.flushed_offset) as usize;
-            let local_end = local_start + len;
+            let local_end = local_start
+                .checked_add(len)
+                .ok_or(PassageError::CorruptIndex(offset))?;
             if local_end <= self.unflushed_data.len() {
                 return Ok(self.unflushed_data[local_start..local_end].to_vec());
             }
+            return Err(PassageError::CorruptIndex(offset));
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(PassageError::CorruptIndex(offset))?;
+        if end > self.flushed_offset {
+            return Err(PassageError::CorruptIndex(offset));
         }
         let mut buf = vec![0u8; len];
         #[cfg(unix)]
@@ -968,6 +1079,7 @@ impl PassageStore {
         entry: PassageIndexEntry,
         mut zstd_dec: Option<&mut Decompressor<'static>>,
     ) -> Result<String, PassageError> {
+        self.check_passage_len(entry.text_len as usize, entry.file_offset)?;
         if let Some(fsst) = &self.fsst {
             // Per-passage FSST: file_offset → [comp_len:u32][fsst…]; text_len = unc len.
             // Speculative single stack pread (coalesces 2 syscalls into 1 for <= 2044 B payloads).
@@ -978,6 +1090,7 @@ impl PassageStore {
                 let n = self.data.read_at(&mut stack, entry.file_offset)?;
                 if n >= 4 {
                     let comp_len = u32::from_le_bytes(stack[0..4].try_into().unwrap()) as usize;
+                    self.check_passage_len(comp_len, entry.file_offset)?;
                     if 4 + comp_len <= n {
                         let plain =
                             fsst.decompress(&stack[4..4 + comp_len], entry.text_len as usize)?;
@@ -990,6 +1103,7 @@ impl PassageStore {
             }
             let header = self.read_range(entry.file_offset, 4)?;
             let comp_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+            self.check_passage_len(comp_len, entry.file_offset)?;
             let compressed = self.read_range(entry.file_offset + 4, comp_len)?;
             let plain = fsst.decompress(&compressed, entry.text_len as usize)?;
             return Ok(String::from_utf8(plain)?);
@@ -1002,6 +1116,8 @@ impl PassageStore {
                 let header = self.read_range(entry.file_offset, 8)?;
                 let unc_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
                 let comp_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+                self.check_passage_len(unc_len, entry.file_offset)?;
+                self.check_passage_len(comp_len, entry.file_offset)?;
                 let plain = {
                     let cache = self.chunk_cache.lock().unwrap();
                     if let Some(p) = cache.get(&entry.file_offset) {
@@ -1216,6 +1332,12 @@ impl PassageStore {
     pub fn fetch_record(&self, id: u64) -> Result<PassageRecord, PassageError> {
         let entry = self.entry(id)?;
         // Text-only Zstd stores have no 28 B record header; decode text directly.
+        if self.read_only {
+            return Err(PassageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot append to read-only PassageStore",
+            )));
+        }
         if self.zstd.is_some() {
             return Ok(PassageRecord {
                 id,

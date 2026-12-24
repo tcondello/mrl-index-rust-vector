@@ -271,19 +271,32 @@ impl MrlDatabase {
     }
 
     /// Open an existing index directory (`config.json` + `eden_prefix.json` + `LiveIvfIndex` +
-    /// optional `passages/`).
+    /// optional `passages/`). Validates `config.json` before loading index structures.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, DbError> {
+        Self::open_verified(dir, false)
+    }
+
+    /// Open an existing index directory with optional full `PaxBlock64` CRC32 verification
+    /// (`verify_crcs = true` verifies every block checksum in parallel and opens passages
+    /// strictly read-only without filesystem mutations).
+    pub fn open_verified(dir: impl AsRef<Path>, verify_crcs: bool) -> Result<Self, DbError> {
         let dir = dir.as_ref();
         let cfg_bytes = fs::read_to_string(dir.join("config.json"))
             .map_err(|e| DbError::Msg(format!("read config.json in {}: {e}", dir.display())))?;
         let cfg: EngineConfig = serde_json::from_str(&cfg_bytes)
             .map_err(|e| DbError::Msg(format!("parse config.json: {e}")))?;
+        cfg.validate()
+            .map_err(|e| DbError::Msg(format!("invalid config.json: {e}")))?;
         let eden = EdenFit::load_json(dir.join("eden_prefix.json"))
             .map_err(|e| DbError::Msg(format!("load eden_prefix.json: {e}")))?;
-        let live = LiveIvfIndex::open(dir, cfg, eden)?;
+        let live = LiveIvfIndex::open_verified(dir, cfg, eden, verify_crcs)?;
         let pdir = dir.join("passages");
         let passages = if pdir.join("passages.idx").is_file() {
-            Some(PassageStore::open(&pdir)?)
+            if verify_crcs {
+                Some(PassageStore::open_readonly(&pdir)?)
+            } else {
+                Some(PassageStore::open(&pdir)?)
+            }
         } else {
             None
         };
