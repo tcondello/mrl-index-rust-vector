@@ -1855,12 +1855,89 @@ unsafe fn dot_f32_u8_avx2(query: &[f32], codes: &[u8]) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
-fn avx2_fma_available() -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_f32_u8_avx512(query: &[f32], codes: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = query.len();
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let qp = query.as_ptr();
+    let cp = codes.as_ptr();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let b0 = _mm_loadu_si128(cp.add(i) as *const __m128i);
+        let b1 = _mm_loadu_si128(cp.add(i + 16) as *const __m128i);
+        let f0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(b0));
+        let f1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(b1));
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(i)), f0, acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(i + 16)), f1, acc1);
+        i += 32;
+    }
+    if i + 16 <= len {
+        let b0 = _mm_loadu_si128(cp.add(i) as *const __m128i);
+        let f0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(b0));
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(i)), f0, acc0);
+        i += 16;
+    }
+    let mut acc = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    while i < len {
+        acc += *qp.add(i) * (*cp.add(i) as f32);
+        i += 1;
+    }
+    acc
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bit8SimdKind {
+    Avx512,
+    Avx2Fma,
+    Scalar,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn bit8_simd_kind() -> Bit8SimdKind {
+    static KIND: std::sync::OnceLock<Bit8SimdKind> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| {
+        if is_x86_feature_detected!("avx512f") {
+            Bit8SimdKind::Avx512
+        } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            Bit8SimdKind::Avx2Fma
+        } else {
+            Bit8SimdKind::Scalar
+        }
+    })
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline]
+fn dot_f32_u8_scalar(query: &[f32], codes: &[u8]) -> f32 {
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    let chunks = query.len() / 4;
+    for i in 0..chunks {
+        let j = i * 4;
+        acc0 += query[j] * (codes[j] as f32);
+        acc1 += query[j + 1] * (codes[j + 1] as f32);
+        acc2 += query[j + 2] * (codes[j + 2] as f32);
+        acc3 += query[j + 3] * (codes[j + 3] as f32);
+    }
+    let mut acc = (acc0 + acc1) + (acc2 + acc3);
+    for j in (chunks * 4)..query.len() {
+        acc += query[j] * (codes[j] as f32);
+    }
+    acc
+}
+
+/// Asymmetric Int8 dot-product score (`min_val * qsum + scale * dot(query, codes)`).
+///
+/// Dispatches via a process-wide [`std::sync::OnceLock`] to AVX-512 (`avx512f`),
+/// AVX2+FMA, NEON (`aarch64`), or scalar fallback. Note that 32-lane AVX-512 FMA
+/// reduction order may differ from 16-lane AVX2 or 4-lane scalar by `< 1e-5`
+/// relative FP32 rounding error.
 #[inline]
 fn score_bit8_with_qsum(query: &[f32], codes: &[u8], min_val: f32, scale: f32, qsum: f32) -> f32 {
     debug_assert!(codes.len() >= query.len());
@@ -1868,32 +1945,26 @@ fn score_bit8_with_qsum(query: &[f32], codes: &[u8], min_val: f32, scale: f32, q
     {
         // SAFETY: NEON is mandatory on aarch64.
         let acc = unsafe { dot_f32_u8_neon(query, codes) };
-        return min_val * qsum + scale * acc;
+        min_val * qsum + scale * acc
     }
     #[cfg(target_arch = "x86_64")]
-    if avx2_fma_available() {
-        // SAFETY: runtime-detected AVX2 + FMA cached via `OnceLock`.
-        let acc = unsafe { dot_f32_u8_avx2(query, codes) };
-        return min_val * qsum + scale * acc;
-    }
-    #[allow(unreachable_code)]
     {
-        let mut acc0 = 0.0f32;
-        let mut acc1 = 0.0f32;
-        let mut acc2 = 0.0f32;
-        let mut acc3 = 0.0f32;
-        let chunks = query.len() / 4;
-        for i in 0..chunks {
-            let j = i * 4;
-            acc0 += query[j] * (codes[j] as f32);
-            acc1 += query[j + 1] * (codes[j + 1] as f32);
-            acc2 += query[j + 2] * (codes[j + 2] as f32);
-            acc3 += query[j + 3] * (codes[j + 3] as f32);
-        }
-        let mut acc = (acc0 + acc1) + (acc2 + acc3);
-        for j in (chunks * 4)..query.len() {
-            acc += query[j] * (codes[j] as f32);
-        }
+        let acc = match bit8_simd_kind() {
+            Bit8SimdKind::Avx512 => {
+                // SAFETY: runtime-detected `avx512f` cached via `OnceLock`.
+                unsafe { dot_f32_u8_avx512(query, codes) }
+            }
+            Bit8SimdKind::Avx2Fma => {
+                // SAFETY: runtime-detected `avx2` + `fma` cached via `OnceLock`.
+                unsafe { dot_f32_u8_avx2(query, codes) }
+            }
+            Bit8SimdKind::Scalar => dot_f32_u8_scalar(query, codes),
+        };
+        min_val * qsum + scale * acc
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let acc = dot_f32_u8_scalar(query, codes);
         min_val * qsum + scale * acc
     }
 }
@@ -2512,5 +2583,48 @@ mod tests {
             .unwrap();
         assert_eq!(top_new[0].0, n + 5);
         assert!((top_new[0].1 - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn bit8_simd_matches_scalar_across_aligned_and_unaligned_dims() {
+        for dims in [64usize, 256, 384, 508, 512, 640, 768, 773] {
+            let q: Vec<f32> = (0..dims)
+                .map(|i| (((i * 37 + 11) % 997) as f32 / 498.5) - 1.0)
+                .collect();
+            let codes: Vec<u8> = (0..dims).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+            let qsum: f32 = q.iter().copied().sum();
+            let min_val = -0.35f32;
+            let scale = 0.0028f32;
+
+            let ref_dot = dot_f32_u8_scalar(&q, &codes);
+            let ref_score = min_val * qsum + scale * ref_dot;
+            let dispatched = score_bit8_with_qsum(&q, &codes, min_val, scale, qsum);
+            let tol = 1e-5 * ref_score.abs().max(1.0);
+            assert!(
+                (dispatched - ref_score).abs() <= tol,
+                "dims={dims}: dispatched={dispatched} ref={ref_score} diff={}",
+                (dispatched - ref_score).abs()
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    let avx2 = unsafe { dot_f32_u8_avx2(&q, &codes) };
+                    let dtol = 1e-5 * ref_dot.abs().max(1.0);
+                    assert!(
+                        (avx2 - ref_dot).abs() <= dtol,
+                        "dims={dims}: avx2={avx2} scalar={ref_dot}"
+                    );
+                }
+                if is_x86_feature_detected!("avx512f") {
+                    let avx512 = unsafe { dot_f32_u8_avx512(&q, &codes) };
+                    let dtol = 1e-5 * ref_dot.abs().max(1.0);
+                    assert!(
+                        (avx512 - ref_dot).abs() <= dtol,
+                        "dims={dims}: avx512={avx512} scalar={ref_dot}"
+                    );
+                }
+            }
+        }
     }
 }
