@@ -13,7 +13,8 @@ use crate::config::EngineConfig;
 use crate::delta::{DeltaBuffer, DeltaError};
 use crate::eden::EdenFit;
 use crate::ivf::{
-    assign_centroids_auto_batch, scan_ivf_blocks_with_clusters_filtered, IvfIndex, ASSIGN_BATCH,
+    assign_centroids_auto_batch, scan_ivf_blocks_with_clusters_filtered, BlockSlab, IvfIndex,
+    ASSIGN_BATCH,
 };
 use crate::pipeline::QueryPipeline;
 use crate::quantize::encode_block_with_fit;
@@ -36,7 +37,7 @@ pub struct LiveIvfIndex {
     pub dir: PathBuf,
     pub config: EngineConfig,
     pub dims: usize,
-    pub blocks: Vec<PaxBlock64>,
+    pub blocks: BlockSlab,
     pub ivf: IvfIndex,
     pub stage2: Option<Stage2Store>,
     pub delta: DeltaBuffer,
@@ -48,8 +49,8 @@ pub struct LiveIvfIndex {
 }
 
 impl LiveIvfIndex {
-    /// Load IVF (`blocks.bin` + `ivf.json`), mandatory `rotation.f32`, optional `stage2.bin`,
-    /// and delta under `dir`.
+    /// Load IVF (`blocks.bin` via `MAP_PRIVATE` mmap + binary `ivf.bin` with `ivf.json` fallback),
+    /// mandatory `rotation.f32`, optional `stage2.bin`, and delta under `dir`.
     pub fn open(
         dir: impl AsRef<Path>,
         config: EngineConfig,
@@ -67,11 +68,12 @@ impl LiveIvfIndex {
         verify_crcs: bool,
     ) -> Result<Self, LiveIvfError> {
         let dir = dir.as_ref().to_path_buf();
-        let (mut blocks, mut ivf) = if dir.join("ivf.json").exists() {
-            crate::ivf::load_ivf_index_verified(&dir, verify_crcs)?
+        let (mut blocks, mut ivf) = if dir.join("ivf.bin").exists() || dir.join("ivf.json").exists()
+        {
+            crate::ivf::load_ivf_index_mmap_verified(&dir, config.slab_residency, verify_crcs)?
         } else {
             (
-                Vec::new(),
+                BlockSlab::empty(),
                 IvfIndex::empty(config.embed_dims.max(crate::ivf::MRL_CENTROID_DIMS)),
             )
         };
@@ -234,7 +236,7 @@ impl LiveIvfIndex {
             dir,
             config,
             dims,
-            blocks: Vec::new(),
+            blocks: BlockSlab::empty(),
             ivf,
             stage2: None,
             delta,
@@ -1148,7 +1150,7 @@ impl LiveIvfIndex {
             None
         };
 
-        self.blocks = blocks;
+        self.blocks = BlockSlab::from(blocks);
         self.ivf = remapped;
         self.stage2 = new_stage2;
         // Persist main slab atomically BEFORE clearing delta WAL for crash safety.
