@@ -11,7 +11,7 @@ env:
 
 jobs:
   rust:
-    name: fmt, clippy & test
+    name: Rust Linux (fmt, clippy & test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,3 +31,36 @@ jobs:
         run: cargo test --release --all-features
       - name: Check benchmarks crate
         run: cargo check --manifest-path benchmarks/Cargo.toml --all-targets
+
+  rust-macos:
+    name: Rust macOS ARM64 (NEON)
+    runs-on: macos-latest
+    # Run on main pushes and manual dispatch so PRs are not blocked by macOS runner queues.
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Release tests (default features)
+        run: cargo test --release
+
+  python:
+    name: Python bindings (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "python -> target"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Create venv and install maturin, numpy & pytest
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip maturin numpy pytest
+      - name: Build Python extension (release)
+        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path python/Cargo.toml
+      - name: Run pytest
+        run: .venv/bin/pytest -v python/tests/
