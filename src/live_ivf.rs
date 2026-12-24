@@ -237,6 +237,12 @@ impl LiveIvfIndex {
         self.delta.len()
     }
 
+    /// Synchronize buffered delta WAL frames to stable storage.
+    pub fn sync_delta(&self) -> Result<(), LiveIvfError> {
+        self.delta.sync_wal()?;
+        Ok(())
+    }
+
     pub fn live_count(&self) -> usize {
         let main = self.ivf.row_perm.iter().filter(|&&r| r != u32::MAX).count();
         main + self.delta.len()
@@ -391,8 +397,16 @@ impl LiveIvfIndex {
         stage2_top_k: usize,
         filter: BlockFilter,
     ) -> Result<ScoredQueryResult, LiveIvfError> {
-        let out =
-            self.run_query_internal(query, nprobe, shortlist_cand, stage2_top_k, filter, false)?;
+        let out = self.run_query_internal(
+            query,
+            nprobe,
+            shortlist_cand,
+            stage2_top_k,
+            filter,
+            false,
+            None,
+            false,
+        )?;
         Ok(ScoredQueryResult {
             hits: out.hits,
             scan_ms: out.scan_ms,
@@ -401,6 +415,75 @@ impl LiveIvfIndex {
         })
     }
 
+    /// Scan IVF + delta with optional [`BlockFilter`] and an optional row-ID `predicate`
+    /// evaluated on candidate corpus IDs before Stage-2/delta rescoring.
+    pub fn query_vector_scored_with_predicate<F>(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        shortlist_cand: usize,
+        stage2_top_k: usize,
+        filter: BlockFilter,
+        predicate: Option<F>,
+    ) -> Result<ScoredQueryResult, LiveIvfError>
+    where
+        F: Fn(usize) -> bool + Sync,
+    {
+        let pred_ref: Option<&dyn Fn(usize) -> bool> =
+            predicate.as_ref().map(|f| f as &dyn Fn(usize) -> bool);
+        let out = self.run_query_internal(
+            query,
+            nprobe,
+            shortlist_cand,
+            stage2_top_k,
+            filter,
+            false,
+            pred_ref,
+            false,
+        )?;
+        Ok(ScoredQueryResult {
+            hits: out.hits,
+            scan_ms: out.scan_ms,
+            stage2_ms: out.stage2_ms,
+            centroid_ms: out.centroid_ms,
+        })
+    }
+
+    /// Scan IVF + delta directly on a pre-rotated query (`rotated_query = Q * query`),
+    /// skipping [`OrthogonalRotation::rotate_query`], with optional [`BlockFilter`] and row-ID `predicate`.
+    pub fn query_prerotated_scored_with_predicate<F>(
+        &self,
+        rotated_query: &[f32],
+        nprobe: usize,
+        shortlist_cand: usize,
+        stage2_top_k: usize,
+        filter: BlockFilter,
+        predicate: Option<F>,
+    ) -> Result<ScoredQueryResult, LiveIvfError>
+    where
+        F: Fn(usize) -> bool + Sync,
+    {
+        let pred_ref: Option<&dyn Fn(usize) -> bool> =
+            predicate.as_ref().map(|f| f as &dyn Fn(usize) -> bool);
+        let out = self.run_query_internal(
+            rotated_query,
+            nprobe,
+            shortlist_cand,
+            stage2_top_k,
+            filter,
+            true,
+            pred_ref,
+            false,
+        )?;
+        Ok(ScoredQueryResult {
+            hits: out.hits,
+            scan_ms: out.scan_ms,
+            stage2_ms: out.stage2_ms,
+            centroid_ms: out.centroid_ms,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_query_internal(
         &self,
         query: &[f32],
@@ -408,18 +491,32 @@ impl LiveIvfIndex {
         shortlist_cand: usize,
         stage2_top_k: usize,
         filter: BlockFilter,
+        already_rotated: bool,
+        row_predicate: Option<&dyn Fn(usize) -> bool>,
         collect_diag: bool,
     ) -> Result<InternalQueryOutput, LiveIvfError> {
-        let t_rot = if collect_diag {
+        let t_rot = if collect_diag && !already_rotated {
             Some(Instant::now())
         } else {
             None
         };
-        let q_rot = self.rotation.rotate_query(query);
+        let q_rot_buf;
+        let query: &[f32] = if already_rotated {
+            if query.len() != self.dims {
+                return Err(LiveIvfError::Msg(format!(
+                    "rotated query len {} != index dims {}",
+                    query.len(),
+                    self.dims
+                )));
+            }
+            query
+        } else {
+            q_rot_buf = self.rotation.rotate_query(query);
+            &q_rot_buf
+        };
         let rotate_us = t_rot
             .map(|t| t.elapsed().as_secs_f64() * 1e6)
             .unwrap_or(0.0);
-        let query: &[f32] = &q_rot;
         let mut cfg = self.config.clone();
         cfg.shortlist_cand = shortlist_cand;
         if filter.time_lo.is_some() || filter.time_hi.is_some() {
@@ -437,7 +534,164 @@ impl LiveIvfIndex {
             (Vec::new(), 0.0)
         };
         // (corpus_id, scan_score, prefix_ip)
-        let candidates: Vec<(usize, f32, f32)> = if self.delta.is_empty() {
+        let candidates: Vec<(usize, f32, f32)> = if let Some(pred) = row_predicate {
+            let mut shortlist = Shortlist::new(shortlist_cand);
+            let mut per_blk_cfg = cfg.clone();
+            per_blk_cfg.shortlist_cand = VECTORS_PER_BLOCK;
+            if !probed_clusters.is_empty() {
+                let mut seen_clusters = vec![false; self.ivf.cluster_ranges.len()];
+                for &c in &probed_clusters {
+                    if c >= seen_clusters.len() || seen_clusters[c] {
+                        continue;
+                    }
+                    seen_clusters[c] = true;
+                    let (lo, hi) = self.ivf.cluster_ranges[c];
+                    if lo >= hi {
+                        continue;
+                    }
+                    let lo_i = lo as usize;
+                    let hi_i = (hi as usize).min(self.blocks.len());
+                    for bi in lo_i..hi_i {
+                        if bi + 1 < hi_i {
+                            crate::scan::prefetch_block(&self.blocks[bi + 1]);
+                        }
+                        let mut blk_sl =
+                            Shortlist::with_floor(VECTORS_PER_BLOCK, shortlist.threshold());
+                        crate::scan::scan_block_filtered(
+                            &self.blocks[bi],
+                            bi as u32,
+                            &plan,
+                            &per_blk_cfg,
+                            &mut blk_sl,
+                            filter,
+                            None,
+                        );
+                        for h in blk_sl.into_sorted() {
+                            let packed = bi * VECTORS_PER_BLOCK + h.id.slot as usize;
+                            if let Some(&r) = self.ivf.row_perm.get(packed) {
+                                if r != u32::MAX && pred(r as usize) {
+                                    shortlist.push(h);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !self.delta.is_empty() {
+                let sealed = self.delta.sealed_blocks();
+                let sealed_count = sealed.len() as u32;
+                let delta_base = self.blocks.len() as u32;
+                let slot_ids = self.delta.slot_ids();
+                let open_ids = self.delta.open_ids();
+                let check_row_filter = !filter.is_empty();
+                for (bi, blk) in sealed.iter().enumerate() {
+                    if let Some(next) = sealed.get(bi + 1) {
+                        crate::scan::prefetch_block(next);
+                    }
+                    let mut blk_sl =
+                        Shortlist::with_floor(VECTORS_PER_BLOCK, shortlist.threshold());
+                    crate::scan::scan_block_filtered(
+                        blk,
+                        bi as u32,
+                        &plan,
+                        &per_blk_cfg,
+                        &mut blk_sl,
+                        filter,
+                        None,
+                    );
+                    for h in blk_sl.into_sorted() {
+                        let packed = bi * VECTORS_PER_BLOCK + h.id.slot as usize;
+                        let Some(&id) = slot_ids.get(packed) else {
+                            continue;
+                        };
+                        if id == u64::MAX {
+                            continue;
+                        }
+                        if check_row_filter {
+                            if let Some((ts, src)) = self.delta.meta_for_id(id) {
+                                if !filter.matches_row(ts, src) {
+                                    continue;
+                                }
+                            }
+                        }
+                        if !pred(id as usize) {
+                            continue;
+                        }
+                        shortlist.push(ScoredHit {
+                            id: crate::block::VectorId::new(delta_base + bi as u32, h.id.slot),
+                            score: h.score,
+                            prefix_ip: h.prefix_ip,
+                        });
+                    }
+                }
+                if let Some(open_blk) = self.delta.encode_open_block_opt() {
+                    let mut open_sl =
+                        Shortlist::with_floor(VECTORS_PER_BLOCK, shortlist.threshold());
+                    crate::scan::scan_block_filtered(
+                        &open_blk,
+                        0,
+                        &plan,
+                        &per_blk_cfg,
+                        &mut open_sl,
+                        filter,
+                        None,
+                    );
+                    for h in open_sl.into_sorted() {
+                        let Some(&id) = open_ids.get(h.id.slot as usize) else {
+                            continue;
+                        };
+                        if id == u64::MAX {
+                            continue;
+                        }
+                        if check_row_filter {
+                            if let Some((ts, src)) = self.delta.meta_for_id(id) {
+                                if !filter.matches_row(ts, src) {
+                                    continue;
+                                }
+                            }
+                        }
+                        if !pred(id as usize) {
+                            continue;
+                        }
+                        shortlist.push(ScoredHit {
+                            id: crate::block::VectorId::new(delta_base + sealed_count, h.id.slot),
+                            score: h.score,
+                            prefix_ip: h.prefix_ip,
+                        });
+                    }
+                }
+            }
+            let delta_base = self.blocks.len() as u32;
+            let sealed_len = self.delta.sealed_blocks().len();
+            let slot_ids = self.delta.slot_ids();
+            let open_ids = self.delta.open_ids();
+            let scanned = shortlist.into_sorted();
+            let mut out = Vec::with_capacity(scanned.len());
+            for h in &scanned {
+                if h.id.block >= delta_base {
+                    let local = (h.id.block - delta_base) as usize;
+                    let id_opt = if local < sealed_len {
+                        let packed = local * VECTORS_PER_BLOCK + h.id.slot as usize;
+                        slot_ids.get(packed).copied()
+                    } else {
+                        open_ids.get(h.id.slot as usize).copied()
+                    };
+                    if let Some(id) = id_opt {
+                        if id != u64::MAX {
+                            out.push((id as usize, h.score, h.prefix_ip));
+                        }
+                    }
+                } else {
+                    let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
+                    if let Some(&r) = self.ivf.row_perm.get(packed) {
+                        if r != u32::MAX {
+                            out.push((r as usize, h.score, h.prefix_ip));
+                        }
+                    }
+                }
+            }
+            out
+        } else if self.delta.is_empty() {
             // Fast path: identical to retrieval-bench IVF scan (no shortlist merge).
             if !probed_clusters.is_empty() {
                 let hits = scan_ivf_blocks_with_clusters_filtered(
@@ -583,6 +837,26 @@ impl LiveIvfIndex {
                     top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     top.truncate(eff_k);
                 }
+                hits = top;
+            } else if !self.delta.is_empty() {
+                let t1 = Instant::now();
+                let mut top: Vec<(usize, f32)> = candidates
+                    .iter()
+                    .map(|&(id, scan_sc, _)| {
+                        let exact_sc = self
+                            .delta
+                            .embedding_for_id(id as u64)
+                            .map(|emb| {
+                                let d = query.len().min(emb.len());
+                                crate::embed::dot(&query[..d], &emb[..d])
+                            })
+                            .unwrap_or(scan_sc);
+                        (id, exact_sc)
+                    })
+                    .collect();
+                top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                top.truncate(eff_k);
+                stage2_ms = t1.elapsed().as_secs_f64() * 1000.0;
                 hits = top;
             }
         }
@@ -1031,8 +1305,16 @@ impl LiveIvfIndex {
         ground_truth: Option<&[usize]>,
     ) -> Result<QueryDiagnostics, LiveIvfError> {
         let t_total = Instant::now();
-        let out =
-            self.run_query_internal(query, nprobe, shortlist_cand, stage2_top_k, filter, true)?;
+        let out = self.run_query_internal(
+            query,
+            nprobe,
+            shortlist_cand,
+            stage2_top_k,
+            filter,
+            false,
+            None,
+            true,
+        )?;
         let total_us = t_total.elapsed().as_secs_f64() * 1e6;
 
         let probed_clusters = out.probed_clusters;
@@ -1155,7 +1437,7 @@ struct InternalQueryOutput {
 }
 
 /// Per-stage recall ceiling breakdown against exact ground truth (`cluster_cov >= shortlist_cov >= recall`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct StageCeiling {
     pub k: usize,
     /// Fraction of true top-`k` present in the probed IVF clusters (+ live delta).
@@ -1189,7 +1471,7 @@ impl StageCeiling {
 
 /// Full per-stage telemetry returned by [`LiveIvfIndex::explain_query_vector`] and
 /// [`crate::db::MrlDatabase::explain_search`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct QueryDiagnostics {
     pub probed_clusters: Vec<usize>,
     pub blocks_scanned: usize,
@@ -1901,5 +2183,231 @@ mod tests {
         let reopened = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
         assert!(reopened.delta.wal_sync_all());
         assert_eq!(reopened.live_count(), 72);
+    }
+
+    #[test]
+    fn bootstrap_delta_rescoring_uses_exact_fp32_and_truncates_top_k() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.stage2_rerank = true;
+        cfg.stage2_top_k = 5;
+
+        let mut live =
+            LiveIvfIndex::create_bootstrap(dir.path(), cfg, eden, test_orthogonal(dims)).unwrap();
+        assert!(live.stage2.is_none());
+        assert_eq!(live.ivf.nlist, 0);
+
+        // Insert 80 rows (1 sealed 64-row delta block + 16-row open delta block), including
+        // fine-grained angular perturbations around query vector `q` that 4-bit prefix alone
+        // cannot order exactly.
+        let q = rand_emb(dims, 12_000);
+        let mut corpus = Vec::with_capacity(80);
+        for i in 0..76u64 {
+            let e = rand_emb(dims, 12_100 + i);
+            live.insert_vector(&e, i as u32, source::DOC).unwrap();
+            corpus.push(e);
+        }
+        // Append 4 closely spaced high-similarity neighbors in the open partial delta block
+        // whose differences live strictly in tail dimensions (dims 256..384).
+        let tail_noise_a = rand_emb(dims, 12_901);
+        let tail_noise_b = rand_emb(dims, 12_902);
+        for &alpha in &[0.94_f32, 0.985, 0.96, 0.995] {
+            let mut v = q.clone();
+            for d in 256..dims {
+                v[d] = alpha * q[d] + (1.0 - alpha) * (tail_noise_a[d] - tail_noise_b[d]) * 4.0;
+            }
+            let norm = v.iter().map(|&x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            live.insert_vector(&v, 99, source::DOC).unwrap();
+            corpus.push(v);
+        }
+        live.sync_delta().unwrap();
+
+        let mut expected: Vec<(usize, f32)> = corpus
+            .iter()
+            .enumerate()
+            .map(|(id, emb)| (id, crate::embed::dot(&q, emb)))
+            .collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let res = live.query_vector_scored(&q, 1, 80, 5).unwrap();
+        assert_eq!(res.hits.len(), 5, "must truncate to stage2_top_k=5");
+        assert!(res.stage2_ms >= 0.0);
+        for (rank, &(got_id, got_sc)) in res.hits.iter().enumerate() {
+            let (exp_id, exp_sc) = expected[rank];
+            assert_eq!(got_id, exp_id, "rank {rank} id mismatch");
+            assert!(
+                (got_sc - exp_sc).abs() < 1e-5,
+                "rank {rank} score {got_sc} != exact FP32 dot {exp_sc}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_predicate_filters_across_ivf_and_delta_rows() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(16);
+        cfg.stage2_rerank = true;
+        cfg.stage2_dims = Some(dims);
+
+        let mut live =
+            LiveIvfIndex::create_bootstrap(dir.path(), cfg, eden, test_orthogonal(dims)).unwrap();
+        let mut corpus = Vec::new();
+        for i in 0..64u64 {
+            let e = rand_emb(dims, 13_000 + i);
+            live.insert_vector(&e, 100 + i as u32, source::DOC).unwrap();
+            corpus.push(e);
+        }
+        live.build_ivf(16, 1).unwrap();
+
+        // Add 70 delta rows (64 sealed + 6 open) so all 3 storage tiers are exercised.
+        for i in 64..134u64 {
+            let e = rand_emb(dims, 13_000 + i);
+            live.insert_vector(&e, 100 + i as u32, source::DOC).unwrap();
+            corpus.push(e);
+        }
+
+        // Query using non-matching row 0 with a small shortlist (16) and selective predicate
+        // `id % 29 == 7 || id == 130` (matches IDs 7 & 36 in IVF, IDs 65, 94 & 123 in sealed
+        // delta, and ID 130 in open delta).
+        let q = &corpus[0];
+        let pred = |id: usize| id % 29 == 7 || id == 130;
+        let res = live
+            .query_vector_scored_with_predicate(q, 16, 16, 10, BlockFilter::default(), Some(pred))
+            .unwrap();
+        assert_eq!(
+            res.hits.len(),
+            6,
+            "all 6 matching rows across IVF + sealed delta + open delta must be returned"
+        );
+        let returned_ids: HashSet<usize> = res.hits.iter().map(|&(id, _)| id).collect();
+        assert_eq!(returned_ids, HashSet::from([7, 36, 65, 94, 123, 130]));
+        assert!(res.hits.windows(2).all(|w| w[0].1 >= w[1].1));
+
+        // `predicate: None` must match `query_vector_scored_filtered` identically.
+        let unfiltered = live
+            .query_vector_scored_filtered(q, 16, 64, 10, BlockFilter::default())
+            .unwrap();
+        let none_pred = live
+            .query_vector_scored_with_predicate(
+                q,
+                16,
+                64,
+                10,
+                BlockFilter::default(),
+                None::<fn(usize) -> bool>,
+            )
+            .unwrap();
+        assert_eq!(unfiltered.hits, none_pred.hits);
+    }
+
+    #[test]
+    fn prerotated_query_matches_unrotated_query_and_diagnostics_roundtrip_json() {
+        let dir = tempdir().unwrap();
+        let dims = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(dims);
+        cfg.ivf_nlist = Some(16);
+        cfg.ivf_nprobe = Some(16);
+        cfg.stage2_rerank = true;
+        cfg.stage2_dims = Some(256);
+
+        let mut live =
+            LiveIvfIndex::create_bootstrap(dir.path(), cfg, eden, test_orthogonal(dims)).unwrap();
+        let mut corpus = Vec::new();
+        for i in 0..80u64 {
+            let e = rand_emb(dims, 14_000 + i);
+            let src = if i % 2 == 0 {
+                source::CODE
+            } else {
+                source::DOC
+            };
+            live.insert_vector(&e, 500 + i as u32, src).unwrap();
+            corpus.push(e);
+            if i == 63 {
+                live.build_ivf(16, 1).unwrap();
+            }
+        }
+
+        let q = &corpus[12];
+        let q_rot = live.rotation.rotate_query(q);
+        let filter = BlockFilter {
+            time_lo: Some(500),
+            time_hi: Some(590),
+            source_mask: Some(source::CODE),
+        };
+
+        let unrot_none = live
+            .query_vector_scored_with_predicate(q, 16, 64, 10, filter, None::<fn(usize) -> bool>)
+            .unwrap();
+        let prerot_none = live
+            .query_prerotated_scored_with_predicate(
+                &q_rot,
+                16,
+                64,
+                10,
+                filter,
+                None::<fn(usize) -> bool>,
+            )
+            .unwrap();
+        assert_eq!(unrot_none.hits, prerot_none.hits);
+
+        let pred = |id: usize| (id & 3) == 0;
+        let unrot_pred = live
+            .query_vector_scored_with_predicate(q, 16, 64, 10, filter, Some(pred))
+            .unwrap();
+        let prerot_pred = live
+            .query_prerotated_scored_with_predicate(&q_rot, 16, 64, 10, filter, Some(pred))
+            .unwrap();
+        assert_eq!(unrot_pred.hits, prerot_pred.hits);
+        assert!(prerot_pred.hits.iter().all(|&(id, _)| (id & 3) == 0));
+
+        // Dimension mismatch on pre-rotated query returns a clean error instead of panicking.
+        assert!(live
+            .query_prerotated_scored_with_predicate(
+                &q_rot[..64],
+                16,
+                64,
+                10,
+                BlockFilter::default(),
+                None::<fn(usize) -> bool>,
+            )
+            .is_err());
+
+        // Verify `QueryDiagnostics` and `StageCeiling` serde_json round-trip.
+        let mut exact: Vec<(usize, f32)> = corpus
+            .iter()
+            .enumerate()
+            .map(|(id, e)| (id, crate::embed::dot(q, e)))
+            .collect();
+        exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let gt: Vec<usize> = exact.iter().take(10).map(|&(id, _)| id).collect();
+
+        let diag = live
+            .explain_query_vector(q, 16, 64, 10, BlockFilter::default(), Some(&gt))
+            .unwrap();
+        let json = serde_json::to_string(&diag).unwrap();
+        let decoded: QueryDiagnostics = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.probed_clusters, diag.probed_clusters);
+        assert_eq!(decoded.blocks_scanned, diag.blocks_scanned);
+        assert_eq!(
+            decoded.vectors_in_probed_clusters,
+            diag.vectors_in_probed_clusters
+        );
+        assert_eq!(decoded.shortlist_ids, diag.shortlist_ids);
+        assert_eq!(decoded.final_hits, diag.final_hits);
+        let c_orig = diag.ceiling.unwrap();
+        let c_dec = decoded.ceiling.unwrap();
+        assert_eq!(c_dec.k, c_orig.k);
+        assert_eq!(c_dec.bottleneck(), c_orig.bottleneck());
+        assert!((c_dec.recall_at_k - c_orig.recall_at_k).abs() < 1e-12);
     }
 }
