@@ -14,6 +14,9 @@ use crate::config::EngineConfig;
 use crate::delta::{DeltaBuffer, DeltaError};
 use crate::eden::EdenFit;
 use crate::ivf::{assign_centroids_auto_batch, BlockSlab, IvfIndex, ASSIGN_BATCH};
+use crate::metadata::{
+    block_mask_u64, count_matching_blocks, iter_block_masks, FilterExpr, MetadataDoc, MetadataIndex,
+};
 use crate::pipeline::QueryPipeline;
 use crate::quantize::encode_block_with_fit;
 use crate::rotation::OrthogonalRotation;
@@ -104,6 +107,12 @@ pub struct LiveIvfIndex {
     /// populated on first main-slab `tombstone()`, and invalidated whenever `row_perm`
     /// is repacked or rebuilt.
     id_to_packed: Option<HashMap<u32, usize>>,
+    /// Optional compacted IVF metadata index keyed by physical slot (`block_idx * 64 + slot`).
+    /// `None` when `metadata.bin` is absent (`0 B` extra Query RAM).
+    pub ivf_meta: Option<MetadataIndex>,
+    /// Optional live delta metadata index keyed by logical `row_id`.
+    /// `None` when `delta/delta_metadata.bin` is absent.
+    pub delta_meta: Option<MetadataIndex>,
 }
 
 impl LiveIvfIndex {
@@ -172,6 +181,22 @@ impl LiveIvfIndex {
         };
         let mut delta = DeltaBuffer::open_or_create(dir.join("delta"), dims, Some(eden.clone()))?;
         delta.set_wal_sync_all(config.wal_sync_all);
+        let mut ivf_meta = {
+            let mp = dir.join("metadata.bin");
+            if mp.is_file() {
+                Some(MetadataIndex::load(&mp)?)
+            } else {
+                None
+            }
+        };
+        let delta_meta = {
+            let dmp = dir.join("delta").join("delta_metadata.bin");
+            if dmp.is_file() {
+                Some(MetadataIndex::load(&dmp)?)
+            } else {
+                None
+            }
+        };
         // Replay durable main-slab tombstones persisted in delta WAL.
         if !delta.external_tombstones().is_empty() && !ivf.row_perm.is_empty() {
             let ext: HashSet<u64> = delta.external_tombstones().iter().copied().collect();
@@ -182,6 +207,9 @@ impl LiveIvfIndex {
                     let slot = packed % VECTORS_PER_BLOCK;
                     if let Some(b) = blocks.get_mut(bi) {
                         b.set_tombstone(slot);
+                    }
+                    if let Some(im) = ivf_meta.as_mut() {
+                        im.remove_id(packed as u32);
                     }
                 }
             }
@@ -265,6 +293,8 @@ impl LiveIvfIndex {
             rotation,
             next_id,
             id_to_packed: None,
+            ivf_meta,
+            delta_meta,
         })
     }
 
@@ -303,6 +333,8 @@ impl LiveIvfIndex {
             rotation,
             next_id: 0,
             id_to_packed: None,
+            ivf_meta: None,
+            delta_meta: None,
         })
     }
 
@@ -346,6 +378,17 @@ impl LiveIvfIndex {
         timestamp: u32,
         source_mask: u32,
     ) -> Result<u64, LiveIvfError> {
+        self.insert_vector_with_metadata(emb, timestamp, source_mask, None)
+    }
+
+    /// Insert a single embedding with optional structured metadata.
+    pub fn insert_vector_with_metadata(
+        &mut self,
+        emb: &[f32],
+        timestamp: u32,
+        source_mask: u32,
+        metadata: Option<&MetadataDoc>,
+    ) -> Result<u64, LiveIvfError> {
         let expected_in_dims = self.rotation.cols();
         if emb.len() != expected_in_dims {
             return Err(LiveIvfError::Msg(format!(
@@ -355,7 +398,11 @@ impl LiveIvfIndex {
             )));
         }
         let emb_rot = self.rotation.rotate_query(emb);
-        self.insert_rotated_single(&emb_rot, timestamp, source_mask)
+        let id = self.insert_rotated_single(&emb_rot, timestamp, source_mask, metadata)?;
+        if metadata.is_some_and(|m| !m.is_empty()) {
+            self.save_delta_metadata()?;
+        }
+        Ok(id)
     }
 
     /// Insert a batch of precomputed (unrotated) embeddings using batched rotation.
@@ -366,6 +413,18 @@ impl LiveIvfIndex {
         timestamp: u32,
         source_mask: u32,
     ) -> Result<Vec<u64>, LiveIvfError> {
+        self.insert_vectors_batch_with_metadata(embs, n, timestamp, source_mask, None)
+    }
+
+    /// Insert a batch of precomputed (unrotated) embeddings with optional per-doc metadata.
+    pub fn insert_vectors_batch_with_metadata(
+        &mut self,
+        embs: &[f32],
+        n: usize,
+        timestamp: u32,
+        source_mask: u32,
+        metadata: Option<&[MetadataDoc]>,
+    ) -> Result<Vec<u64>, LiveIvfError> {
         let in_dims = self.rotation.cols();
         if embs.len() != n * in_dims {
             return Err(LiveIvfError::Msg(format!(
@@ -375,15 +434,50 @@ impl LiveIvfIndex {
                 in_dims
             )));
         }
+        if let Some(ms) = metadata {
+            if ms.len() != n {
+                return Err(LiveIvfError::Msg(format!(
+                    "metadata len {} != batch n {}",
+                    ms.len(),
+                    n
+                )));
+            }
+        }
         let rotated = self.rotation.rotate_batch(embs, n);
         let d = self.dims;
         let mut ids = Vec::with_capacity(n);
+        let mut any_meta = false;
         for i in 0..n {
-            let id =
-                self.insert_rotated_single(&rotated[i * d..(i + 1) * d], timestamp, source_mask)?;
+            let doc_opt = metadata.map(|ms| &ms[i]);
+            if doc_opt.is_some_and(|m| !m.is_empty()) {
+                any_meta = true;
+            }
+            let id = self.insert_rotated_single(
+                &rotated[i * d..(i + 1) * d],
+                timestamp,
+                source_mask,
+                doc_opt,
+            )?;
             ids.push(id);
         }
+        if any_meta {
+            self.save_delta_metadata()?;
+        }
         Ok(ids)
+    }
+
+    fn save_delta_metadata(&mut self) -> Result<(), LiveIvfError> {
+        let path = self.dir.join("delta").join("delta_metadata.bin");
+        if let Some(dm) = self.delta_meta.as_mut() {
+            if dm.is_empty() {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                dm.save(&path)?;
+            }
+        } else if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        Ok(())
     }
 
     fn insert_rotated_single(
@@ -391,6 +485,7 @@ impl LiveIvfIndex {
         emb_rot: &[f32],
         timestamp: u32,
         source_mask: u32,
+        metadata: Option<&MetadataDoc>,
     ) -> Result<u64, LiveIvfError> {
         let id = self.next_id;
         let src = if source_mask == 0 {
@@ -399,6 +494,13 @@ impl LiveIvfIndex {
             source_mask
         };
         self.delta.append(id, emb_rot, timestamp, src)?;
+        if let Some(doc) = metadata {
+            if !doc.is_empty() {
+                self.delta_meta
+                    .get_or_insert_with(MetadataIndex::new)
+                    .insert_doc(id as u32, doc);
+            }
+        }
         self.next_id += 1;
         if self.ivf.nlist == 0 {
             if self.live_count() >= self.config.ivf_auto_promote_threshold {
@@ -438,6 +540,10 @@ impl LiveIvfIndex {
 
     pub fn tombstone(&mut self, id: u64) -> Result<bool, LiveIvfError> {
         if self.delta.tombstone(id)? {
+            if let Some(dm) = self.delta_meta.as_mut() {
+                dm.remove_id(id as u32);
+                self.save_delta_metadata()?;
+            }
             return Ok(true);
         }
         let Ok(id_u32) = u32::try_from(id) else {
@@ -453,6 +559,9 @@ impl LiveIvfIndex {
                 let slot = packed % VECTORS_PER_BLOCK;
                 if let Some(b) = self.blocks.get_mut(bi) {
                     b.set_tombstone(slot);
+                }
+                if let Some(im) = self.ivf_meta.as_mut() {
+                    im.remove_id(packed as u32);
                 }
                 return Ok(true);
             }
@@ -523,6 +632,261 @@ impl LiveIvfIndex {
             scan_ms: out.scan_ms,
             stage2_ms: out.stage2_ms,
             centroid_ms: out.centroid_ms,
+        })
+    }
+
+    /// Scan IVF + delta with optional [`BlockFilter`] and exact Roaring-bitmap [`FilterExpr`]
+    /// using 3-regime selectivity-adaptive routing:
+    /// - **Regime A (Ultra-Low Selectivity):** `phys_matches.len() <= shortlist_cand` — skips
+    ///   Stage-1 completely and scores matching physical slots directly in Stage-2 `Int8`.
+    /// - **Regime B (Low Selectivity):** `matching_blocks <= nprobe_blocks` — skips IVF centroid
+    ///   pruning and iterates `iter_block_masks(&phys_matches)` with `scan_block_masked`.
+    /// - **Regime C (Medium/High Selectivity):** normal IVF `nprobe` routing + `block_mask_u64`
+    ///   skip-or-scan with `scan_block_masked`.
+    ///
+    /// When `metadata_filter` is `None`, delegates directly to [`Self::query_vector_scored_filtered`]
+    /// with zero overhead.
+    pub fn query_vector_scored_with_metadata(
+        &self,
+        query: &[f32],
+        nprobe: usize,
+        shortlist_cand: usize,
+        stage2_top_k: usize,
+        filter: BlockFilter,
+        metadata_filter: Option<&FilterExpr>,
+    ) -> Result<ScoredQueryResult, LiveIvfError> {
+        let Some(expr) = metadata_filter else {
+            return self.query_vector_scored_filtered(
+                query,
+                nprobe,
+                shortlist_cand,
+                stage2_top_k,
+                filter,
+            );
+        };
+
+        let q_rot = self.rotation.rotate_query(query);
+        let q: &[f32] = &q_rot;
+        let eff_k = stage2_top_k.max(1);
+        let s2_dims = self
+            .stage2
+            .as_ref()
+            .map(|s| s.meta().dims)
+            .unwrap_or(self.dims)
+            .min(q.len());
+
+        let t_scan = Instant::now();
+        let mut centroid_ms = 0.0;
+        let mut stage2_ms = 0.0;
+        let mut hits: Vec<(usize, f32)> = Vec::new();
+
+        // --- 1. Compacted IVF tier (zero logical->physical projection at query time) ---
+        if !self.blocks.is_empty() && !self.ivf.row_perm.is_empty() {
+            let universe_len = self.ivf.row_perm.len() as u32;
+            let phys_matches = match self.ivf_meta.as_ref() {
+                Some(im) => im.evaluate(expr, universe_len),
+                None => MetadataIndex::new().evaluate(expr, universe_len),
+            };
+            let n_phys = phys_matches.len();
+
+            if n_phys > 0 {
+                let mut cfg = self.config.clone();
+                cfg.shortlist_cand = shortlist_cand;
+                if filter.time_lo.is_some() || filter.time_hi.is_some() {
+                    cfg.temporal_filter_enable = true;
+                }
+
+                if let (true, Some(s2)) = (
+                    n_phys <= shortlist_cand as u64 && self.config.stage2_rerank,
+                    self.stage2.as_ref(),
+                ) {
+                    // Regime A — Ultra-Low Selectivity: skip Stage-1, score matching slots directly in Stage-2.
+                    let n_s2 = s2.meta().n;
+                    let mut in_range: Vec<(usize, f32)> = Vec::with_capacity(n_phys as usize);
+                    for phys_slot in phys_matches.iter() {
+                        let p = phys_slot as usize;
+                        let bi = p / VECTORS_PER_BLOCK;
+                        let slot = p % VECTORS_PER_BLOCK;
+                        let Some(blk) = self.blocks.get(bi) else {
+                            continue;
+                        };
+                        if (blk.header.tombstone_mask & (1u64 << slot)) != 0 {
+                            continue;
+                        }
+                        if cfg.temporal_filter_enable {
+                            if let Some(lo) = filter.time_lo {
+                                if blk.header.max_timestamp < lo {
+                                    continue;
+                                }
+                            }
+                            if let Some(hi) = filter.time_hi {
+                                if blk.header.min_timestamp > hi {
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(mask) = filter.source_mask {
+                            if mask != 0 && (blk.header.source_mask & mask) == 0 {
+                                continue;
+                            }
+                        }
+                        if let Some(&rid) = self.ivf.row_perm.get(p) {
+                            if rid != u32::MAX && (rid as usize) < n_s2 {
+                                in_range.push((rid as usize, 0.0));
+                            }
+                        }
+                    }
+                    if !in_range.is_empty() {
+                        let t1 = Instant::now();
+                        hits = s2.rerank_top_k_with_prefix(q, &in_range, eff_k)?;
+                        stage2_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                    }
+                } else {
+                    let matching_blocks = count_matching_blocks(&phys_matches);
+                    let nprobe_eff = nprobe.min(self.ivf.nlist.max(1));
+                    let nprobe_blocks = if self.ivf.nlist > 0 {
+                        (self.blocks.len() * nprobe_eff).div_ceil(self.ivf.nlist)
+                    } else {
+                        0
+                    };
+
+                    let pipe = QueryPipeline::with_eden(&cfg, &self.eden);
+                    let plan = pipe.build_plan(q);
+                    let mut shortlist = Shortlist::new(shortlist_cand);
+
+                    if matching_blocks <= nprobe_blocks || self.ivf.nlist == 0 {
+                        // Regime B — Low Selectivity: bypass IVF centroids and scan matching blocks directly.
+                        for (bi, mask) in iter_block_masks(&phys_matches) {
+                            if let Some(blk) = self.blocks.get(bi as usize) {
+                                crate::scan::scan_block_masked(
+                                    blk,
+                                    bi,
+                                    &plan,
+                                    &cfg,
+                                    &mut shortlist,
+                                    filter,
+                                    mask,
+                                    None,
+                                );
+                            }
+                        }
+                    } else {
+                        // Regime C — Medium/High Selectivity: normal IVF nprobe + per-block mask skip-or-scan.
+                        let (probed_clusters, c_ms) = self.ivf.select_clusters_timed_with_probe(
+                            q,
+                            nprobe,
+                            self.config.omeans_probe_cells,
+                        );
+                        centroid_ms = c_ms;
+                        let mut seen = vec![false; self.ivf.cluster_ranges.len()];
+                        for &c in &probed_clusters {
+                            if c >= seen.len() || seen[c] {
+                                continue;
+                            }
+                            seen[c] = true;
+                            let (lo, hi) = self.ivf.cluster_ranges[c];
+                            if lo >= hi {
+                                continue;
+                            }
+                            let lo_i = lo as usize;
+                            let hi_i = (hi as usize).min(self.blocks.len());
+                            for bi in lo_i..hi_i {
+                                let mask = block_mask_u64(&phys_matches, bi as u32);
+                                if mask == 0 {
+                                    continue;
+                                }
+                                crate::scan::scan_block_masked(
+                                    &self.blocks[bi],
+                                    bi as u32,
+                                    &plan,
+                                    &cfg,
+                                    &mut shortlist,
+                                    filter,
+                                    mask,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+
+                    let scanned = shortlist.into_sorted();
+                    let mut candidates: Vec<(usize, f32, f32)> = Vec::with_capacity(scanned.len());
+                    for h in &scanned {
+                        let packed = h.id.block as usize * VECTORS_PER_BLOCK + h.id.slot as usize;
+                        if let Some(&rid) = self.ivf.row_perm.get(packed) {
+                            if rid != u32::MAX {
+                                candidates.push((rid as usize, h.score, h.prefix_ip));
+                            }
+                        }
+                    }
+                    if self.config.stage2_rerank {
+                        if let Some(s2) = self.stage2.as_ref() {
+                            let t1 = Instant::now();
+                            let n_s2 = s2.meta().n;
+                            let in_range: Vec<(usize, f32)> = candidates
+                                .iter()
+                                .filter(|&&(id, _, _)| id < n_s2)
+                                .map(|&(id, _, pip)| (id, pip))
+                                .collect();
+                            if !in_range.is_empty() {
+                                hits = s2.rerank_top_k_with_prefix(q, &in_range, eff_k)?;
+                            }
+                            stage2_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                        } else {
+                            hits = candidates
+                                .into_iter()
+                                .take(eff_k)
+                                .map(|(id, sc, _)| (id, sc))
+                                .collect();
+                        }
+                    } else {
+                        hits = candidates
+                            .into_iter()
+                            .take(eff_k)
+                            .map(|(id, sc, _)| (id, sc))
+                            .collect();
+                    }
+                }
+            }
+        }
+        let scan_ms = (t_scan.elapsed().as_secs_f64() * 1000.0 - stage2_ms).max(0.0);
+
+        // --- 2. Live Delta tier (keyed by logical row_id, scored aligned to stage2_dims) ---
+        if !self.delta.is_empty() {
+            let universe_len = self.next_id.min(u32::MAX as u64) as u32;
+            let delta_matches = match self.delta_meta.as_ref() {
+                Some(dm) => dm.evaluate(expr, universe_len),
+                None => MetadataIndex::new().evaluate(expr, universe_len),
+            };
+            if !delta_matches.is_empty() {
+                let (d_ids, d_embs, d_ts, d_src) = self.delta.live_rows_with_meta();
+                let check_filter = !filter.is_empty();
+                let d_full = self.dims;
+                let mut delta_hits = Vec::new();
+                for (i, &id) in d_ids.iter().enumerate() {
+                    if id <= u32::MAX as u64 && delta_matches.contains(id as u32) {
+                        if check_filter && !filter.matches_row(d_ts[i], d_src[i]) {
+                            continue;
+                        }
+                        let emb = &d_embs[i * d_full..(i + 1) * d_full];
+                        let d_eff = s2_dims.min(emb.len());
+                        let sc = crate::embed::dot(&q[..d_eff], &emb[..d_eff]);
+                        delta_hits.push((id as usize, sc));
+                    }
+                }
+                if !delta_hits.is_empty() {
+                    hits.extend(delta_hits);
+                    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    hits.truncate(eff_k);
+                }
+            }
+        }
+
+        Ok(ScoredQueryResult {
+            hits,
+            scan_ms,
+            stage2_ms,
+            centroid_ms,
         })
     }
 
@@ -1256,10 +1620,18 @@ impl LiveIvfIndex {
         self.blocks = BlockSlab::from(blocks);
         self.ivf = remapped;
         self.stage2 = new_stage2;
+        if let Some(dm) = self.delta_meta.take() {
+            let mut new_ivf_meta = dm.remap_by_row_perm(&self.ivf.row_perm);
+            if !new_ivf_meta.is_empty() {
+                new_ivf_meta.save(self.dir.join("metadata.bin"))?;
+                self.ivf_meta = Some(new_ivf_meta);
+            }
+        }
         // Persist main slab atomically BEFORE clearing delta WAL for crash safety.
         self.id_to_packed = None;
         self.save_main()?;
         self.delta.clear_atomic()?;
+        let _ = std::fs::remove_file(self.dir.join("delta").join("delta_metadata.bin"));
         Ok(())
     }
 
@@ -1392,6 +1764,11 @@ impl LiveIvfIndex {
         }
         let mut staged_blocks = self.blocks.clone();
         let mut staged_ivf = self.ivf.clone();
+        let old_perm_for_meta = if self.ivf_meta.is_some() || self.delta_meta.is_some() {
+            Some(self.ivf.row_perm.clone())
+        } else {
+            None
+        };
         for (c, bucket) in buckets.iter().enumerate() {
             if bucket.is_empty() {
                 continue;
@@ -1417,11 +1794,47 @@ impl LiveIvfIndex {
         Self::repack_blocks_by_cluster_in(staged_blocks.make_owned(), &mut staged_ivf);
         staged_ivf.next_id = staged_ivf.next_id.max(self.next_id);
 
+        // Persist the staged slab, then remap physical-slot metadata before swapping,
+        // so a failed save leaves in-memory state consistent with the previous disk image.
         crate::ivf::save_ivf_index(&self.dir, &staged_blocks, &staged_ivf)?;
+        if let Some(old_perm) = old_perm_for_meta {
+            let mut logical_to_new_phys: HashMap<u32, u32> =
+                HashMap::with_capacity(staged_ivf.row_perm.len());
+            for (packed, &rid) in staged_ivf.row_perm.iter().enumerate() {
+                if rid != u32::MAX {
+                    logical_to_new_phys.insert(rid, packed as u32);
+                }
+            }
+            let mut merged = if let Some(ref existing) = self.ivf_meta {
+                let mut old_to_new_phys: HashMap<u32, u32> = HashMap::with_capacity(old_perm.len());
+                for (old_packed, &rid) in old_perm.iter().enumerate() {
+                    if rid != u32::MAX {
+                        if let Some(&new_packed) = logical_to_new_phys.get(&rid) {
+                            old_to_new_phys.insert(old_packed as u32, new_packed);
+                        }
+                    }
+                }
+                existing.remap_ids(&old_to_new_phys)
+            } else {
+                MetadataIndex::new()
+            };
+            if let Some(dm) = self.delta_meta.take() {
+                let remapped_delta = dm.remap_ids(&logical_to_new_phys);
+                merged.merge_from(&remapped_delta);
+            }
+            if !merged.is_empty() {
+                merged.save(self.dir.join("metadata.bin"))?;
+                self.ivf_meta = Some(merged);
+            } else {
+                self.ivf_meta = None;
+                let _ = std::fs::remove_file(self.dir.join("metadata.bin"));
+            }
+        }
         self.blocks = staged_blocks;
         self.ivf = staged_ivf;
         self.id_to_packed = None;
         self.delta.clear_atomic()?;
+        let _ = std::fs::remove_file(self.dir.join("delta").join("delta_metadata.bin"));
         Ok(CompactStats {
             n_compacted: n,
             secs: t0.elapsed().as_secs_f64(),
@@ -1586,7 +1999,51 @@ impl LiveIvfIndex {
         }
         if n_surviving > 0 || !plan.ext_tombstones.is_empty() || staged_ivf.next_id < self.next_id {
             staged_ivf.next_id = staged_ivf.next_id.max(self.next_id);
+            let old_perm = self.ivf.row_perm.clone();
             crate::ivf::save_ivf_index(&self.dir, &staged_blocks, &staged_ivf)?;
+            if self.ivf_meta.is_some() || self.delta_meta.is_some() {
+                let mut logical_to_new_phys: HashMap<u32, u32> =
+                    HashMap::with_capacity(staged_ivf.row_perm.len());
+                for (packed, &rid) in staged_ivf.row_perm.iter().enumerate() {
+                    if rid != u32::MAX {
+                        logical_to_new_phys.insert(rid, packed as u32);
+                    }
+                }
+                let mut merged = if let Some(ref existing) = self.ivf_meta {
+                    let mut old_to_new_phys: HashMap<u32, u32> =
+                        HashMap::with_capacity(old_perm.len());
+                    for (old_packed, &rid) in old_perm.iter().enumerate() {
+                        if rid != u32::MAX {
+                            if let Some(&new_packed) = logical_to_new_phys.get(&rid) {
+                                old_to_new_phys.insert(old_packed as u32, new_packed);
+                            }
+                        }
+                    }
+                    existing.remap_ids(&old_to_new_phys)
+                } else {
+                    MetadataIndex::new()
+                };
+                if let Some(dm) = self.delta_meta.as_ref() {
+                    let mut compacted_to_phys: HashMap<u32, u32> =
+                        HashMap::with_capacity(compacted_ids.len());
+                    for &id in &compacted_ids {
+                        if let Ok(id_u32) = u32::try_from(id) {
+                            if let Some(&phys) = logical_to_new_phys.get(&id_u32) {
+                                compacted_to_phys.insert(id_u32, phys);
+                            }
+                        }
+                    }
+                    let remapped_delta = dm.remap_ids(&compacted_to_phys);
+                    merged.merge_from(&remapped_delta);
+                }
+                if !merged.is_empty() {
+                    merged.save(self.dir.join("metadata.bin"))?;
+                    self.ivf_meta = Some(merged);
+                } else {
+                    self.ivf_meta = None;
+                    let _ = std::fs::remove_file(self.dir.join("metadata.bin"));
+                }
+            }
             self.blocks = staged_blocks;
             self.ivf = staged_ivf;
             self.id_to_packed = None;
@@ -1596,6 +2053,14 @@ impl LiveIvfIndex {
         // foreground inserts/deletes that arrived during Phase 2 remain intact in delta.
         self.delta
             .remove_compacted_and_tombstones(&compacted_ids, &plan.ext_tombstones)?;
+        if let Some(dm) = self.delta_meta.as_mut() {
+            for &id in &compacted_ids {
+                if let Ok(id_u32) = u32::try_from(id) {
+                    dm.remove_id(id_u32);
+                }
+            }
+            self.save_delta_metadata()?;
+        }
         Ok(CompactStats {
             n_compacted: n_surviving,
             secs: t0.elapsed().as_secs_f64(),

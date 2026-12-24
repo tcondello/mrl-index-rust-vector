@@ -6,6 +6,7 @@ use half::f16;
 use mrl_index::block::source;
 use mrl_index::builder::{BuildFromFilesOpts, StreamDtype, TextsFormat};
 use mrl_index::db::{MrlDatabase, SearchOpts};
+use mrl_index::metadata::{FilterExpr, MetadataDoc, MetadataValue};
 use mrl_index::scan::BlockFilter;
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
@@ -139,11 +140,166 @@ pub struct PyMrlIndex {
     db: MrlDatabase,
 }
 
+fn py_to_metadata_value(obj: &Bound<'_, PyAny>) -> PyResult<MetadataValue> {
+    if let Ok(b) = obj.extract::<bool>() {
+        return Ok(MetadataValue::Bool(b));
+    }
+    if let Ok(i) = obj.extract::<i64>() {
+        return Ok(MetadataValue::Int(i));
+    }
+    if let Ok(s) = obj.extract::<String>() {
+        return Ok(MetadataValue::Str(s));
+    }
+    Err(PyValueError::new_err(
+        "metadata values must be str, int, or bool",
+    ))
+}
+
+fn py_to_metadata_docs(
+    meta: Option<&Bound<'_, PyAny>>,
+    expected_n: usize,
+) -> PyResult<Option<Vec<MetadataDoc>>> {
+    let Some(obj) = meta else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    let list = obj
+        .cast::<pyo3::types::PyList>()
+        .map_err(|_| PyValueError::new_err("metadata must be a list of dicts"))?;
+    if list.len() != expected_n {
+        return Err(PyValueError::new_err(format!(
+            "metadata length ({}) must match vectors rows ({expected_n})",
+            list.len()
+        )));
+    }
+    let mut docs = Vec::with_capacity(expected_n);
+    for item in list.iter() {
+        let mut doc = MetadataDoc::new();
+        if !item.is_none() {
+            let dict = item
+                .cast::<PyDict>()
+                .map_err(|_| PyValueError::new_err("each metadata element must be a dict"))?;
+            for (k, v) in dict.iter() {
+                let key: String = k
+                    .extract()
+                    .map_err(|_| PyValueError::new_err("metadata keys must be str"))?;
+                doc.insert(key, py_to_metadata_value(&v)?);
+            }
+        }
+        docs.push(doc);
+    }
+    Ok(Some(docs))
+}
+
+fn py_to_filter_expr(obj: &Bound<'_, PyAny>) -> PyResult<FilterExpr> {
+    if let Ok(json_str) = obj.extract::<String>() {
+        return serde_json::from_str::<FilterExpr>(&json_str)
+            .map_err(|e| PyValueError::new_err(format!("invalid JSON filter expression: {e}")));
+    }
+    let dict = obj
+        .cast::<PyDict>()
+        .map_err(|_| PyValueError::new_err("filter must be a dict or JSON string"))?;
+    if dict.len() == 1 {
+        let (k_any, v_any) = dict.iter().next().unwrap();
+        let op: String = k_any
+            .extract()
+            .map_err(|_| PyValueError::new_err("filter dict keys must be str"))?;
+        match op.as_str() {
+            "eq" => {
+                let seq: Vec<Bound<'_, PyAny>> = v_any
+                    .extract()
+                    .map_err(|_| PyValueError::new_err("'eq' expects [field, value]"))?;
+                if seq.len() != 2 {
+                    return Err(PyValueError::new_err("'eq' expects [field, value]"));
+                }
+                let field: String = seq[0].extract()?;
+                let value = py_to_metadata_value(&seq[1])?;
+                return Ok(FilterExpr::Eq { field, value });
+            }
+            "in" => {
+                let seq: Vec<Bound<'_, PyAny>> = v_any
+                    .extract()
+                    .map_err(|_| PyValueError::new_err("'in' expects [field, [values...]]"))?;
+                if seq.len() != 2 {
+                    return Err(PyValueError::new_err("'in' expects [field, [values...]]"));
+                }
+                let field: String = seq[0].extract()?;
+                let raw_vals: Vec<Bound<'_, PyAny>> = seq[1].extract()?;
+                let mut values = Vec::with_capacity(raw_vals.len());
+                for rv in raw_vals {
+                    values.push(py_to_metadata_value(&rv)?);
+                }
+                return Ok(FilterExpr::In { field, values });
+            }
+            "range" => {
+                let seq: Vec<Bound<'_, PyAny>> = v_any
+                    .extract()
+                    .map_err(|_| PyValueError::new_err("'range' expects [field, min, max]"))?;
+                if seq.len() != 3 {
+                    return Err(PyValueError::new_err("'range' expects [field, min, max]"));
+                }
+                let field: String = seq[0].extract()?;
+                let min: Option<i64> = if seq[1].is_none() {
+                    None
+                } else {
+                    Some(seq[1].extract()?)
+                };
+                let max: Option<i64> = if seq[2].is_none() {
+                    None
+                } else {
+                    Some(seq[2].extract()?)
+                };
+                return Ok(FilterExpr::Range { field, min, max });
+            }
+            "and" => {
+                let seq: Vec<Bound<'_, PyAny>> = v_any
+                    .extract()
+                    .map_err(|_| PyValueError::new_err("'and' expects a list of filters"))?;
+                let mut exprs = Vec::with_capacity(seq.len());
+                for sub in seq {
+                    exprs.push(py_to_filter_expr(&sub)?);
+                }
+                return Ok(FilterExpr::And(exprs));
+            }
+            "or" => {
+                let seq: Vec<Bound<'_, PyAny>> = v_any
+                    .extract()
+                    .map_err(|_| PyValueError::new_err("'or' expects a list of filters"))?;
+                let mut exprs = Vec::with_capacity(seq.len());
+                for sub in seq {
+                    exprs.push(py_to_filter_expr(&sub)?);
+                }
+                return Ok(FilterExpr::Or(exprs));
+            }
+            "not" => {
+                return Ok(FilterExpr::Not(Box::new(py_to_filter_expr(&v_any)?)));
+            }
+            _ => {}
+        }
+    }
+    // Shorthand equality dict: {"category": "sci", "year": 2024}
+    let mut clauses = Vec::with_capacity(dict.len());
+    for (k, v) in dict.iter() {
+        let field: String = k
+            .extract()
+            .map_err(|_| PyValueError::new_err("filter keys must be str"))?;
+        let value = py_to_metadata_value(&v)?;
+        clauses.push(FilterExpr::Eq { field, value });
+    }
+    if clauses.len() == 1 {
+        Ok(clauses.into_iter().next().unwrap())
+    } else {
+        Ok(FilterExpr::And(clauses))
+    }
+}
+
 #[pymethods]
 impl PyMrlIndex {
     /// Build a zero-config index (SVD rotation + auto-rank Int8 Stage-2 + PaxBlock64 v2 + optional FSST).
     #[classmethod]
-    #[pyo3(signature = (path, vectors, texts=None, nlist=None))]
+    #[pyo3(signature = (path, vectors, texts=None, nlist=None, metadata=None))]
     fn build(
         _cls: &Bound<'_, pyo3::types::PyType>,
         py: Python<'_>,
@@ -151,6 +307,7 @@ impl PyMrlIndex {
         vectors: &Bound<'_, PyAny>,
         texts: Option<Vec<String>>,
         nlist: Option<usize>,
+        metadata: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let (raw_vecs, n, dims) = extract_vectors_2d_raw(vectors)?;
         let min_dims = mrl_index::block::MRL_PREFIX_DIMS + mrl_index::block::RABITQ_DIMS;
@@ -172,12 +329,21 @@ impl PyMrlIndex {
                 return Err(PyValueError::new_err("nlist must be >= 1"));
             }
         }
+        let meta_docs = py_to_metadata_docs(metadata, n)?;
 
         let dir = PathBuf::from(&path);
         let result: Result<MrlDatabase, String> = py.detach(move || {
             let vecs = raw_vecs.into_f32();
-            MrlDatabase::build_from_slice(&dir, &vecs, n, dims, texts.as_deref(), nlist)
-                .map_err(|e| e.to_string())
+            MrlDatabase::build_from_slice_with_metadata(
+                &dir,
+                &vecs,
+                n,
+                dims,
+                texts.as_deref(),
+                meta_docs.as_deref(),
+                nlist,
+            )
+            .map_err(|e| e.to_string())
         });
 
         let db = result.map_err(PyRuntimeError::new_err)?;
@@ -267,7 +433,7 @@ impl PyMrlIndex {
     }
 
     /// Live-append a 2D `(M, D)` batch into the WAL-backed delta buffer (`<10 ms` TTFQ).
-    #[pyo3(signature = (vectors, texts=None, timestamp=0, source_mask=0))]
+    #[pyo3(signature = (vectors, texts=None, timestamp=0, source_mask=0, metadata=None))]
     fn add(
         &mut self,
         py: Python<'_>,
@@ -275,6 +441,7 @@ impl PyMrlIndex {
         texts: Option<Vec<String>>,
         timestamp: u32,
         source_mask: u32,
+        metadata: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<u64>> {
         let (raw_vecs, m, d) = extract_vectors_2d_raw(vectors)?;
         let expected = self.db.dims();
@@ -303,6 +470,7 @@ impl PyMrlIndex {
                 "index was built without texts; cannot attach texts in add()",
             ));
         }
+        let meta_docs = py_to_metadata_docs(metadata, m)?;
 
         let src = if source_mask == 0 {
             source::DOC
@@ -312,8 +480,15 @@ impl PyMrlIndex {
         let db = &mut self.db;
         let ids: Result<Vec<u64>, String> = py.detach(move || {
             let vecs = raw_vecs.into_f32();
-            db.add_batch(&vecs, m, texts.as_deref(), timestamp, src)
-                .map_err(|e| e.to_string())
+            db.add_batch_with_metadata(
+                &vecs,
+                m,
+                texts.as_deref(),
+                timestamp,
+                src,
+                meta_docs.as_deref(),
+            )
+            .map_err(|e| e.to_string())
         });
 
         ids.map_err(PyRuntimeError::new_err)
@@ -339,7 +514,7 @@ impl PyMrlIndex {
     }
 
     /// Search with a 1D `(D,)` single query or 2D `(Q, D)` batch query.
-    #[pyo3(signature = (query, k=10, nprobe=64, shortlist=1024, time_lo=None, time_hi=None, source_mask=None))]
+    #[pyo3(signature = (query, k=10, nprobe=64, shortlist=1024, time_lo=None, time_hi=None, source_mask=None, filter=None))]
     #[allow(clippy::too_many_arguments)]
     fn search<'py>(
         &self,
@@ -351,6 +526,7 @@ impl PyMrlIndex {
         time_lo: Option<u32>,
         time_hi: Option<u32>,
         source_mask: Option<u32>,
+        filter: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         if k == 0 {
             return Err(PyValueError::new_err("k must be >= 1"));
@@ -365,11 +541,15 @@ impl PyMrlIndex {
         if nq == 0 {
             return Err(PyValueError::new_err("query batch must be non-empty"));
         }
+        let metadata_filter: Option<FilterExpr> = match filter {
+            Some(f) if !f.is_none() => Some(py_to_filter_expr(f)?),
+            _ => None,
+        };
 
         // Enforce locked shortlist floor (>= 256) and scale Stage-2 top-k with k.
         let sl = shortlist.max(k).max(256);
         let stage2_k = k.max(256);
-        let filter = BlockFilter {
+        let block_filter = BlockFilter {
             time_lo,
             time_hi,
             source_mask,
@@ -383,9 +563,20 @@ impl PyMrlIndex {
                 let run_one =
                     |qi: usize| -> Result<(Vec<i64>, Vec<f32>, Option<Vec<String>>), String> {
                         let q = &q_data[qi * d..(qi + 1) * d];
-                        let res = live
-                            .query_vector_scored_filtered(q, nprobe, sl, stage2_k, filter)
-                            .map_err(|e| format!("query_vector_scored_filtered failed: {e}"))?;
+                        let res = if let Some(ref mf) = metadata_filter {
+                            live.query_vector_scored_with_metadata(
+                                q,
+                                nprobe,
+                                sl,
+                                stage2_k,
+                                block_filter,
+                                Some(mf),
+                            )
+                            .map_err(|e| format!("query_vector_scored_with_metadata failed: {e}"))?
+                        } else {
+                            live.query_vector_scored_filtered(q, nprobe, sl, stage2_k, block_filter)
+                                .map_err(|e| format!("query_vector_scored_filtered failed: {e}"))?
+                        };
                         let take_n = res.hits.len().min(k);
                         let mut ids_out = Vec::with_capacity(k);
                         let mut scores_out = Vec::with_capacity(k);
@@ -526,6 +717,7 @@ impl PyMrlIndex {
                 time_hi,
                 source_mask,
             },
+            metadata_filter: None,
         };
         let db = &self.db;
         let diag = py

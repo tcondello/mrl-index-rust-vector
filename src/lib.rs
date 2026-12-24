@@ -23,6 +23,7 @@ pub mod geometry;
 pub mod ivf;
 pub mod live_ivf;
 pub mod lowprec;
+pub mod metadata;
 pub mod passage;
 pub mod pipeline;
 pub mod quantize;
@@ -60,6 +61,10 @@ pub use ivf::{BlockSlab, IvfIndex};
 pub use live_ivf::{
     CompactStats, LiveIvfError, LiveIvfIndex, QueryDiagnostics, QueryVectorResult,
     ScoredQueryResult, StageCeiling,
+};
+pub use metadata::{
+    block_mask_u64, count_matching_blocks, iter_block_masks, FilterExpr, MetadataDoc,
+    MetadataIndex, MetadataValue,
 };
 pub use passage::{
     OwnedPackedTokenBatch, PassageIndexEntry, PassageManifest, PassageRecord, PassageStore,

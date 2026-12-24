@@ -19,6 +19,7 @@ use crate::config::{EngineConfig, PassageCompression, Stage2IoMode};
 use crate::eden::EdenFit;
 use crate::embed::HashingEmbedder;
 use crate::live_ivf::{CompactStats, LiveIvfError, LiveIvfIndex, QueryDiagnostics};
+use crate::metadata::{FilterExpr, MetadataDoc};
 use crate::passage::{FsstPassageWriter, PassageError, PassageRecord, PassageStore};
 use crate::rotation::OrthogonalRotation;
 use crate::scan::BlockFilter;
@@ -111,7 +112,7 @@ impl VectorEmbedder for HashingEmbedder {
 }
 
 /// Query-time tuning and filtering knobs for [`MrlDatabase::search`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchOpts {
     /// Number of final top-k results to return (default `10`).
     pub k: usize,
@@ -121,6 +122,8 @@ pub struct SearchOpts {
     pub shortlist: usize,
     /// Optional block-level temporal and `source_mask` filter.
     pub filter: BlockFilter,
+    /// Optional exact single-stage Roaring-bitmap metadata filter expression.
+    pub metadata_filter: Option<FilterExpr>,
 }
 
 impl Default for SearchOpts {
@@ -130,6 +133,7 @@ impl Default for SearchOpts {
             nprobe: 64,
             shortlist: 1024,
             filter: BlockFilter::default(),
+            metadata_filter: None,
         }
     }
 }
@@ -251,8 +255,24 @@ impl MrlDatabase {
         texts: Option<&[String]>,
         nlist: Option<usize>,
     ) -> Result<Self, DbError> {
-        let built = IndexBuilder::build_from_slice(dir, vectors, n, dims, texts, nlist)
-            .map_err(DbError::Msg)?;
+        Self::build_from_slice_with_metadata(dir, vectors, n, dims, texts, None, nlist)
+    }
+
+    /// Build a zero-config index from an in-memory row-major `n × dims` `f32` slice with
+    /// optional per-document structured metadata (`metadata.bin`).
+    pub fn build_from_slice_with_metadata(
+        dir: impl AsRef<Path>,
+        vectors: &[f32],
+        n: usize,
+        dims: usize,
+        texts: Option<&[String]>,
+        metadata: Option<&[MetadataDoc]>,
+        nlist: Option<usize>,
+    ) -> Result<Self, DbError> {
+        let built = IndexBuilder::build_from_slice_with_metadata(
+            dir, vectors, n, dims, texts, metadata, nlist,
+        )
+        .map_err(DbError::Msg)?;
         Ok(Self::from_built(built))
     }
 
@@ -391,8 +411,28 @@ impl MrlDatabase {
         timestamp: u32,
         source_mask: u32,
     ) -> Result<u64, DbError> {
+        self.add_with_metadata(vector, text, timestamp, source_mask, None)
+    }
+
+    /// Live-append a single precomputed embedding with optional text and structured metadata.
+    pub fn add_with_metadata(
+        &mut self,
+        vector: &[f32],
+        text: Option<&str>,
+        timestamp: u32,
+        source_mask: u32,
+        metadata: Option<&MetadataDoc>,
+    ) -> Result<u64, DbError> {
         let texts_owned = text.map(|t| vec![t.to_string()]);
-        let ids = self.add_batch(vector, 1, texts_owned.as_deref(), timestamp, source_mask)?;
+        let meta_owned = metadata.map(|m| vec![m.clone()]);
+        let ids = self.add_batch_with_metadata(
+            vector,
+            1,
+            texts_owned.as_deref(),
+            timestamp,
+            source_mask,
+            meta_owned.as_deref(),
+        )?;
         Ok(ids[0])
     }
 
@@ -409,6 +449,19 @@ impl MrlDatabase {
         texts: Option<&[String]>,
         timestamp: u32,
         source_mask: u32,
+    ) -> Result<Vec<u64>, DbError> {
+        self.add_batch_with_metadata(vectors, n, texts, timestamp, source_mask, None)
+    }
+
+    /// Live-append a batch of precomputed embeddings with optional texts and per-doc metadata.
+    pub fn add_batch_with_metadata(
+        &mut self,
+        vectors: &[f32],
+        n: usize,
+        texts: Option<&[String]>,
+        timestamp: u32,
+        source_mask: u32,
+        metadata: Option<&[MetadataDoc]>,
     ) -> Result<Vec<u64>, DbError> {
         let expected = self.dims();
         if vectors.len() != n * expected {
@@ -445,7 +498,9 @@ impl MrlDatabase {
         } else {
             source_mask
         };
-        let ids = self.live.insert_vectors_batch(vectors, n, timestamp, src)?;
+        let ids = self
+            .live
+            .insert_vectors_batch_with_metadata(vectors, n, timestamp, src, metadata)?;
         if let (Some(ps), Some(ts)) = (self.passages.as_mut(), texts) {
             for (&id, text) in ids.iter().zip(ts.iter()) {
                 if let Err(e) = ps.append(PassageRecord {
@@ -515,13 +570,24 @@ impl MrlDatabase {
         }
         let k = opts.k.max(1);
         let eff_sl = opts.shortlist.max(k);
-        let res = self.live.query_vector_scored_filtered(
-            query,
-            opts.nprobe.max(1),
-            eff_sl,
-            k,
-            opts.filter,
-        )?;
+        let res = if let Some(ref mf) = opts.metadata_filter {
+            self.live.query_vector_scored_with_metadata(
+                query,
+                opts.nprobe.max(1),
+                eff_sl,
+                k,
+                opts.filter,
+                Some(mf),
+            )?
+        } else {
+            self.live.query_vector_scored_filtered(
+                query,
+                opts.nprobe.max(1),
+                eff_sl,
+                k,
+                opts.filter,
+            )?
+        };
         let t_fetch = Instant::now();
         let top_hits = &res.hits[..res.hits.len().min(k)];
         let hits = if let Some(ps) = self.passages.as_ref() {
@@ -826,6 +892,50 @@ impl ConcurrentMrlDatabase {
         Ok(ids)
     }
 
+    /// Non-blocking single-vector insert with optional structured metadata.
+    pub fn add_with_metadata(
+        &self,
+        vector: &[f32],
+        text: Option<&str>,
+        timestamp: u32,
+        source_mask: u32,
+        metadata: Option<&MetadataDoc>,
+    ) -> Result<u64, DbError> {
+        let (id, should_compact) = {
+            let mut db = self.inner.write();
+            let id = db.add_with_metadata(vector, text, timestamp, source_mask, metadata)?;
+            let should_compact = db.delta_len() >= self.compact_threshold;
+            (id, should_compact)
+        };
+        if should_compact {
+            self.trigger_compact();
+        }
+        Ok(id)
+    }
+
+    /// Non-blocking batch insert with optional structured metadata.
+    pub fn add_batch_with_metadata(
+        &self,
+        vectors: &[f32],
+        n: usize,
+        texts: Option<&[String]>,
+        timestamp: u32,
+        source_mask: u32,
+        metadata: Option<&[MetadataDoc]>,
+    ) -> Result<Vec<u64>, DbError> {
+        let (ids, should_compact) = {
+            let mut db = self.inner.write();
+            let ids =
+                db.add_batch_with_metadata(vectors, n, texts, timestamp, source_mask, metadata)?;
+            let should_compact = db.delta_len() >= self.compact_threshold;
+            (ids, should_compact)
+        };
+        if should_compact {
+            self.trigger_compact();
+        }
+        Ok(ids)
+    }
+
     /// Embed a modality input outside the database lock and live-append it.
     pub fn add_input(
         &self,
@@ -975,6 +1085,7 @@ mod tests {
                     nprobe: 16,
                     shortlist: 64,
                     filter: BlockFilter::default(),
+                    metadata_filter: None,
                 },
             )
             .unwrap();
@@ -1001,6 +1112,7 @@ mod tests {
                         time_hi: Some(6000),
                         source_mask: Some(source::CODE),
                     },
+                    metadata_filter: None,
                 },
             )
             .unwrap();
@@ -1065,6 +1177,7 @@ mod tests {
                     nprobe: 16,
                     shortlist: 64,
                     filter: BlockFilter::default(),
+                    metadata_filter: None,
                 },
             )
             .unwrap();
@@ -1112,6 +1225,7 @@ mod tests {
                     nprobe: 16,
                     shortlist: 128,
                     filter: BlockFilter::default(),
+                    metadata_filter: None,
                 },
                 Some(&gt),
             )
@@ -1137,6 +1251,7 @@ mod tests {
                     nprobe: 1,
                     shortlist: 128,
                     filter: BlockFilter::default(),
+                    metadata_filter: None,
                 },
                 Some(&gt),
             )
@@ -1175,6 +1290,7 @@ mod tests {
                                 nprobe: 16,
                                 shortlist: 64,
                                 filter: BlockFilter::default(),
+                                metadata_filter: None,
                             },
                         )
                         .unwrap();
@@ -1223,6 +1339,7 @@ mod tests {
                     nprobe: 16,
                     shortlist: 64,
                     filter: BlockFilter::default(),
+                    metadata_filter: None,
                 },
             )
             .unwrap();

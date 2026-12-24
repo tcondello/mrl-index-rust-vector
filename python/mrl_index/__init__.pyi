@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 import numpy as np
 import numpy.typing as npt
 
@@ -18,6 +18,7 @@ class MrlIndex:
         vectors: npt.NDArray[np.float32] | npt.NDArray[np.float16],
         texts: Sequence[str] | None = None,
         nlist: int | None = None,
+        metadata: Sequence[Mapping[str, str | int | bool]] | None = None,
     ) -> MrlIndex:
         """Build a new index from a 2D (N, D) float32/float16 NumPy array.
 
@@ -36,6 +37,9 @@ class MrlIndex:
         self,
         vectors: npt.NDArray[np.float32] | npt.NDArray[np.float16],
         texts: Sequence[str] | None = None,
+        timestamp: int = 0,
+        source_mask: int = 0,
+        metadata: Sequence[Mapping[str, str | int | bool]] | None = None,
     ) -> list[int]:
         """Live-append a 2D (M, D) float32/float16 batch into the WAL delta buffer."""
         ...
@@ -46,6 +50,10 @@ class MrlIndex:
         k: int = 10,
         nprobe: int = 64,
         shortlist: int = 1024,
+        time_lo: int | None = None,
+        time_hi: int | None = None,
+        source_mask: int | None = None,
+        filter: Mapping[str, Any] | str | None = None,
     ) -> (
         tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]
         | tuple[npt.NDArray[np.int64], npt.NDArray[np.float32], list[str]]
