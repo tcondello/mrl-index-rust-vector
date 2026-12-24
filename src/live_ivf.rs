@@ -1157,7 +1157,24 @@ impl LiveIvfIndex {
         Ok(())
     }
 
+    /// Whether `id` is currently live (not tombstoned) in either the delta buffer or main IVF slab.
+    pub fn is_live_id(&self, id: u64) -> bool {
+        if self.delta.contains_live_id(id) {
+            return true;
+        }
+        if let Ok(id_u32) = u32::try_from(id) {
+            if id_u32 != u32::MAX && self.ivf.row_perm.contains(&id_u32) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Promote delta into main IVF clusters (+ Stage-2 append).
+    ///
+    /// Rollback-safe: persists `blocks.bin` + `ivf.json` into locals before swapping onto `self`,
+    /// deduplicates any delta IDs already committed to `row_perm` (on compaction retry), and
+    /// returns an explicit error if any uncompacted delta ID precedes `stage2.meta().n`.
     pub fn compact_delta(&mut self) -> Result<CompactStats, LiveIvfError> {
         let t0 = Instant::now();
         if self.ivf.nlist == 0 {
@@ -1172,12 +1189,37 @@ impl LiveIvfIndex {
                 secs: t0.elapsed().as_secs_f64(),
             });
         }
-        let (ids, embs, ts_vec, src_vec) = self.delta.live_rows_with_meta();
+        let (raw_ids, raw_embs, raw_ts, raw_src) = self.delta.live_rows_with_meta();
+        let d = self.dims;
+        // Filter out any delta IDs already committed in `row_perm` (idempotent compaction retry).
+        let existing_main: HashSet<u64> = self
+            .ivf
+            .row_perm
+            .iter()
+            .copied()
+            .filter(|&r| r != u32::MAX)
+            .map(|r| r as u64)
+            .collect();
+        let mut ids = Vec::with_capacity(raw_ids.len());
+        let mut embs = Vec::with_capacity(raw_embs.len());
+        let mut ts_vec = Vec::with_capacity(raw_ts.len());
+        let mut src_vec = Vec::with_capacity(raw_src.len());
+        for (i, &id) in raw_ids.iter().enumerate() {
+            if existing_main.contains(&id) {
+                continue;
+            }
+            ids.push(id);
+            embs.extend_from_slice(&raw_embs[i * d..(i + 1) * d]);
+            ts_vec.push(raw_ts[i]);
+            src_vec.push(raw_src[i]);
+        }
         if ids.is_empty() {
             // Persist any main-slab tombstones and updated `next_id` before clearing WAL.
             if !self.delta.external_tombstones().is_empty() || self.ivf.next_id < self.next_id {
-                self.ivf.next_id = self.ivf.next_id.max(self.next_id);
-                self.save_main()?;
+                let mut next_ivf = self.ivf.clone();
+                next_ivf.next_id = next_ivf.next_id.max(self.next_id);
+                crate::ivf::save_ivf_index(&self.dir, &self.blocks, &next_ivf)?;
+                self.ivf = next_ivf;
             }
             self.delta.clear_atomic()?;
             return Ok(CompactStats {
@@ -1186,7 +1228,6 @@ impl LiveIvfIndex {
             });
         }
         let n = ids.len();
-        let d = self.dims;
         let nlist = self.ivf.nlist;
 
         let mut assigns = vec![0u16; n];
@@ -1208,42 +1249,43 @@ impl LiveIvfIndex {
             i += bsz;
         }
 
-        // Append Stage-2 rows FIRST (using the on-disk store's own `bits`) before mutating
-        // `self.blocks`/`self.ivf` or clearing `delta.wal`, so any I/O error leaves state intact.
+        // Strict Stage-2 ordinal check & append FIRST (using the on-disk store's own `bits`)
+        // before mutating `self.blocks`/`self.ivf` or clearing `delta.wal`.
         if self.config.stage2_rerank {
             if let Some(s2) = self.stage2.as_mut() {
                 let bits = s2.meta().bits;
-                // Append aligned by corpus-id ordinal (`expected_start..=max_id`), zero-padding
-                // any tombstoned delta gaps so sparse deltas remain ordinal-aligned in Stage-2.
                 let expected_start = s2.meta().n as u64;
-                if ids.iter().all(|&id| id >= expected_start) {
-                    let max_id = ids.iter().copied().max().unwrap();
-                    let n_append = (max_id - expected_start) as usize + 1;
-                    let mut off_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
-                    for (idx, &id) in ids.iter().enumerate() {
-                        off_to_idx.insert((id - expected_start) as usize, idx);
-                    }
-                    let zero = vec![0.0f32; d];
-                    s2.append_rows(
-                        |off| match off_to_idx.get(&off) {
-                            Some(&idx) => &embs[idx * d..(idx + 1) * d],
-                            None => &zero,
-                        },
-                        n_append,
-                        bits,
-                    )?;
-                } else {
-                    // Fall back only if out-of-order ids precede `s2.meta().n`.
-                    // Caller should rebuild stage2 for full parity when ids are sparse.
+                if let Some(&bad_id) = ids.iter().find(|&&id| id < expected_start) {
+                    return Err(LiveIvfError::Msg(format!(
+                        "compact_delta: uncompacted delta id {bad_id} < stage2.meta().n ({expected_start}); rebuild stage2.bin to restore ordinal alignment"
+                    )));
                 }
+                let max_id = ids.iter().copied().max().unwrap();
+                let n_append = (max_id - expected_start) as usize + 1;
+                let mut off_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
+                for (idx, &id) in ids.iter().enumerate() {
+                    off_to_idx.insert((id - expected_start) as usize, idx);
+                }
+                let zero = vec![0.0f32; d];
+                s2.append_rows(
+                    |off| match off_to_idx.get(&off) {
+                        Some(&idx) => &embs[idx * d..(idx + 1) * d],
+                        None => &zero,
+                    },
+                    n_append,
+                    bits,
+                )?;
             }
         }
 
+        // Build new blocks + repacked IVF into locals and persist to disk BEFORE swapping onto
+        // `self`, so a failed `save_ivf_index` leaves in-memory state consistent with disk.
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); nlist];
         for (j, &c) in assigns.iter().enumerate() {
             buckets[c as usize].push(j);
         }
-
+        let mut staged_blocks = self.blocks.clone();
+        let mut staged_ivf = self.ivf.clone();
         for (c, bucket) in buckets.iter().enumerate() {
             if bucket.is_empty() {
                 continue;
@@ -1262,16 +1304,16 @@ impl LiveIvfIndex {
                 let mut block = encode_block_with_fit(&refs, &ts, &src, d, Some(&self.eden));
                 block.header.coarse_cluster_id = c as u16;
                 block.recompute_crc();
-                self.blocks.push(block);
-                self.ivf.row_perm.extend_from_slice(&slot_rows);
+                staged_blocks.push(block);
+                staged_ivf.row_perm.extend_from_slice(&slot_rows);
             }
         }
+        Self::repack_blocks_by_cluster_in(&mut staged_blocks, &mut staged_ivf);
+        staged_ivf.next_id = staged_ivf.next_id.max(self.next_id);
 
-        self.repack_blocks_by_cluster();
-        self.ivf.next_id = self.ivf.next_id.max(self.next_id);
-
-        // Persist main slab atomically BEFORE clearing delta WAL for crash safety.
-        self.save_main()?;
+        crate::ivf::save_ivf_index(&self.dir, &staged_blocks, &staged_ivf)?;
+        self.blocks = staged_blocks;
+        self.ivf = staged_ivf;
         self.delta.clear_atomic()?;
         Ok(CompactStats {
             n_compacted: n,
@@ -1279,10 +1321,10 @@ impl LiveIvfIndex {
         })
     }
 
-    fn repack_blocks_by_cluster(&mut self) {
-        let nlist = self.ivf.nlist;
+    fn repack_blocks_by_cluster_in(blocks: &mut Vec<PaxBlock64>, ivf: &mut IvfIndex) {
+        let nlist = ivf.nlist;
         let mut buckets: Vec<Vec<(PaxBlock64, [u32; VECTORS_PER_BLOCK])>> = vec![Vec::new(); nlist];
-        for (bi, block) in self.blocks.iter().enumerate() {
+        for (bi, block) in blocks.iter().enumerate() {
             let c = block.header.coarse_cluster_id as usize;
             if c >= nlist {
                 continue;
@@ -1290,14 +1332,14 @@ impl LiveIvfIndex {
             let mut slots = [u32::MAX; VECTORS_PER_BLOCK];
             let base = bi * VECTORS_PER_BLOCK;
             for s in 0..VECTORS_PER_BLOCK {
-                if let Some(&r) = self.ivf.row_perm.get(base + s) {
+                if let Some(&r) = ivf.row_perm.get(base + s) {
                     slots[s] = r;
                 }
             }
             buckets[c].push((*block, slots));
         }
-        let mut new_blocks = Vec::new();
-        let mut new_perm = Vec::new();
+        let mut new_blocks = Vec::with_capacity(blocks.len());
+        let mut new_perm = Vec::with_capacity(ivf.row_perm.len());
         let mut ranges = Vec::with_capacity(nlist);
         for bucket in buckets {
             let start = new_blocks.len() as u32;
@@ -1307,9 +1349,9 @@ impl LiveIvfIndex {
             }
             ranges.push((start, new_blocks.len() as u32));
         }
-        self.blocks = new_blocks;
-        self.ivf.row_perm = new_perm;
-        self.ivf.cluster_ranges = ranges;
+        *blocks = new_blocks;
+        ivf.row_perm = new_perm;
+        ivf.cluster_ranges = ranges;
     }
 
     pub fn save_main(&self) -> Result<(), LiveIvfError> {

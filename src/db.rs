@@ -366,7 +366,14 @@ impl MrlDatabase {
     }
 
     /// Fetch a stored UTF-8 text/payload by corpus ID.
+    ///
+    /// Returns `Ok(None)` if no passage store is attached or if `id` has been soft-deleted
+    /// (tombstoned). Physical erasure of deleted payloads from append-only `passages.bin`
+    /// requires rebuilding/vacuuming the index.
     pub fn fetch_text(&self, id: u64) -> Result<Option<String>, DbError> {
+        if !self.live.is_live_id(id) {
+            return Ok(None);
+        }
         match self.passages.as_ref() {
             Some(ps) => Ok(Some(ps.fetch_text(id)?)),
             None => Ok(None),
@@ -374,6 +381,9 @@ impl MrlDatabase {
     }
 
     /// Live-append a single precomputed embedding (and optional UTF-8 text payload).
+    ///
+    /// WAL frames are flushed to the OS page cache by default (`EngineConfig::wal_sync_all = false`);
+    /// enable `wal_sync_all = true` or call `self.live().sync_delta()` for power-loss durability.
     pub fn add(
         &mut self,
         vector: &[f32],
@@ -388,6 +398,8 @@ impl MrlDatabase {
 
     /// Live-append a row-major `n × dims` batch of precomputed embeddings (and optional texts).
     ///
+    /// WAL frames are flushed to the OS page cache by default (`EngineConfig::wal_sync_all = false`);
+    /// enable `wal_sync_all = true` or call `self.live().sync_delta()` for power-loss durability.
     /// If `PassageStore` append or flush fails after vector insertion, newly inserted delta IDs
     /// are tombstoned so vector and passage stores remain consistent.
     pub fn add_batch(
@@ -477,7 +489,12 @@ impl MrlDatabase {
         self.add(&emb, payload, timestamp, source_mask)
     }
 
-    /// Soft-delete a vector by corpus ID (durable via WAL tombstone).
+    /// Soft-delete a vector by corpus ID (logged to `delta.wal`).
+    ///
+    /// WAL frames are flushed to the OS page cache by default (`EngineConfig::wal_sync_all = false`);
+    /// enable `wal_sync_all = true` or call `self.live().sync_delta()` for power-loss durability.
+    /// Tombstoned IDs are immediately hidden from search and [`Self::fetch_text`]; physical erasure
+    /// from append-only `passages.bin` requires rebuilding/vacuuming the index.
     pub fn delete(&mut self, id: u64) -> Result<bool, DbError> {
         Ok(self.live.tombstone(id)?)
     }
@@ -595,6 +612,8 @@ struct CompactionState {
 /// Concurrent `search()` / `search_input()` / `explain_search()` calls acquire shared read locks
 /// (`parking_lot::RwLock`) while `add()` / `add_batch()` / `add_input()` append directly to the
 /// WAL-backed delta buffer and return immediately (`< 1 ms`) without blocking on IVF compaction.
+/// By default (`EngineConfig::wal_sync_all = false`), WAL frames are flushed to the OS page cache;
+/// enable `wal_sync_all = true` or call `LiveIvfIndex::sync_delta()` for power-loss durability.
 /// Once `delta_len() >= compact_threshold`, a dedicated background worker thread compacts buffered
 /// delta rows into the main IVF slab + Stage-2 store.
 pub struct ConcurrentMrlDatabase {
