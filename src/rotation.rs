@@ -26,6 +26,8 @@ pub const ROTATION_VERSION: u32 = 1;
 /// (`<Q q, Q x> = <Q q, Q x - μ_rot> + <Q q, μ_rot>`).
 pub const ROTATION_VERSION_V2: u32 = 2;
 pub const ROTATION_HEADER_BYTES: usize = 16;
+/// Maximum supported rotation dimension (guards against crafted `u32` OOM allocations).
+pub const MAX_ROTATION_DIMS: usize = 16_384;
 pub const ROTATION_BIN_FILE: &str = "rotation.f32";
 pub const ROTATION_META_FILE: &str = "rotation.json";
 /// Cumulative variance threshold (`99.9%`) used for auto-rank `stage2_dims` selection.
@@ -507,10 +509,43 @@ impl OrthogonalRotation {
         }
         let rows = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
         let cols = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        if rows == 0 || cols == 0 || rows > MAX_ROTATION_DIMS || cols > MAX_ROTATION_DIMS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "rotation dims {rows}x{cols} out of allowed bounds [1, {MAX_ROTATION_DIMS}]"
+                ),
+            ));
+        }
         let n_elems = rows
             .checked_mul(cols)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "rotation dims overflow"))?;
-        let mut bytes = vec![0u8; n_elems * 4];
+        let mat_bytes = n_elems.checked_mul(4).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "rotation byte size overflow")
+        })?;
+        let mu_bytes_len = if version == ROTATION_VERSION_V2 {
+            rows.checked_mul(4).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "rotation mean size overflow")
+            })?
+        } else {
+            0
+        };
+        let expected_bytes = (ROTATION_HEADER_BYTES as u64)
+            .checked_add(mat_bytes as u64)
+            .and_then(|v| v.checked_add(mu_bytes_len as u64))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "rotation file size overflow")
+            })?;
+        let actual_bytes = f.metadata()?.len();
+        if actual_bytes < expected_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "truncated rotation.f32: file size {actual_bytes} < expected {expected_bytes} ({rows}x{cols} v{version})"
+                ),
+            ));
+        }
+        let mut bytes = vec![0u8; mat_bytes];
         f.read_exact(&mut bytes)?;
         let data: Vec<f32> = bytes
             .as_chunks::<4>()
@@ -521,7 +556,7 @@ impl OrthogonalRotation {
         let mut rot = Self::from_row_major(rows, cols, data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if version == ROTATION_VERSION_V2 {
-            let mut mu_bytes = vec![0u8; rows * 4];
+            let mut mu_bytes = vec![0u8; mu_bytes_len];
             f.read_exact(&mut mu_bytes)?;
             let mu: Vec<f32> = mu_bytes
                 .as_chunks::<4>()

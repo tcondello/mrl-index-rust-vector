@@ -52,33 +52,58 @@ impl LiveIvfIndex {
     /// and delta under `dir`.
     pub fn open(
         dir: impl AsRef<Path>,
+        config: EngineConfig,
+        eden: EdenFit,
+    ) -> Result<Self, LiveIvfError> {
+        Self::open_verified(dir, config, eden, false)
+    }
+
+    /// Like [`Self::open`], optionally verifying every `PaxBlock64` CRC32 checksum in `blocks.bin`
+    /// when `verify_crcs` is `true` (recommended for downloaded/untrusted indexes).
+    pub fn open_verified(
+        dir: impl AsRef<Path>,
         mut config: EngineConfig,
         eden: EdenFit,
+        verify_crcs: bool,
     ) -> Result<Self, LiveIvfError> {
         let dir = dir.as_ref().to_path_buf();
         let (mut blocks, mut ivf) = if dir.join("ivf.json").exists() {
-            crate::ivf::load_ivf_index(&dir)?
+            crate::ivf::load_ivf_index_verified(&dir, verify_crcs)?
         } else {
             (
                 Vec::new(),
                 IvfIndex::empty(config.embed_dims.max(crate::ivf::MRL_CENTROID_DIMS)),
             )
         };
-        ivf.ensure_mrl_prefix();
+        ivf.try_ensure_mrl_prefix()?;
         let dims = if ivf.cluster_dims > 0 {
             config.embed_dims = ivf.cluster_dims;
             ivf.cluster_dims
         } else {
             config.embed_dims
         };
+        if dims == 0 || dims > crate::ivf::MAX_EMBED_DIMS {
+            return Err(LiveIvfError::Msg(format!(
+                "index dims {dims} out of allowed bounds [1, {}]",
+                crate::ivf::MAX_EMBED_DIMS
+            )));
+        }
         let stage2 = if config.stage2_rerank {
             let p = dir.join("stage2.bin");
             if p.exists() {
-                Some(Stage2Store::open_with_mode(
+                let s2 = Stage2Store::open_with_mode(
                     p,
                     config.stage2_io_mode,
                     config.stage2_auto_mmap_bytes,
-                )?)
+                )?;
+                if s2.meta().dims > dims || s2.meta().stage2_dims > dims {
+                    return Err(LiveIvfError::Msg(format!(
+                        "stage2 dims ({}/{}) exceed index dims ({dims})",
+                        s2.meta().dims,
+                        s2.meta().stage2_dims
+                    )));
+                }
+                Some(s2)
             } else {
                 None
             }
@@ -115,11 +140,11 @@ impl LiveIvfIndex {
         }
         let rotation = match OrthogonalRotation::load_dir(&dir)? {
             Some(rot) => {
-                if rot.rows() != dims {
+                if rot.rows() != dims || rot.cols() != dims {
                     return Err(LiveIvfError::Msg(format!(
-                        "rotation rows {} != index dims {}",
+                        "rotation shape {}x{} != index dims {dims}x{dims}",
                         rot.rows(),
-                        dims
+                        rot.cols()
                     )));
                 }
                 rot
