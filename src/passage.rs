@@ -481,7 +481,78 @@ impl FsstPassageWriter {
     }
 }
 
+const DEFAULT_FSST_BOOTSTRAP_SAMPLES: &[&str] = &[
+    "The quick brown fox jumps over the lazy dog in local disk-backed vector search.",
+    "Retrieval-augmented generation with bitplane-transposed PaxBlock64 and Int8 Stage-2.",
+    "{\"uri\":\"file:///data/docs/notes.md\",\"modality\":\"text\",\"tags\":[\"architecture\",\"rust\"]}",
+    "fn query_vector_scored(&self, query: &[f32], nprobe: usize, shortlist_cand: usize) -> Result<ScoredQueryResult>",
+    "SIMD FastScan lookup tables with FP32 accumulation and ragged token batching.",
+    "According to the quarterly report, operating margin expanded by 240 basis points year over year.",
+    "How do I configure authentication, rate limiting, and structured JSON logging in an HTTP service?",
+    "Multimodal image, audio, video, and document embeddings indexed in a unified vector collection.",
+    "Matryoshka representation learning concentrates semantic variance into leading prefix coordinates.",
+    "Background delta compaction promotes WAL-backed vectors into coarse IVF clusters without blocking readers.",
+    "Applications and services query local vector indexes over embedded Rust APIs or Python bindings.",
+    "Timestamp filtering, URI prefixes, and metadata predicates prune macro-blocks before Stage-2 rescoring.",
+];
+
 impl PassageStore {
+    /// Open an existing [`PassageStore`], or initialize per-passage `FSST` compression
+    /// (`fsst.table` + `manifest.json` with `passages_fsst: true`) when creating a new store
+    /// so every passage from ordinal `0` onward is FSST-compressed with 28-byte v2 metadata headers.
+    pub fn open_or_init_fsst(
+        dir: impl AsRef<Path>,
+        sample_texts: &[&str],
+    ) -> Result<Self, PassageError> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let manifest_path = dir.join("manifest.json");
+        let idx_path = dir.join("passages.idx");
+        let already_has_rows = idx_path
+            .metadata()
+            .map(|m| m.len() >= INDEX_ENTRY_BYTES as u64)
+            .unwrap_or(false);
+        if !manifest_path.exists() && !already_has_rows {
+            let mut train_slices: Vec<&[u8]> = sample_texts
+                .iter()
+                .filter(|s| !s.is_empty())
+                .take(DEFAULT_FSST_SAMPLE_N)
+                .map(|s| s.as_bytes())
+                .collect();
+            if train_slices.len() < 8 {
+                for &seed in DEFAULT_FSST_BOOTSTRAP_SAMPLES {
+                    train_slices.push(seed.as_bytes());
+                }
+            }
+            let (codec, train_ms) = FsstCodec::train(&train_slices)?;
+            let table_bytes = codec.to_table_bytes();
+            std::fs::write(dir.join(FSST_TABLE_FILE), &table_bytes)?;
+            let manifest = PassageManifest {
+                passages_zstd: false,
+                passages_fsst: true,
+                dict_file: FSST_TABLE_FILE.into(),
+                dict_bytes: table_bytes.len(),
+                n: 0,
+                zstd_level: DEFAULT_ZSTD_LEVEL,
+                codec: Some("fsst".into()),
+                chunk_target: None,
+                fsst_train_ms: Some(train_ms),
+                fsst_n_symbols: Some(codec.n_symbols()),
+                zstd_train_ms: None,
+            };
+            std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+        }
+        Self::open(dir)
+    }
+
+    /// Flush buffered bytes and `sync_data` both `passages.bin` and `passages.idx`.
+    pub fn sync_all(&mut self) -> Result<(), PassageError> {
+        self.flush()?;
+        self.data.sync_data()?;
+        self.idx.sync_data()?;
+        Ok(())
+    }
+
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, PassageError> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
@@ -1839,5 +1910,67 @@ mod tests {
         assert!(reopened.is_fsst());
         assert_eq!(reopened.len(), 8);
         assert_eq!(reopened.fetch_text(0).unwrap(), "");
+    }
+
+    #[test]
+    fn open_or_init_fsst_compresses_from_ordinal_zero_and_sync_all_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let fdir = dir.path().join("fsst_init");
+
+        // Empty store initialized with default bootstrap samples compresses ordinal 0 via FSST.
+        let mut store = PassageStore::open_or_init_fsst(&fdir, &[]).unwrap();
+        assert!(store.is_fsst());
+        assert!(store.fsst_n_symbols().unwrap_or(0) > 0);
+        let orig_table_len = store.fsst_table_len().unwrap();
+
+        let id0 = store
+            .append(PassageRecord {
+                id: 0,
+                text: "ordinal zero passage compressed immediately with FSST symbol table".into(),
+                timestamp: 1_700_000_000,
+                source: crate::block::source::IMAGE,
+                meta: serde_json::json!({"uri": "file:///data/img0.png"}),
+                tokens: vec![10, 20, 30],
+            })
+            .unwrap();
+        assert_eq!(id0, 0);
+        let id1 = store
+            .append(PassageRecord {
+                id: 0,
+                text: "second multimodal record with audio source bit".into(),
+                timestamp: 1_700_000_005,
+                source: crate::block::source::AUDIO | crate::block::source::VIDEO,
+                meta: serde_json::json!({"duration_ms": 2500}),
+                tokens: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(id1, 1);
+        store.sync_all().unwrap();
+        drop(store);
+
+        // Reopen via `open_or_init_fsst` with different samples — existing manifest/table must win.
+        let reopened =
+            PassageStore::open_or_init_fsst(&fdir, &["ignored sample on existing store"]).unwrap();
+        assert!(reopened.is_fsst());
+        assert_eq!(reopened.fsst_table_len().unwrap(), orig_table_len);
+        assert_eq!(reopened.len(), 2);
+
+        let rec0 = reopened.fetch_record(0).unwrap();
+        assert_eq!(
+            rec0.text,
+            "ordinal zero passage compressed immediately with FSST symbol table"
+        );
+        assert_eq!(rec0.timestamp, 1_700_000_000);
+        assert_eq!(rec0.source, crate::block::source::IMAGE);
+        assert_eq!(rec0.meta["uri"], "file:///data/img0.png");
+        assert_eq!(rec0.tokens, vec![10, 20, 30]);
+
+        let rec1 = reopened.fetch_record(1).unwrap();
+        assert_eq!(rec1.text, "second multimodal record with audio source bit");
+        assert_eq!(
+            rec1.source,
+            crate::block::source::AUDIO | crate::block::source::VIDEO
+        );
+        assert_eq!(rec1.meta["duration_ms"], 2500);
     }
 }

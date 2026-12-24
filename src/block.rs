@@ -26,6 +26,9 @@ pub mod source {
     pub const EMAIL: u32 = 1 << 1;
     pub const CODE: u32 = 1 << 2;
     pub const DOC: u32 = 1 << 3;
+    pub const IMAGE: u32 = 1 << 4;
+    pub const AUDIO: u32 = 1 << 5;
+    pub const VIDEO: u32 = 1 << 6;
 }
 
 /// 64-byte cache-line header with temporal / tombstone metadata.
