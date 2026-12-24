@@ -13,10 +13,7 @@ use crate::block::{source, PaxBlock64, VECTORS_PER_BLOCK};
 use crate::config::EngineConfig;
 use crate::delta::{DeltaBuffer, DeltaError};
 use crate::eden::EdenFit;
-use crate::ivf::{
-    assign_centroids_auto_batch, scan_ivf_blocks_with_clusters_filtered, BlockSlab, IvfIndex,
-    ASSIGN_BATCH,
-};
+use crate::ivf::{assign_centroids_auto_batch, BlockSlab, IvfIndex, ASSIGN_BATCH};
 use crate::pipeline::QueryPipeline;
 use crate::quantize::encode_block_with_fit;
 use crate::rotation::OrthogonalRotation;
