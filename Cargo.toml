@@ -9,15 +9,12 @@ readme = "README.md"
 keywords = ["vector-search", "rag", "bitplane", "ann", "retrieval"]
 categories = ["database-implementations", "science"]
 exclude = [
-    "hf_jobs/",
-    "modal/",
-    "reports/",
+    "research/",
     "data/",
     "docs/",
     "benchmarks/",
     "python/",
     "notebooks/",
-    "formal/",
     ".github/",
     "AGENTS.md",
 ]

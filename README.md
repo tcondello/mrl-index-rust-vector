@@ -274,5 +274,6 @@ Explicit overrides remain available on `EngineConfig` (`Stage2QuantMode::Full4Bi
 | Doc | Topic |
 | :--- | :--- |
 | [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | Architecture overview |
+| [`docs/ON_DISK_FORMAT.md`](docs/ON_DISK_FORMAT.md) | Byte-level on-disk layout & crash-recovery spec |
 | [`docs/PRIMITIVES_AND_COMPOSITION.md`](docs/PRIMITIVES_AND_COMPOSITION.md) | Scan stages & pipeline composition |
 | [`benchmarks/SKILL.md`](benchmarks/SKILL.md) | Canonical benchmarking playbook & metric definitions |
