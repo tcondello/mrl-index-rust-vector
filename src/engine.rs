@@ -80,6 +80,10 @@ pub struct QueryResult {
     pub stats: QueryStats,
 }
 
+#[deprecated(
+    since = "0.4.0",
+    note = "Legacy flat-segment engine without IVF, Q_init, or Stage-2; use `MrlDatabase` / `LiveIvfIndex` instead."
+)]
 pub struct IndexEngine {
     dir: PathBuf,
     config: EngineConfig,
@@ -95,6 +99,7 @@ pub struct IndexEngine {
     eden_fit: Mutex<Option<EdenFit>>,
 }
 
+#[allow(deprecated)]
 impl IndexEngine {
     pub fn create(dir: impl AsRef<Path>, config: EngineConfig) -> Result<Self, EngineError> {
         config.validate().map_err(EngineError::Config)?;

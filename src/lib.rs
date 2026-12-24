@@ -50,6 +50,7 @@ pub use encoder::EdenDualEncoder;
 pub use encoder::{
     AugmentedEncoder, EdenPrefixEncoder, Encoder, FusedPackedEncoder, QuantizeEncoder,
 };
+#[allow(deprecated)]
 pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};
 #[cfg(feature = "embed-gemma")]
 pub use gemma_embed::{Gemma2Config, Gemma2Embedder, PrefixKVCache};

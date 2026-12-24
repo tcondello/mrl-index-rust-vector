@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 //! Reproducible recall / latency / ingest benchmark suite.
 //!
 //! Primary path: Modal-generated **MRL** embeddings from

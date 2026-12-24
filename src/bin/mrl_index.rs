@@ -1,14 +1,17 @@
-//! CLI for mrl-index: init, ingest, query, demo, bench.
+//! CLI for mrl-index: init, ingest, query, demo, bench (backed by `MrlDatabase`).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use mrl_index::block::source;
-use mrl_index::config::{EngineConfig, PrefixCodec, SlabResidency, StrataDepth};
+use mrl_index::config::{EngineConfig, StrataDepth};
 use mrl_index::gemma_embed::Gemma2Embedder;
-use mrl_index::IndexEngine;
+use mrl_index::{
+    BlockFilter, EmbedInput, HashingEmbedder, MrlDatabase, SearchOpts, VectorEmbedder,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -23,18 +26,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Create a new index directory.
+    /// Create a new empty bootstrap `MrlDatabase` directory.
     Init {
         dir: PathBuf,
         #[arg(long)]
         dims: Option<usize>,
-        #[arg(long, default_value = "full_64b")]
-        strata: String,
-        #[arg(long, default_value_t = 256)]
-        shortlist: usize,
-        /// Prefix codebook: `eden_prod` (default) or `minmax4` (legacy).
-        #[arg(long, default_value = "eden_prod")]
-        prefix_codec: String,
         /// Opt-in to local `google/embeddinggemma-2` (768-d) instead of the default demo `HashingEmbedder`.
         #[arg(long)]
         gemma2: bool,
@@ -50,9 +46,10 @@ enum Cmd {
         source: String,
         #[arg(long, default_value_t = 0)]
         timestamp: u32,
+        /// Compact delta WAL into main IVF + Stage-2 slabs after ingesting.
         #[arg(long)]
         flush: bool,
-        /// Opt-in to local `google/embeddinggemma-2` (768-d) + fused `PaxBlock64` ingestion.
+        /// Opt-in to local `google/embeddinggemma-2` (768-d).
         #[arg(long)]
         gemma2: bool,
         /// Optional path to `google/embeddinggemma-2` snapshot dir (overrides `GEMMA2_SNAPSHOT` / HF cache).
@@ -63,18 +60,26 @@ enum Cmd {
     Query {
         dir: PathBuf,
         query: String,
+        #[arg(long, default_value_t = 10)]
+        k: usize,
+        #[arg(long, default_value_t = 64)]
+        nprobe: usize,
+        #[arg(long, default_value_t = 1024)]
+        shortlist: usize,
         #[arg(long)]
         time_lo: Option<u32>,
         #[arg(long)]
         time_hi: Option<u32>,
-        /// Opt-in to local `google/embeddinggemma-2` (768-d) + `u32` token shortlist reranking.
+        #[arg(long)]
+        source: Option<String>,
+        /// Opt-in to local `google/embeddinggemma-2` (768-d).
         #[arg(long)]
         gemma2: bool,
         /// Optional path to `google/embeddinggemma-2` snapshot dir (overrides `GEMMA2_SNAPSHOT` / HF cache).
         #[arg(long)]
         gemma2_snapshot: Option<PathBuf>,
     },
-    /// Synthetic end-to-end demo (ingest + query + timings).
+    /// Synthetic end-to-end demo (build + query + timings).
     Demo {
         #[arg(long, default_value = "/tmp/mrl-index-demo")]
         dir: PathBuf,
@@ -98,26 +103,6 @@ enum Cmd {
     },
 }
 
-fn parse_strata(s: &str) -> Result<StrataDepth> {
-    match s {
-        #[cfg(feature = "ablation")]
-        "l0_only" | "L0_ONLY" => Ok(StrataDepth::L0Only),
-        #[cfg(not(feature = "ablation"))]
-        "l0_only" | "L0_ONLY" => bail!("l0_only requires the `ablation` feature"),
-        "l1_rabitq" | "L1_RABITQ" => Ok(StrataDepth::L1Rabitq),
-        "full_64b" | "FULL_64B" => Ok(StrataDepth::Full64b),
-        other => bail!("unknown strata depth: {other}"),
-    }
-}
-
-fn parse_prefix_codec(s: &str) -> Result<PrefixCodec> {
-    Ok(match s {
-        "eden_prod" | "eden" | "EDEN_PROD" => PrefixCodec::EdenProd,
-        "minmax4" | "minmax" | "MINMAX4" => PrefixCodec::MinMax4,
-        other => bail!("unknown prefix codec: {other} (expected eden_prod|minmax4)"),
-    })
-}
-
 fn parse_source(s: &str) -> u32 {
     match s.to_lowercase().as_str() {
         "slack" => source::SLACK,
@@ -127,33 +112,31 @@ fn parse_source(s: &str) -> u32 {
     }
 }
 
+fn build_embedder(
+    dims: usize,
+    use_gemma2: bool,
+    gemma2_snapshot: Option<&std::path::Path>,
+) -> Result<Arc<dyn VectorEmbedder>> {
+    if use_gemma2 {
+        if dims != 768 {
+            bail!("--gemma2 requires a 768-d index (got dims={dims})");
+        }
+        let embedder = Gemma2Embedder::from_default_or_path(gemma2_snapshot)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(Arc::new(embedder))
+    } else {
+        Ok(Arc::new(HashingEmbedder::new(dims)))
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Init {
-            dir,
-            dims,
-            strata,
-            shortlist,
-            prefix_codec,
-            gemma2,
-        } => {
-            let strata_depth = parse_strata(&strata)?;
-            let cfg = EngineConfig {
-                embed_dims: dims.unwrap_or(768),
-                strata_depth,
-                #[cfg(feature = "ablation")]
-                allow_l0_ablation: matches!(strata_depth, StrataDepth::L0Only),
-                shortlist_cand: shortlist,
-                prefix_codec: parse_prefix_codec(&prefix_codec)?,
-                use_gemma2: gemma2,
-                ..EngineConfig::default()
-            };
-            let dims_v = cfg.embed_dims;
-            let prefix_v = cfg.prefix_codec;
-            IndexEngine::create(&dir, cfg)?;
+        Cmd::Init { dir, dims, gemma2 } => {
+            let dims_v = dims.unwrap_or(768);
+            MrlDatabase::create_bootstrap(&dir, dims_v, true, gemma2)?;
             println!(
-                "initialized mrl-index at {} (dims={}, prefix={prefix_v:?}, embedder={})",
+                "initialized mrl-index (MrlDatabase) at {} (dims={}, embedder={})",
                 dir.display(),
                 dims_v,
                 if gemma2 {
@@ -173,29 +156,20 @@ fn main() -> Result<()> {
             gemma2,
             gemma2_snapshot,
         } => {
-            let mut engine = IndexEngine::open(&dir)?;
-            if gemma2 || engine.config().use_gemma2 {
-                if engine.config().embed_dims != 768 {
-                    bail!(
-                        "--gemma2 requires a 768-d index (index at {} has embed_dims={}); initialize with `mrl-index init --gemma2`",
-                        dir.display(),
-                        engine.config().embed_dims
-                    );
-                }
-                let embedder = Gemma2Embedder::from_default_or_path(gemma2_snapshot.as_deref())
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                engine = engine.with_gemma2_embedder(embedder);
-            }
+            let mut db = MrlDatabase::open(&dir)?;
+            let use_g2 = gemma2 || db.live().config.use_gemma2;
+            let embedder = build_embedder(db.dims(), use_g2, gemma2_snapshot.as_deref())?;
+            db = db.with_embedder(embedder)?;
+
             let src = parse_source(&source);
             let mut n = 0usize;
             if let Some(t) = text {
-                engine.ingest(t, timestamp, src)?;
+                db.add_input(&EmbedInput::Text(&t), Some(&t), timestamp, src)?;
                 n += 1;
             }
             if let Some(path) = file {
                 let body = std::fs::read_to_string(&path)
                     .with_context(|| format!("read {}", path.display()))?;
-                let mut batch_items: Vec<(String, u32, u32)> = Vec::new();
                 for (i, line) in body.lines().enumerate() {
                     let line = line.trim();
                     if line.is_empty() {
@@ -206,58 +180,56 @@ fn main() -> Result<()> {
                     } else {
                         timestamp
                     };
-                    batch_items.push((line.to_string(), ts, src));
-                }
-                n += batch_items.len();
-                if !batch_items.is_empty() {
-                    engine.ingest_batch(&batch_items)?;
+                    db.add_input(&EmbedInput::Text(line), Some(line), ts, src)?;
+                    n += 1;
                 }
             }
-            if flush {
-                engine.flush()?;
+            if flush && db.delta_len() > 0 {
+                db.compact()?;
             }
-            println!("ingested {n} passages (total {})", engine.passage_count());
+            println!("ingested {n} passages (total live={})", db.len());
         }
         Cmd::Query {
             dir,
             query,
+            k,
+            nprobe,
+            shortlist,
             time_lo,
             time_hi,
+            source,
             gemma2,
             gemma2_snapshot,
         } => {
-            let mut engine = IndexEngine::open(&dir)?;
-            if gemma2 || engine.config().use_gemma2 {
-                if engine.config().embed_dims != 768 {
-                    bail!(
-                        "--gemma2 requires a 768-d index (index at {} has embed_dims={})",
-                        dir.display(),
-                        engine.config().embed_dims
-                    );
-                }
-                let embedder = Gemma2Embedder::from_default_or_path(gemma2_snapshot.as_deref())
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                engine = engine.with_gemma2_embedder(embedder);
-            }
-            let result = engine.query_filtered(&query, time_lo, time_hi)?;
+            let mut db = MrlDatabase::open(&dir)?;
+            let use_g2 = gemma2 || db.live().config.use_gemma2;
+            let embedder = build_embedder(db.dims(), use_g2, gemma2_snapshot.as_deref())?;
+            db = db.with_embedder(embedder)?;
+
+            let opts = SearchOpts {
+                k,
+                nprobe,
+                shortlist,
+                filter: BlockFilter {
+                    time_lo,
+                    time_hi,
+                    source_mask: source.as_deref().map(parse_source),
+                },
+            };
+            let t0 = Instant::now();
+            let result = db.search_input(&EmbedInput::Text(&query), opts)?;
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
             println!(
-                "query ok — total {:.2} ms (embed {:.2} | scan {:.2} | fetch {:.2} | rerank {:.2})  blocks={} shortlist={}",
-                result.stats.total_ms,
-                result.stats.embed_ms,
-                result.stats.scan_ms,
-                result.stats.fetch_ms,
-                result.stats.rerank_ms,
-                result.stats.blocks_scanned,
-                result.stats.shortlist
+                "query ok — total {:.2} ms (centroid {:.2} | scan {:.2} | stage2 {:.2} | fetch {:.2})",
+                total_ms, result.centroid_ms, result.scan_ms, result.stage2_ms, result.fetch_ms
             );
             for (rank, hit) in result.hits.iter().enumerate() {
-                let preview: String = hit.text.chars().take(96).collect();
+                let preview: String = hit.text.as_deref().unwrap_or("").chars().take(96).collect();
                 println!(
-                    "{:>2}. id={}  exact={:.4}  scan={:.4}  {}",
+                    "{:>2}. id={}  score={:.4}  {}",
                     rank + 1,
-                    hit.passage_id,
-                    hit.exact_score,
-                    hit.scan_score,
+                    hit.id,
+                    hit.score,
                     preview
                 );
             }
@@ -279,26 +251,25 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn demo_corpus(n: usize) -> Vec<(String, u32, u32)> {
+fn demo_corpus(n: usize) -> Vec<String> {
     let topics = [
-        ("rust ownership borrow checker lifetimes", source::CODE),
-        ("slack standup yesterday blockers", source::SLACK),
-        ("email invoice payment q3 budget", source::EMAIL),
-        ("vector search bitplane popcnt simd", source::DOC),
-        ("matryoshka representation learning mrl", source::DOC),
-        ("apple silicon mlx embedding gemma", source::DOC),
-        ("cauchy schwarz pruning upper bound", source::DOC),
-        ("passage index jsonl zero copy fetch", source::CODE),
-        ("ring buffer append only flush block", source::CODE),
-        ("rag latency budget personal workstation", source::DOC),
+        "rust ownership borrow checker lifetimes",
+        "slack standup yesterday blockers",
+        "email invoice payment q3 budget",
+        "vector search bitplane popcnt simd",
+        "matryoshka representation learning mrl",
+        "apple silicon mlx embedding gemma",
+        "cauchy schwarz pruning upper bound",
+        "passage index jsonl zero copy fetch",
+        "ring buffer append only flush block",
+        "rag latency budget personal workstation",
     ];
     (0..n)
         .map(|i| {
-            let (topic, src) = topics[i % topics.len()];
-            let text = format!(
+            let topic = topics[i % topics.len()];
+            format!(
                 "doc-{i}: {topic} — note {i} discusses practical details for local retrieval systems and workstation RAG."
-            );
-            (text, (1_700_000_000 + i) as u32, src)
+            )
         })
         .collect()
 }
@@ -313,43 +284,29 @@ fn run_demo(
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;
     }
-    let cfg = EngineConfig {
-        embed_dims: dims,
-        strata_depth: StrataDepth::Full64b,
-        slab_residency: SlabResidency::MmapWillneed,
-        shortlist_cand: 256,
-        final_top_k: 5,
-        use_gemma2: gemma2,
-        ..EngineConfig::default()
-    };
-
+    let embedder = build_embedder(dims, gemma2, gemma2_snapshot.as_deref())?;
     println!(
-        "mrl-index demo — {docs} docs, dims={dims}, embedder={}",
-        if gemma2 {
-            "google/embeddinggemma-2"
-        } else {
-            "hashing-demo"
-        }
+        "mrl-index demo (MrlDatabase) — {docs} docs, dims={dims}, embedder={}",
+        embedder.name()
     );
-    let mut engine = IndexEngine::create(&dir, cfg)?;
-    if gemma2 {
-        let embedder = Gemma2Embedder::from_default_or_path(gemma2_snapshot.as_deref())
-            .map_err(|e| anyhow::anyhow!(e))?;
-        engine = engine.with_gemma2_embedder(embedder);
-    }
 
     let corpus = demo_corpus(docs);
     let t_ing = Instant::now();
-    engine.ingest_batch(&corpus)?;
-    engine.flush()?;
-    let ingest_ms = t_ing.elapsed().as_secs_f64() * 1000.0;
+    let inputs: Vec<EmbedInput<'_>> = corpus.iter().map(|s| EmbedInput::Text(s)).collect();
+    let embs = embedder.embed_docs_batch(&inputs)?;
+    let mut flat = Vec::with_capacity(docs * dims);
+    for e in embs {
+        flat.extend_from_slice(&e);
+    }
+    let db = MrlDatabase::build_from_slice(&dir, &flat, docs, dims, Some(&corpus), None)?
+        .with_embedder(embedder)?;
+    let build_ms = t_ing.elapsed().as_secs_f64() * 1000.0;
 
     println!(
-        "ingested {} passages into {} PaxBlock64 macro-blocks in {:.1} ms ({:.0} docs/s)",
-        engine.passage_count(),
-        engine.block_count(),
-        ingest_ms,
-        docs as f64 / (ingest_ms / 1000.0)
+        "built {} passages in {:.1} ms ({:.0} docs/s)",
+        db.len(),
+        build_ms,
+        docs as f64 / (build_ms / 1000.0)
     );
 
     let queries = [
@@ -358,23 +315,27 @@ fn run_demo(
         "mlx embedding on apple silicon",
         "slack standup blockers",
     ];
-
     for q in queries {
-        let result = engine.query(q)?;
+        let t0 = Instant::now();
+        let result = db.search_input(
+            &EmbedInput::Text(q),
+            SearchOpts {
+                k: 5,
+                nprobe: 32,
+                shortlist: 256,
+                filter: BlockFilter::default(),
+            },
+        )?;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!();
         println!("Q: {q}");
         println!(
-            "   {:.2} ms total  [embed {:.2} | scan {:.2} | fetch {:.2} | rerank {:.2}]  shortlist={}",
-            result.stats.total_ms,
-            result.stats.embed_ms,
-            result.stats.scan_ms,
-            result.stats.fetch_ms,
-            result.stats.rerank_ms,
-            result.stats.shortlist
+            "   {:.2} ms total  [centroid {:.2} | scan {:.2} | stage2 {:.2} | fetch {:.2}]",
+            total_ms, result.centroid_ms, result.scan_ms, result.stage2_ms, result.fetch_ms
         );
         for (i, hit) in result.hits.iter().enumerate() {
-            let preview: String = hit.text.chars().take(72).collect();
-            println!("   {:>2}. [{:.3}] {}", i + 1, hit.exact_score, preview);
+            let preview: String = hit.text.as_deref().unwrap_or("").chars().take(72).collect();
+            println!("   {:>2}. [{:.3}] {}", i + 1, hit.score, preview);
         }
     }
 
@@ -385,7 +346,6 @@ fn run_demo(
 
 fn run_bench(blocks: usize, dims: usize) -> Result<()> {
     use mrl_index::block::PaxBlock64;
-    use mrl_index::config::EngineConfig;
     use mrl_index::eden::EdenFit;
     use mrl_index::quantize::encode_block_with_fit;
     use mrl_index::scan::{scan_blocks, QueryPlan};
@@ -409,7 +369,6 @@ fn run_bench(blocks: usize, dims: usize) -> Result<()> {
             for x in &mut v {
                 *x = rng.gen_range(-1.0..1.0);
             }
-            // l2 normalize
             let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
             for x in &mut v {
                 *x /= n;
