@@ -10,13 +10,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::block::source;
+use crate::block::{source, MRL_PREFIX_DIMS, RABITQ_DIMS};
 use crate::builder::{BuildFromFilesOpts, BuiltIndex, IndexBuilder, StreamDtype};
-use crate::config::EngineConfig;
+use crate::config::{EngineConfig, PassageCompression, Stage2IoMode};
 use crate::eden::EdenFit;
 use crate::embed::HashingEmbedder;
 use crate::live_ivf::{CompactStats, LiveIvfError, LiveIvfIndex, QueryDiagnostics};
-use crate::passage::{PassageError, PassageRecord, PassageStore};
+use crate::passage::{FsstPassageWriter, PassageError, PassageRecord, PassageStore};
+use crate::rotation::OrthogonalRotation;
 use crate::scan::BlockFilter;
 
 /// Errors returned by [`MrlDatabase`] and [`VectorEmbedder`].
@@ -164,6 +165,78 @@ impl MrlDatabase {
             passages: built.passages,
             embedder: None,
         }
+    }
+
+    /// Create an empty bootstrap database ready for incremental `add()` / `add_input()` inserts.
+    ///
+    /// Automatically promotes to IVF + Stage-2 on `compact()` or once `ivf_auto_promote_threshold`
+    /// is reached.
+    pub fn create_bootstrap(
+        dir: impl AsRef<Path>,
+        dims: usize,
+        with_texts: bool,
+        use_gemma2: bool,
+    ) -> Result<Self, DbError> {
+        let min_dims = MRL_PREFIX_DIMS + RABITQ_DIMS;
+        if dims < min_dims {
+            return Err(DbError::Msg(format!(
+                "embedding dims must be >= {min_dims}, got {dims}"
+            )));
+        }
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)?;
+        for stale in ["delta", "passages"] {
+            let p = dir.join(stale);
+            if p.exists() {
+                fs::remove_dir_all(&p)?;
+            }
+        }
+        let cfg = EngineConfig {
+            embed_dims: dims,
+            use_gemma2,
+            ivf_nlist: Some(0),
+            ivf_nprobe: Some(1),
+            stage2_rerank: true,
+            stage2_bits: 8,
+            stage2_top_k: 256,
+            stage2_io_mode: Stage2IoMode::ParallelPread,
+            passage_compression: PassageCompression::Fsst,
+            ..EngineConfig::default()
+        };
+        cfg.validate().map_err(DbError::Msg)?;
+        let cfg_json = serde_json::to_string_pretty(&cfg)
+            .map_err(|e| DbError::Msg(format!("serialize config.json: {e}")))?;
+        fs::write(dir.join("config.json"), cfg_json)?;
+
+        let eden = EdenFit::default_prefix(cfg.eden_seed);
+        eden.save_json(dir.join("eden_prefix.json"))
+            .map_err(|e| DbError::Msg(format!("save eden_prefix.json: {e}")))?;
+        let mut eye = vec![0.0f32; dims * dims];
+        for i in 0..dims {
+            eye[i * dims + i] = 1.0;
+        }
+        let rot = OrthogonalRotation::from_row_major(dims, dims, eye).map_err(DbError::Msg)?;
+        let live = LiveIvfIndex::create_bootstrap(dir, cfg, eden, rot)?;
+
+        let passages = if with_texts {
+            let pdir = dir.join("passages");
+            let seed_samples: &[&[u8]] = &[
+                b"the quick brown fox jumps over the lazy dog",
+                b"local vector database retrieval passage text",
+                b"rust embedding index search query document",
+            ];
+            let writer = FsstPassageWriter::create(&pdir, seed_samples)?;
+            writer.finish()?;
+            Some(PassageStore::open(&pdir)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            live,
+            passages,
+            embedder: None,
+        })
     }
 
     /// Build a zero-config index from an in-memory row-major `n × dims` `f32` slice.

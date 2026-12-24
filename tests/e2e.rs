@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use mrl_index::block::source;
 use mrl_index::config::{EngineConfig, StrataDepth};
 use mrl_index::IndexEngine;
