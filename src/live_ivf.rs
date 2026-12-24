@@ -1310,7 +1310,7 @@ impl LiveIvfIndex {
                 staged_ivf.row_perm.extend_from_slice(&slot_rows);
             }
         }
-        Self::repack_blocks_by_cluster_in(&mut staged_blocks, &mut staged_ivf);
+        Self::repack_blocks_by_cluster_in(staged_blocks.make_owned(), &mut staged_ivf);
         staged_ivf.next_id = staged_ivf.next_id.max(self.next_id);
 
         crate::ivf::save_ivf_index(&self.dir, &staged_blocks, &staged_ivf)?;
