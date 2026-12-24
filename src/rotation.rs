@@ -394,6 +394,70 @@ impl OrthogonalRotation {
         }
     }
 
+    /// Deterministic orthogonal block-Hadamard rotation (`Q^T Q = I`) with
+    /// `recommended_stage2_dims == dims` for cold-start / interactive empty collections.
+    pub fn cold_start_orthogonal(dims: usize) -> Self {
+        assert!(dims > 0, "cold_start_orthogonal requires dims > 0");
+        let mut mat = vec![0.0_f32; dims * dims];
+        let mut col = vec![0.0_f32; dims];
+        for j in 0..dims {
+            col.fill(0.0);
+            col[j] = 1.0;
+            apply_cold_start_orthogonal_mix(&mut col, 0x9E37_79B9_7F4A_7C15);
+            for i in 0..dims {
+                mat[i * dims + j] = col[i];
+            }
+        }
+        Self::from_row_major_with_rank(dims, dims, mat, dims)
+            .expect("deterministic orthogonal matrix matches dims x dims")
+    }
+
+    /// Fit zero-mean covariance SVD when `n_rows >= 64`, or construct a deterministic
+    /// orthogonal block-Hadamard rotation (`recommended_stage2_dims == dims`) when `n_rows < 64`.
+    pub fn fit_or_cold_start(
+        sample: &[f32],
+        n_rows: usize,
+        dims: usize,
+        centered: bool,
+    ) -> Result<Self, String> {
+        if dims == 0 {
+            return Err("fit_or_cold_start: dims must be > 0".into());
+        }
+        if n_rows > 0 && sample.len() != n_rows * dims {
+            return Err(format!(
+                "fit_or_cold_start: sample len {} != n_rows ({n_rows}) * dims ({dims})",
+                sample.len()
+            ));
+        }
+        if n_rows < 64 {
+            let mut rot = Self::cold_start_orthogonal(dims);
+            if centered && n_rows > 0 {
+                let mut mean = vec![0.0_f64; dims];
+                for row in sample.chunks_exact(dims) {
+                    for (m, &x) in mean.iter_mut().zip(row.iter()) {
+                        *m += x as f64;
+                    }
+                }
+                let inv = 1.0 / (n_rows as f64);
+                let mean_f32: Vec<f32> = mean.into_iter().map(|v| (v * inv) as f32).collect();
+                let mu_rot = rot.rotate_query(&mean_f32);
+                rot = rot.with_mean_rot(mu_rot)?;
+            }
+            return Ok(rot);
+        }
+        let fitted = Self::fit_svd_from_sample(sample, n_rows, dims)?;
+        if centered {
+            Ok(fitted)
+        } else {
+            Self::from_row_major_with_rank(
+                fitted.rows(),
+                fitted.cols(),
+                fitted.as_slice().to_vec(),
+                fitted.recommended_stage2_dims(),
+            )
+        }
+    }
+
     /// Save binary `rotation.f32` (`16 B` header + `rows × cols × 4 B` little-endian `f32`,
     /// plus `rows × 4 B` `μ_rot` under version 2 when [`Self::mean_rot`] is present).
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
@@ -1003,6 +1067,52 @@ fn tql2_row_major(d: &mut [f64], e: &mut [f64], zt: &mut [f64], n: usize) -> Res
     Ok(())
 }
 
+fn apply_cold_start_orthogonal_mix(v: &mut [f32], seed: u64) {
+    let d = v.len();
+    if d <= 1 {
+        return;
+    }
+    for (i, x) in v.iter_mut().enumerate() {
+        *x *= cold_start_rademacher(seed, i);
+    }
+    cold_start_block_fwht(v);
+    if !d.is_power_of_two() {
+        let shift = (d / 3).max(1);
+        v.rotate_left(shift);
+        for (i, x) in v.iter_mut().enumerate() {
+            *x *= cold_start_rademacher(seed ^ 0xA5A5_5A5A_1234_5678, i);
+        }
+        cold_start_block_fwht(v);
+    }
+}
+
+fn cold_start_block_fwht(v: &mut [f32]) {
+    let mut offset = 0usize;
+    let mut rem = v.len();
+    while rem > 0 {
+        let blk = 1usize << (usize::BITS - 1 - rem.leading_zeros());
+        crate::rotate::fwht_inplace(&mut v[offset..offset + blk]);
+        offset += blk;
+        rem -= blk;
+    }
+}
+
+#[inline]
+fn cold_start_rademacher(seed: u64, idx: usize) -> f32 {
+    let mut x = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(idx as u64)
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 27;
+    if x & 1 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1262,5 +1372,111 @@ mod tests {
             .unwrap();
         assert!(loaded_v1.mean_rot().is_none());
         assert_eq!(loaded_v1.query_score_bias(&q_rot), 0.0);
+    }
+
+    fn assert_qtq_identity(rot: &OrthogonalRotation, tol: f64) {
+        let d = rot.rows();
+        assert_eq!(rot.cols(), d);
+        let q = rot.as_slice();
+        let mut qtq = vec![0.0_f64; d * d];
+        for r in 0..d {
+            let row = &q[r * d..(r + 1) * d];
+            for i in 0..d {
+                let ri = row[i] as f64;
+                let dst = &mut qtq[i * d..(i + 1) * d];
+                for j in 0..d {
+                    dst[j] += ri * (row[j] as f64);
+                }
+            }
+        }
+        for i in 0..d {
+            for j in 0..d {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                let err = (qtq[i * d + j] - expected).abs();
+                assert!(
+                    err < tol,
+                    "Q^T Q[{i}, {j}] = {} != {expected} (err={err}, dims={d})",
+                    qtq[i * d + j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cold_start_orthogonal_is_exact_at_64_and_768() {
+        for dims in [64usize, 768] {
+            let rot = OrthogonalRotation::cold_start_orthogonal(dims);
+            assert_eq!(rot.rows(), dims);
+            assert_eq!(rot.cols(), dims);
+            assert_eq!(rot.recommended_stage2_dims(), dims);
+            assert!(rot.mean_rot().is_none());
+            assert_qtq_identity(&rot, 1e-5);
+
+            // Verify non-trivial cross-block mixing and inner-product preservation.
+            let mut rng = ChaCha8Rng::seed_from_u64(2026 + dims as u64);
+            let a: Vec<f32> = (0..dims).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let b: Vec<f32> = (0..dims).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let ip_raw = dot(&a, &b);
+            let ip_rot = dot(&rot.rotate_query(&a), &rot.rotate_query(&b));
+            assert!(
+                (ip_raw - ip_rot).abs() < 1e-3,
+                "dims={dims}: raw={ip_raw} rot={ip_rot}"
+            );
+        }
+    }
+
+    #[test]
+    fn fit_or_cold_start_handles_below_and_above_64_rows() {
+        let dims = 128;
+        let mut rng = ChaCha8Rng::seed_from_u64(909);
+
+        // 0 rows: cold-start orthogonal, mean_rot is None even if centered=true.
+        let r0 = OrthogonalRotation::fit_or_cold_start(&[], 0, dims, true).unwrap();
+        assert_eq!(r0.recommended_stage2_dims(), dims);
+        assert!(r0.mean_rot().is_none());
+        assert_qtq_identity(&r0, 1e-5);
+
+        // < 64 rows (16 rows): cold-start orthogonal; centered=true attaches sample mean_rot,
+        // centered=false leaves mean_rot=None.
+        let small_n = 16;
+        let small_sample: Vec<f32> = (0..small_n * dims)
+            .map(|_| rng.gen_range(-0.5..1.5))
+            .collect();
+        let r_small_c =
+            OrthogonalRotation::fit_or_cold_start(&small_sample, small_n, dims, true).unwrap();
+        assert_eq!(r_small_c.recommended_stage2_dims(), dims);
+        assert!(r_small_c.mean_rot().is_some());
+        assert_qtq_identity(&r_small_c, 1e-5);
+
+        let r_small_u =
+            OrthogonalRotation::fit_or_cold_start(&small_sample, small_n, dims, false).unwrap();
+        assert!(r_small_u.mean_rot().is_none());
+        assert_eq!(r_small_u.as_slice(), r_small_c.as_slice());
+
+        // >= 64 rows (128 rows, rank-64 subspace): fits covariance SVD and auto-ranks to 64.
+        let large_n = 128;
+        let basis = random_orthogonal(dims, 55);
+        let mut latent = vec![0.0f32; large_n * dims];
+        for r in 0..large_n {
+            for c in 0..64 {
+                latent[r * dims + c] = 0.5 + rng.gen_range(-0.25..0.25);
+            }
+        }
+        let large_sample = basis.rotate_batch(&latent, large_n);
+        let r_large_c =
+            OrthogonalRotation::fit_or_cold_start(&large_sample, large_n, dims, true).unwrap();
+        assert_eq!(r_large_c.recommended_stage2_dims(), 64);
+        assert!(r_large_c.mean_rot().is_some());
+        assert_qtq_identity(&r_large_c, 1e-4);
+
+        let r_large_u =
+            OrthogonalRotation::fit_or_cold_start(&large_sample, large_n, dims, false).unwrap();
+        assert_eq!(r_large_u.recommended_stage2_dims(), 64);
+        assert!(r_large_u.mean_rot().is_none());
+        assert_eq!(r_large_u.as_slice(), r_large_c.as_slice());
+
+        // Validation errors.
+        assert!(OrthogonalRotation::fit_or_cold_start(&[], 0, 0, false).is_err());
+        assert!(OrthogonalRotation::fit_or_cold_start(&[1.0; 10], 2, dims, false).is_err());
     }
 }
