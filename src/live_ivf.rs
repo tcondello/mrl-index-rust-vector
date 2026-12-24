@@ -98,6 +98,12 @@ pub struct LiveIvfIndex {
     pub rotation: OrthogonalRotation,
     /// Next corpus-row id for inserts.
     pub next_id: u64,
+    /// Lazily populated `O(1)` reverse map (`corpus_id -> packed_slot` in `ivf.row_perm`).
+    ///
+    /// Remains `None` on `open()` and pure-search workloads (`0 B` read-only Query RAM),
+    /// populated on first main-slab `tombstone()`, and invalidated whenever `row_perm`
+    /// is repacked or rebuilt.
+    id_to_packed: Option<HashMap<u32, usize>>,
 }
 
 impl LiveIvfIndex {
@@ -258,6 +264,7 @@ impl LiveIvfIndex {
             eden,
             rotation,
             next_id,
+            id_to_packed: None,
         })
     }
 
@@ -295,6 +302,7 @@ impl LiveIvfIndex {
             eden,
             rotation,
             next_id: 0,
+            id_to_packed: None,
         })
     }
 
@@ -409,23 +417,47 @@ impl LiveIvfIndex {
         Ok(id)
     }
 
+    /// Returns `true` if the lazy `O(1)` reverse ID map (`corpus_id -> packed_slot`)
+    /// has been initialized. Always `false` on read-only / pure-search workloads.
+    pub fn has_reverse_id_map(&self) -> bool {
+        self.id_to_packed.is_some()
+    }
+
+    fn ensure_reverse_id_map(&mut self) -> &mut HashMap<u32, usize> {
+        let row_perm = &self.ivf.row_perm;
+        self.id_to_packed.get_or_insert_with(|| {
+            let mut map = HashMap::with_capacity(row_perm.len());
+            for (packed, &rid) in row_perm.iter().enumerate() {
+                if rid != u32::MAX {
+                    map.insert(rid, packed);
+                }
+            }
+            map
+        })
+    }
+
     pub fn tombstone(&mut self, id: u64) -> Result<bool, LiveIvfError> {
         if self.delta.tombstone(id)? {
             return Ok(true);
         }
-        let mut found = false;
-        for (packed, rid) in self.ivf.row_perm.iter_mut().enumerate() {
-            if *rid as u64 == id {
+        let Ok(id_u32) = u32::try_from(id) else {
+            return Ok(false);
+        };
+        let Some(packed) = self.ensure_reverse_id_map().remove(&id_u32) else {
+            return Ok(false);
+        };
+        if let Some(rid) = self.ivf.row_perm.get_mut(packed) {
+            if *rid == id_u32 {
                 *rid = u32::MAX;
                 let bi = packed / VECTORS_PER_BLOCK;
                 let slot = packed % VECTORS_PER_BLOCK;
                 if let Some(b) = self.blocks.get_mut(bi) {
                     b.set_tombstone(slot);
                 }
-                found = true;
+                return Ok(true);
             }
         }
-        Ok(found)
+        Ok(false)
     }
 
     /// Scan IVF + delta; optional Stage-2; return corpus ids + timers.
@@ -1225,6 +1257,7 @@ impl LiveIvfIndex {
         self.ivf = remapped;
         self.stage2 = new_stage2;
         // Persist main slab atomically BEFORE clearing delta WAL for crash safety.
+        self.id_to_packed = None;
         self.save_main()?;
         self.delta.clear_atomic()?;
         Ok(())
@@ -1387,6 +1420,7 @@ impl LiveIvfIndex {
         crate::ivf::save_ivf_index(&self.dir, &staged_blocks, &staged_ivf)?;
         self.blocks = staged_blocks;
         self.ivf = staged_ivf;
+        self.id_to_packed = None;
         self.delta.clear_atomic()?;
         Ok(CompactStats {
             n_compacted: n,
@@ -1425,6 +1459,154 @@ impl LiveIvfIndex {
         *blocks = new_blocks;
         ivf.row_perm = new_perm;
         ivf.cluster_ranges = ranges;
+    }
+
+    fn repack_blocks_by_cluster(&mut self) {
+        let mut blocks = std::mem::replace(&mut self.blocks, BlockSlab::empty());
+        Self::repack_blocks_by_cluster_in(blocks.make_owned(), &mut self.ivf);
+        self.blocks = blocks;
+        self.id_to_packed = None;
+    }
+
+    /// Snapshot delta rows and read-only IVF routing metadata under a shared read lock
+    /// so heavy centroid assignment and `PaxBlock64` encoding can run lock-free off to
+    /// the side during background shadow compaction.
+    ///
+    /// Returns `Ok(None)` when there is nothing to compact, or `Err` is not used here:
+    /// if the index is still in bootstrap mode (`ivf.nlist == 0`), returns `None` so
+    /// the caller falls back to synchronous `compact_delta()`.
+    pub(crate) fn snapshot_for_shadow_compaction(&self) -> Option<ShadowCompactionSnapshot> {
+        if self.ivf.nlist == 0 {
+            return None;
+        }
+        let (ids, embs, ts_vec, src_vec) = self.delta.live_rows_with_meta();
+        let ext_tombstones: HashSet<u64> =
+            self.delta.external_tombstones().iter().copied().collect();
+        if ids.is_empty() && ext_tombstones.is_empty() {
+            return None;
+        }
+        Some(ShadowCompactionSnapshot {
+            ids,
+            embs,
+            ts_vec,
+            src_vec,
+            ext_tombstones,
+            dims: self.dims,
+            nlist: self.ivf.nlist,
+            centroids: self.ivf.centroids.clone(),
+            centroids_mrl: self.ivf.centroids_mrl.clone(),
+            omeans: self.ivf.omeans.clone(),
+            omeans_probe_cells: self.config.omeans_probe_cells.max(1),
+            eden: self.eden.clone(),
+        })
+    }
+
+    /// Apply a lock-free [`ShadowCompactionPlan`] under a brief write lock, reconciling
+    /// any foreground tombstones or new inserts that arrived while the shadow plan was
+    /// being built.
+    pub(crate) fn apply_shadow_compaction(
+        &mut self,
+        plan: ShadowCompactionPlan,
+    ) -> Result<CompactStats, LiveIvfError> {
+        let t0 = plan.started_at;
+        if self.ivf.nlist == 0 || self.ivf.nlist != plan.nlist {
+            return self.compact_delta();
+        }
+        let d = self.dims;
+        // Identify which snapshotted IDs are still live in delta (not tombstoned mid-flight).
+        let mut surviving_indices: Vec<usize> = Vec::with_capacity(plan.ids.len());
+        let mut compacted_ids: HashSet<u64> = HashSet::with_capacity(plan.ids.len());
+        for (idx, &id) in plan.ids.iter().enumerate() {
+            if self.delta.embedding_for_id(id).is_some() {
+                surviving_indices.push(idx);
+                compacted_ids.insert(id);
+            }
+        }
+        let n_surviving = surviving_indices.len();
+
+        // Append Stage-2 rows FIRST (before mutating main slab or WAL) for crash safety.
+        if self.config.stage2_rerank && n_surviving > 0 {
+            if let Some(s2) = self.stage2.as_mut() {
+                let bits = s2.meta().bits;
+                let expected_start = s2.meta().n as u64;
+                if let Some(&bad_id) = surviving_indices
+                    .iter()
+                    .map(|&idx| plan.ids[idx])
+                    .find(|&id| id < expected_start)
+                {
+                    return Err(LiveIvfError::Msg(format!(
+                        "apply_shadow_compaction: uncompacted delta id {bad_id} < stage2.meta().n ({expected_start}); rebuild stage2.bin to restore ordinal alignment"
+                    )));
+                }
+                let max_id = surviving_indices
+                    .iter()
+                    .map(|&idx| plan.ids[idx])
+                    .max()
+                    .unwrap();
+                let n_append = (max_id - expected_start) as usize + 1;
+                let mut off_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n_surviving);
+                for &idx in &surviving_indices {
+                    off_to_idx.insert((plan.ids[idx] - expected_start) as usize, idx);
+                }
+                let zero = vec![0.0f32; d];
+                s2.append_rows(
+                    |off| match off_to_idx.get(&off) {
+                        Some(&idx) => &plan.embs[idx * d..(idx + 1) * d],
+                        None => &zero,
+                    },
+                    n_append,
+                    bits,
+                )?;
+            }
+        }
+
+        // Stage the spliced slab and persist it before swapping, so a failed save
+        // leaves in-memory state consistent with disk.
+        let mut staged_blocks = self.blocks.clone();
+        let mut staged_ivf = self.ivf.clone();
+        for (mut block, mut slot_rows) in plan.new_blocks {
+            let mut any_live = false;
+            let mut mutated = false;
+            for (s, rid) in slot_rows.iter_mut().enumerate() {
+                if *rid != u32::MAX {
+                    if !compacted_ids.contains(&(*rid as u64)) {
+                        *rid = u32::MAX;
+                        block.set_tombstone(s);
+                        mutated = true;
+                    } else {
+                        any_live = true;
+                    }
+                }
+            }
+            if !any_live {
+                continue;
+            }
+            if mutated {
+                block.recompute_crc();
+            }
+            staged_blocks.push(block);
+            staged_ivf.row_perm.extend_from_slice(&slot_rows);
+        }
+
+        if n_surviving > 0 {
+            Self::repack_blocks_by_cluster_in(staged_blocks.make_owned(), &mut staged_ivf);
+        }
+        if n_surviving > 0 || !plan.ext_tombstones.is_empty() || staged_ivf.next_id < self.next_id {
+            staged_ivf.next_id = staged_ivf.next_id.max(self.next_id);
+            crate::ivf::save_ivf_index(&self.dir, &staged_blocks, &staged_ivf)?;
+            self.blocks = staged_blocks;
+            self.ivf = staged_ivf;
+            self.id_to_packed = None;
+        }
+
+        // Remove only the compacted IDs and already-persisted external tombstones so any
+        // foreground inserts/deletes that arrived during Phase 2 remain intact in delta.
+        self.delta
+            .remove_compacted_and_tombstones(&compacted_ids, &plan.ext_tombstones)?;
+        Ok(CompactStats {
+            n_compacted: n_surviving,
+            secs: t0.elapsed().as_secs_f64(),
+        })
     }
 
     pub fn save_main(&self) -> Result<(), LiveIvfError> {
@@ -1646,6 +1828,96 @@ pub struct ScoredQueryResult {
 pub struct CompactStats {
     pub n_compacted: usize,
     pub secs: f64,
+}
+
+/// Read-only snapshot of delta rows and IVF routing metadata for lock-free shadow compaction.
+pub(crate) struct ShadowCompactionSnapshot {
+    ids: Vec<u64>,
+    embs: Vec<f32>,
+    ts_vec: Vec<u32>,
+    src_vec: Vec<u32>,
+    ext_tombstones: HashSet<u64>,
+    dims: usize,
+    nlist: usize,
+    centroids: Vec<f32>,
+    centroids_mrl: Vec<f32>,
+    omeans: Option<crate::ivf::OMeansCoarse>,
+    omeans_probe_cells: usize,
+    eden: EdenFit,
+}
+
+/// Pre-assigned, pre-encoded shadow compaction output ready to be spliced under a brief write lock.
+pub(crate) struct ShadowCompactionPlan {
+    started_at: Instant,
+    nlist: usize,
+    ids: Vec<u64>,
+    embs: Vec<f32>,
+    ext_tombstones: HashSet<u64>,
+    new_blocks: Vec<(PaxBlock64, [u32; VECTORS_PER_BLOCK])>,
+}
+
+impl ShadowCompactionSnapshot {
+    /// Run centroid assignment and `PaxBlock64` v2 encoding completely lock-free.
+    pub(crate) fn build_plan(self) -> ShadowCompactionPlan {
+        let started_at = Instant::now();
+        let n = self.ids.len();
+        let d = self.dims;
+        let nlist = self.nlist;
+        let mut new_blocks = Vec::new();
+        if n > 0 {
+            let mut assigns = vec![0u16; n];
+            let mut i = 0;
+            while i < n {
+                let bsz = (n - i).min(ASSIGN_BATCH);
+                let batch = &self.embs[i * d..(i + bsz) * d];
+                let a = assign_centroids_auto_batch(
+                    batch,
+                    bsz,
+                    d,
+                    &self.centroids,
+                    &self.centroids_mrl,
+                    nlist,
+                    self.omeans.as_ref(),
+                    self.omeans_probe_cells,
+                );
+                assigns[i..i + bsz].copy_from_slice(&a);
+                i += bsz;
+            }
+            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); nlist];
+            for (j, &c) in assigns.iter().enumerate() {
+                buckets[c as usize].push(j);
+            }
+            for (c, bucket) in buckets.iter().enumerate() {
+                if bucket.is_empty() {
+                    continue;
+                }
+                for chunk in bucket.chunks(VECTORS_PER_BLOCK) {
+                    let mut refs: Vec<&[f32]> = Vec::with_capacity(chunk.len());
+                    let mut ts = Vec::with_capacity(chunk.len());
+                    let mut src = Vec::with_capacity(chunk.len());
+                    let mut slot_rows = [u32::MAX; VECTORS_PER_BLOCK];
+                    for (s, &ji) in chunk.iter().enumerate() {
+                        refs.push(&self.embs[ji * d..(ji + 1) * d]);
+                        ts.push(self.ts_vec[ji]);
+                        src.push(self.src_vec[ji]);
+                        slot_rows[s] = self.ids[ji] as u32;
+                    }
+                    let mut block = encode_block_with_fit(&refs, &ts, &src, d, Some(&self.eden));
+                    block.header.coarse_cluster_id = c as u16;
+                    block.recompute_crc();
+                    new_blocks.push((block, slot_rows));
+                }
+            }
+        }
+        ShadowCompactionPlan {
+            started_at,
+            nlist,
+            ids: self.ids,
+            embs: self.embs,
+            ext_tombstones: self.ext_tombstones,
+            new_blocks,
+        }
+    }
 }
 
 /// Eval ANN recall for [`LiveIvfIndex`] against neighbor lists.

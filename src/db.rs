@@ -666,10 +666,35 @@ impl ConcurrentMrlDatabase {
                         st.in_progress = true;
                     }
 
+                    // Shadow compaction:
+                    // 1. Brief read lock to snapshot delta rows & IVF routing metadata.
+                    // 2. Lock-free centroid assignment + PaxBlock64 encoding (readers & writers unblocked).
+                    // 3. Brief write lock to reconcile concurrent inserts/deletes, append Stage-2, and swap.
                     let res = {
-                        let mut db = worker_inner.write();
-                        if db.delta_len() > 0 {
-                            Some(db.compact())
+                        let (needs_bootstrap, snap) = {
+                            let db = worker_inner.read();
+                            let live = db.live();
+                            if live.ivf.nlist == 0 && !live.delta.is_empty() {
+                                (true, None)
+                            } else {
+                                (false, live.snapshot_for_shadow_compaction())
+                            }
+                        };
+                        if needs_bootstrap {
+                            let mut db = worker_inner.write();
+                            if db.delta_len() > 0 {
+                                Some(db.compact())
+                            } else {
+                                None
+                            }
+                        } else if let Some(snapshot) = snap {
+                            let plan = snapshot.build_plan();
+                            let mut db = worker_inner.write();
+                            Some(
+                                db.live_mut()
+                                    .apply_shadow_compaction(plan)
+                                    .map_err(DbError::from),
+                            )
                         } else {
                             None
                         }
