@@ -21,19 +21,17 @@ use crate::config::{EngineConfig, PassageCompression, Stage2IoMode};
 use crate::eden::EdenFit;
 use crate::encoder::{EdenPrefixEncoder, Encoder};
 use crate::ivf::{
-    assign_centroids_auto_batch, encode_ivf_packed, fit_emeans_assign_opts, save_ivf_index,
-    FitEmeansOpts, IvfIndex,
+    assign_centroids_auto_batch, fit_emeans_assign_opts, save_ivf_index, FitEmeansOpts, IvfIndex,
 };
 use crate::live_ivf::LiveIvfIndex;
 use crate::passage::{FsstPassageWriter, PassageStore, DEFAULT_FSST_SAMPLE_N};
 use crate::rotation::OrthogonalRotation;
 use crate::stage2::{Stage2Bits, Stage2QuantMode, Stage2Writer};
 
-const DEFAULT_SVD_SAMPLE: usize = 8_192;
+const SLICE_PASS1_SAMPLE: usize = 250_000;
 const STREAM_SVD_SAMPLE_CAP: usize = 50_000;
 const STREAM_BATCH_ROWS: usize = 8_192;
 const DEFAULT_SEED: u64 = 42;
-const STAGE2_WRITE_CHUNK: usize = 16_384;
 
 /// Binary element type for streaming vector files (`build_from_files`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,66 +294,38 @@ impl IndexBuilder {
             }
         }
 
-        // 1. Mandatory orthogonal SVD rotation + auto-rank stage2_dims.
-        let (raw_sample, sample_n) = build_sample(vectors, n, dims, DEFAULT_SVD_SAMPLE);
-        let rot = OrthogonalRotation::fit_svd_from_sample(&raw_sample, sample_n, dims)
+        // --- Pass 1: Bounded-RAM sampling (SVD + auto-rank stage2_dims + EDEN + e-means) ---
+        let t_p1 = Instant::now();
+        let (sample_raw, n_sample) = build_sample(vectors, n, dims, SLICE_PASS1_SAMPLE);
+        let svd_n = n_sample.min(STREAM_SVD_SAMPLE_CAP);
+        let svd_stride = (n_sample / svd_n).max(1);
+        let mut svd_sample = Vec::with_capacity(svd_n * dims);
+        for i in 0..svd_n {
+            let src_i = (i * svd_stride).min(n_sample - 1);
+            svd_sample.extend_from_slice(&sample_raw[src_i * dims..(src_i + 1) * dims]);
+        }
+        let rot = OrthogonalRotation::fit_svd_from_sample(&svd_sample, svd_n, dims)
             .map_err(|e| format!("SVD rotation fit failed: {e}"))?;
-        drop(raw_sample);
+        drop(svd_sample);
         let stage2_dims = rot.recommended_stage2_dims();
         rot.save_dir(dir)
             .map_err(|e| format!("save rotation.f32 failed: {e}"))?;
 
-        // 2. Orthogonal SVD rotation via SGEMM (uncentered so spherical IVF centroids stay exact).
-        let rotated = rot.rotate_batch(vectors, n);
+        let sample_rot = rot.rotate_batch(&sample_raw, n_sample);
+        drop(sample_raw);
 
-        // 3. Fit EDEN-prod 4-bit prefix quantizer on rotated sample.
-        let (rot_sample, rot_sample_n) = build_sample(&rotated, n, dims, DEFAULT_SVD_SAMPLE);
         let eden = EdenFit::fit_prefix(
-            (0..rot_sample_n).map(|i| &rot_sample[i * dims..(i + 1) * dims]),
+            (0..n_sample).map(|i| &sample_rot[i * dims..(i + 1) * dims]),
             4,
             DEFAULT_SEED,
         );
-        drop(rot_sample);
         eden.save_json(dir.join("eden_prefix.json"))
             .map_err(|e| format!("save eden_prefix.json failed: {e}"))?;
 
-        // 4. Build Int8 Stage-2 store at auto-ranked stage2_dims via chunked Stage2Writer.
-        {
-            let mut writer = Stage2Writer::create(
-                dir.join("stage2.bin"),
-                n,
-                stage2_dims,
-                Stage2QuantMode::Full4Bit,
-                Stage2Bits::Bit8,
-            )
-            .map_err(|e| format!("create stage2.bin failed: {e}"))?;
-            let mut off = 0usize;
-            while off < n {
-                let take = (n - off).min(STAGE2_WRITE_CHUNK);
-                writer
-                    .write_batch(&rotated[off * dims..(off + take) * dims], take, dims)
-                    .map_err(|e| format!("write stage2.bin failed: {e}"))?;
-                off += take;
-            }
-            writer
-                .finish()
-                .map_err(|e| format!("finish stage2.bin failed: {e}"))?;
-        }
-
-        // 5. Optional per-passage FSST text store.
-        let passages = if let Some(ts) = texts {
-            let (ps, _build_ms) =
-                PassageStore::build_fsst_texts(dir.join("passages"), ts, DEFAULT_FSST_SAMPLE_N)
-                    .map_err(|e| format!("build FSST passages failed: {e}"))?;
-            Some(ps)
-        } else {
-            None
-        };
-
-        // 6. Build IVF + PaxBlock64 v2 slab (or zero-centroid bootstrap for small corpora n < 16).
         let requested_nlist = nlist
-            .unwrap_or_else(|| ((n as f64).sqrt().round() as usize).clamp(16, 16_384))
-            .min(n);
+            .unwrap_or_else(|| ((n as f64).sqrt().round() as usize).clamp(16, 4096))
+            .min(n)
+            .min(n_sample);
         let use_bootstrap = n < 16 || requested_nlist < 16;
 
         let (ivf_nlist, ivf_nprobe) = if use_bootstrap {
@@ -384,36 +354,222 @@ impl IndexBuilder {
         fs::write(dir.join("config.json"), cfg_json)
             .map_err(|e| format!("write config.json failed: {e}"))?;
 
-        let live = if use_bootstrap {
-            let mut live = LiveIvfIndex::create_bootstrap(dir, cfg.clone(), eden.clone(), rot)
-                .map_err(|e| format!("create bootstrap index failed: {e}"))?;
+        // Optional per-passage FSST text store.
+        let passages = if let Some(ts) = texts {
+            let (ps, _build_ms) =
+                PassageStore::build_fsst_texts(dir.join("passages"), ts, DEFAULT_FSST_SAMPLE_N)
+                    .map_err(|e| format!("build FSST passages failed: {e}"))?;
+            Some(ps)
+        } else {
+            None
+        };
+
+        if use_bootstrap {
+            drop(sample_rot);
+            let mut s2_writer = Stage2Writer::create(
+                dir.join("stage2.bin"),
+                n,
+                stage2_dims,
+                Stage2QuantMode::Full4Bit,
+                Stage2Bits::Bit8,
+            )
+            .map_err(|e| format!("create stage2.bin failed: {e}"))?;
+            let mut live =
+                LiveIvfIndex::create_bootstrap(dir, cfg.clone(), eden.clone(), rot.clone())
+                    .map_err(|e| format!("create bootstrap index failed: {e}"))?;
+            let mut rot_row = vec![0.0f32; dims];
             for i in 0..n {
+                rot.rotate_query_into(&vectors[i * dims..(i + 1) * dims], &mut rot_row);
+                s2_writer
+                    .write_batch(&rot_row, 1, dims)
+                    .map_err(|e| format!("write stage2.bin failed: {e}"))?;
                 live.delta
-                    .append(i as u64, &rotated[i * dims..(i + 1) * dims], 0, source::DOC)
+                    .append(i as u64, &rot_row, 0, source::DOC)
                     .map_err(|e| format!("bootstrap delta append failed: {e}"))?;
             }
             live.next_id = n as u64;
             drop(live);
-            LiveIvfIndex::open(dir, cfg, eden)
-                .map_err(|e| format!("open bootstrap index failed: {e}"))?
-        } else {
-            let encoder = EdenPrefixEncoder::new(dims, eden.clone());
-            let (blocks, ivf) = encode_ivf_packed(
-                &encoder,
-                |i| &rotated[i * dims..(i + 1) * dims],
-                n,
-                requested_nlist,
-                dims,
-                DEFAULT_SEED,
-                source::DOC,
-            );
-            save_ivf_index(dir, &blocks, &ivf)
-                .map_err(|e| format!("save IVF index failed: {e}"))?;
-            // Free build-time slabs before reopening so peak build RAM is not doubled.
-            drop((blocks, ivf, rotated));
-            LiveIvfIndex::open(dir, cfg, eden)
-                .map_err(|e| format!("open built index failed: {e}"))?
+            s2_writer
+                .finish()
+                .map_err(|e| format!("finish stage2.bin failed: {e}"))?;
+            let live = LiveIvfIndex::open(dir, cfg, eden)
+                .map_err(|e| format!("open bootstrap index failed: {e}"))?;
+            return Ok(BuiltIndex { live, passages });
+        }
+
+        // Fit IVF centroids on bounded Pass-1 sample before freeing `sample_rot`.
+        let nlist_eff = requested_nlist;
+        let emeans_opts = FitEmeansOpts::from_engine(&cfg);
+        let fit = fit_emeans_assign_opts(
+            |i| &sample_rot[i * dims..(i + 1) * dims],
+            n_sample,
+            nlist_eff,
+            dims,
+            DEFAULT_SEED,
+            emeans_opts,
+        );
+        drop(sample_rot);
+        let pass1_s = t_p1.elapsed().as_secs_f64();
+
+        // --- Pass 2: Chunked rotate + Stage-2 write + PaxBlock64 v2 IVF encode ---
+        let encoder = EdenPrefixEncoder::new(dims, eden.clone());
+        let mut s2_writer = Stage2Writer::create(
+            dir.join("stage2.bin"),
+            n,
+            stage2_dims,
+            Stage2QuantMode::Full4Bit,
+            Stage2Bits::Bit8,
+        )
+        .map_err(|e| format!("create stage2.bin failed: {e}"))?;
+
+        struct Pending {
+            ids: Vec<u32>,
+            f32s: Vec<f32>,
+            max_r2: f32,
+        }
+        let mut pending: Vec<Option<Pending>> = (0..nlist_eff).map(|_| None).collect();
+        let mut cluster_blocks: Vec<Vec<PaxBlock64>> = vec![Vec::new(); nlist_eff];
+        let mut cluster_perms: Vec<Vec<[u32; VECTORS_PER_BLOCK]>> = vec![Vec::new(); nlist_eff];
+        let mut cluster_radius = vec![0.0f32; nlist_eff];
+
+        let flush_pending = |c: usize,
+                             p: &mut Pending,
+                             cluster_blocks: &mut [Vec<PaxBlock64>],
+                             cluster_perms: &mut [Vec<[u32; VECTORS_PER_BLOCK]>],
+                             cluster_radius: &mut [f32]| {
+            let count = p.ids.len();
+            if count == 0 {
+                return;
+            }
+            let mut refs: Vec<&[f32]> = Vec::with_capacity(count);
+            for i in 0..count {
+                refs.push(&p.f32s[i * dims..(i + 1) * dims]);
+            }
+            let ts = p.ids.clone();
+            let src = vec![source::DOC; count];
+            let mut slot_rows = [u32::MAX; VECTORS_PER_BLOCK];
+            slot_rows[..count].copy_from_slice(&p.ids);
+            let mut block = encoder.encode_block(&refs, &ts, &src);
+            block.header.coarse_cluster_id = c as u16;
+            let radius = p.max_r2.sqrt();
+            block.header.reserved_a[0..4].copy_from_slice(&radius.to_le_bytes());
+            block.recompute_crc();
+            cluster_blocks[c].push(block);
+            cluster_perms[c].push(slot_rows);
+            cluster_radius[c] = cluster_radius[c].max(radius);
+            p.ids.clear();
+            p.f32s.clear();
+            p.max_r2 = 0.0;
         };
+
+        let mut rot_buf = vec![0.0f32; STREAM_BATCH_ROWS.min(n) * dims];
+        let mut done = 0usize;
+        while done < n {
+            let take = (n - done).min(STREAM_BATCH_ROWS);
+            rot.rotate_batch_into(
+                &vectors[done * dims..(done + take) * dims],
+                take,
+                &mut rot_buf[..take * dims],
+            );
+            s2_writer
+                .write_batch(&rot_buf[..take * dims], take, dims)
+                .map_err(|e| format!("write stage2.bin failed: {e}"))?;
+
+            let assigns = assign_centroids_auto_batch(
+                &rot_buf[..take * dims],
+                take,
+                dims,
+                &fit.centroids,
+                &fit.centroids_mrl,
+                nlist_eff,
+                fit.omeans.as_ref(),
+                cfg.omeans_probe_cells.max(1),
+            );
+            for (r, &c_u16) in assigns.iter().enumerate() {
+                let c = c_u16 as usize;
+                let row = &rot_buf[r * dims..(r + 1) * dims];
+                let cbase = c * dims;
+                let mut r2 = 0.0f32;
+                for (v, &cval) in row.iter().zip(&fit.centroids[cbase..cbase + dims]) {
+                    let diff = v - cval;
+                    r2 += diff * diff;
+                }
+                if pending[c].is_none() {
+                    pending[c] = Some(Pending {
+                        ids: Vec::with_capacity(VECTORS_PER_BLOCK),
+                        f32s: Vec::with_capacity(VECTORS_PER_BLOCK * dims),
+                        max_r2: 0.0,
+                    });
+                }
+                let p = pending[c].as_mut().unwrap();
+                p.ids.push((done + r) as u32);
+                p.f32s.extend_from_slice(row);
+                p.max_r2 = p.max_r2.max(r2);
+                if p.ids.len() == VECTORS_PER_BLOCK {
+                    flush_pending(
+                        c,
+                        p,
+                        &mut cluster_blocks,
+                        &mut cluster_perms,
+                        &mut cluster_radius,
+                    );
+                }
+            }
+            done += take;
+        }
+        drop(rot_buf);
+
+        for (c, slot) in pending.iter_mut().enumerate() {
+            if let Some(p) = slot.as_mut() {
+                flush_pending(
+                    c,
+                    p,
+                    &mut cluster_blocks,
+                    &mut cluster_perms,
+                    &mut cluster_radius,
+                );
+            }
+        }
+        drop(pending);
+        s2_writer
+            .finish()
+            .map_err(|e| format!("finish stage2.bin failed: {e}"))?;
+
+        let mut all_blocks = Vec::new();
+        let mut row_perm = Vec::new();
+        let mut cluster_ranges = Vec::with_capacity(nlist_eff);
+        for c in 0..nlist_eff {
+            let start = all_blocks.len() as u32;
+            all_blocks.append(&mut cluster_blocks[c]);
+            for perm in cluster_perms[c].drain(..) {
+                row_perm.extend_from_slice(&perm);
+            }
+            cluster_ranges.push((start, all_blocks.len() as u32));
+        }
+        let active_per_block = if all_blocks.is_empty() {
+            0.0
+        } else {
+            n as f64 / all_blocks.len() as f64
+        };
+        let ivf = IvfIndex {
+            nlist: nlist_eff,
+            cluster_dims: dims,
+            centroids: fit.centroids,
+            centroids_mrl: fit.centroids_mrl,
+            omeans: fit.omeans,
+            cluster_ranges,
+            row_perm,
+            cluster_radius,
+            pass1_secs: pass1_s,
+            active_per_block,
+            next_id: n as u64,
+        };
+        save_ivf_index(dir, &all_blocks, &ivf)
+            .map_err(|e| format!("save IVF index failed: {e}"))?;
+        drop((all_blocks, ivf));
+
+        let live = LiveIvfIndex::open(dir, cfg, eden)
+            .map_err(|e| format!("open built index failed: {e}"))?;
 
         Ok(BuiltIndex { live, passages })
     }

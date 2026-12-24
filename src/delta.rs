@@ -469,6 +469,50 @@ impl DeltaBuffer {
         Ok(dropped)
     }
 
+    /// Remove compacted row IDs and already-persisted external tombstones from the delta
+    /// buffer while preserving any newer foreground inserts or tombstones that arrived
+    /// concurrently during shadow compaction.
+    pub fn remove_compacted_and_tombstones(
+        &mut self,
+        compacted_ids: &HashSet<u64>,
+        persisted_ext_tombstones: &HashSet<u64>,
+    ) -> Result<usize, DeltaError> {
+        let mut dropped = 0usize;
+        if !compacted_ids.is_empty() && !self.is_empty() {
+            let to_drop: Vec<u64> = self
+                .slot_ids
+                .iter()
+                .copied()
+                .filter(|&id| id != u64::MAX && compacted_ids.contains(&id))
+                .chain(
+                    self.open_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| compacted_ids.contains(id)),
+                )
+                .collect();
+            for id in to_drop {
+                if self.tombstone_in_memory(id) {
+                    dropped += 1;
+                }
+            }
+        }
+        let prev_ext = self.external_tombstones.len();
+        if !persisted_ext_tombstones.is_empty() {
+            self.external_tombstones
+                .retain(|id| !persisted_ext_tombstones.contains(id));
+        }
+        let ext_changed = self.external_tombstones.len() != prev_ext;
+        if dropped > 0 || ext_changed {
+            if self.is_empty() && self.external_tombstones.is_empty() {
+                self.clear_atomic()?;
+            } else {
+                self.rewrite_wal_atomic()?;
+            }
+        }
+        Ok(dropped)
+    }
+
     fn rewrite_wal_atomic(&mut self) -> Result<(), DeltaError> {
         let tmp_path = self.dir.join("delta.wal.tmp");
         let wal_path = self.dir.join("delta.wal");
