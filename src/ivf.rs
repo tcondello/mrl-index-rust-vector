@@ -1764,7 +1764,7 @@ fn decode_ivf_bin(path: &Path) -> std::io::Result<IvfIndex> {
         Vec::new()
     };
     let ranges_flat = take_u32(&mut pos, nlist * 2);
-    let cluster_ranges: Vec<(u32, u32)> = (0..n_ranges)
+    let cluster_ranges: Vec<(u32, u32)> = (0..ranges_flat.len() / 2)
         .map(|i| (ranges_flat[i * 2], ranges_flat[i * 2 + 1]))
         .collect();
     let row_perm = take_u32(&mut pos, row_perm_len);
