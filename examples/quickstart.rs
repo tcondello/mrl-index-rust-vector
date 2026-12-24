@@ -66,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 time_hi: Some(6000),
                 source_mask: Some(source::CODE),
             },
+            metadata_filter: None,
         },
     )?;
     println!(

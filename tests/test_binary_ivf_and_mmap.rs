@@ -52,7 +52,7 @@ fn binary_ivf_roundtrip_and_mmap_cow_tombstone_safety() {
         shortlist: 256,
         ..SearchOpts::default()
     };
-    let res = db.search(q, opts).unwrap();
+    let res = db.search(q, opts.clone()).unwrap();
     assert_eq!(res.hits[0].id, 0);
 
     // Tombstone ID 0 in memory via MAP_PRIVATE COW: blocks.bin on disk must NOT be mutated!
@@ -62,7 +62,7 @@ fn binary_ivf_roundtrip_and_mmap_cow_tombstone_safety() {
         blocks_bytes_before, blocks_bytes_after_delete,
         "MAP_PRIVATE COW tombstone must never mutate blocks.bin on disk"
     );
-    let res2 = db.search(q, opts).unwrap();
+    let res2 = db.search(q, opts.clone()).unwrap();
     assert!(res2.hits.iter().all(|h| h.id != 0));
 
     // Compact + reopen persists tombstone cleanly.
@@ -93,7 +93,7 @@ fn legacy_ivf_json_fallback_matches_ivf_bin_bit_identically() {
     };
     let db_bin = MrlDatabase::open(dir.path()).unwrap();
     let hits_bin: Vec<(u64, f32)> = db_bin
-        .search(q, opts)
+        .search(q, opts.clone())
         .unwrap()
         .hits
         .into_iter()

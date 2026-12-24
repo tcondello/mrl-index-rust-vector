@@ -215,6 +215,7 @@ fn main() -> Result<()> {
                     time_hi,
                     source_mask: source.as_deref().map(parse_source),
                 },
+                metadata_filter: None,
             };
             let t0 = Instant::now();
             let result = db.search_input(&EmbedInput::Text(&query), opts)?;
@@ -324,6 +325,7 @@ fn run_demo(
                 nprobe: 32,
                 shortlist: 256,
                 filter: BlockFilter::default(),
+                metadata_filter: None,
             },
         )?;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;

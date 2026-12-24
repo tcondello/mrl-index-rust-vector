@@ -24,6 +24,7 @@ use crate::ivf::{
     assign_centroids_auto_batch, fit_emeans_assign_opts, save_ivf_index, FitEmeansOpts, IvfIndex,
 };
 use crate::live_ivf::LiveIvfIndex;
+use crate::metadata::{MetadataDoc, MetadataIndex};
 use crate::passage::{FsstPassageWriter, PassageStore, DEFAULT_FSST_SAMPLE_N};
 use crate::rotation::OrthogonalRotation;
 use crate::stage2::{Stage2Bits, Stage2QuantMode, Stage2Writer};
@@ -252,6 +253,20 @@ impl IndexBuilder {
         texts: Option<&[String]>,
         nlist: Option<usize>,
     ) -> Result<BuiltIndex, String> {
+        Self::build_from_slice_with_metadata(dir, vectors, n, dims, texts, None, nlist)
+    }
+
+    /// Build a zero-config index from an in-memory row-major `n × dims` `f32` slice with
+    /// optional per-document [`MetadataDoc`]s persisted as physical-slot-aligned `metadata.bin`.
+    pub fn build_from_slice_with_metadata(
+        dir: impl AsRef<Path>,
+        vectors: &[f32],
+        n: usize,
+        dims: usize,
+        texts: Option<&[String]>,
+        metadata: Option<&[MetadataDoc]>,
+        nlist: Option<usize>,
+    ) -> Result<BuiltIndex, String> {
         let min_dims = MRL_PREFIX_DIMS + RABITQ_DIMS;
         if dims < min_dims {
             return Err(format!(
@@ -276,6 +291,14 @@ impl IndexBuilder {
                 ));
             }
         }
+        if let Some(ms) = metadata {
+            if ms.len() != n {
+                return Err(format!(
+                    "metadata length ({}) must match vectors rows ({n})",
+                    ms.len()
+                ));
+            }
+        }
         if let Some(nl) = nlist {
             if nl == 0 {
                 return Err("nlist must be >= 1".into());
@@ -284,14 +307,18 @@ impl IndexBuilder {
 
         let dir = dir.as_ref();
         fs::create_dir_all(dir).map_err(|e| format!("create dir failed: {e}"))?;
-        // Remove stale delta/passages from any previous build in the same directory so
-        // `LiveIvfIndex::open` or `MrlIndex.open` never replays obsolete WAL or text rows.
+        // Remove stale delta/passages/metadata from any previous build in the same directory so
+        // `LiveIvfIndex::open` or `MrlIndex.open` never replays obsolete WAL, text, or metadata rows.
         for stale in ["delta", "passages"] {
             let p = dir.join(stale);
             if p.exists() {
                 fs::remove_dir_all(&p)
                     .map_err(|e| format!("clean stale {} failed: {e}", p.display()))?;
             }
+        }
+        let stale_meta = dir.join("metadata.bin");
+        if stale_meta.exists() {
+            let _ = fs::remove_file(&stale_meta);
         }
 
         // --- Pass 1: Bounded-RAM sampling (SVD + auto-rank stage2_dims + EDEN + e-means) ---
@@ -386,6 +413,18 @@ impl IndexBuilder {
                 live.delta
                     .append(i as u64, &rot_row, 0, source::DOC)
                     .map_err(|e| format!("bootstrap delta append failed: {e}"))?;
+            }
+            if let Some(ms) = metadata {
+                let mut dm = MetadataIndex::new();
+                for (i, doc) in ms.iter().enumerate() {
+                    if !doc.is_empty() {
+                        dm.insert_doc(i as u32, doc);
+                    }
+                }
+                if !dm.is_empty() {
+                    dm.save(dir.join("delta").join("delta_metadata.bin"))
+                        .map_err(|e| format!("save delta_metadata.bin failed: {e}"))?;
+                }
             }
             live.next_id = n as u64;
             drop(live);
@@ -566,6 +605,20 @@ impl IndexBuilder {
         };
         save_ivf_index(dir, &all_blocks, &ivf)
             .map_err(|e| format!("save IVF index failed: {e}"))?;
+        if let Some(ms) = metadata {
+            let mut logical_meta = MetadataIndex::new();
+            for (i, doc) in ms.iter().enumerate() {
+                if !doc.is_empty() {
+                    logical_meta.insert_doc(i as u32, doc);
+                }
+            }
+            if !logical_meta.is_empty() {
+                let mut phys_meta = logical_meta.remap_by_row_perm(&ivf.row_perm);
+                phys_meta
+                    .save(dir.join("metadata.bin"))
+                    .map_err(|e| format!("save metadata.bin failed: {e}"))?;
+            }
+        }
         drop((all_blocks, ivf));
 
         let live = LiveIvfIndex::open(dir, cfg, eden)

@@ -1993,13 +1993,14 @@ pub fn scan_block_filtered(
     filter: BlockFilter,
     stats: Option<&mut ScanStats>,
 ) {
-    scan_block_filtered_with_scan_cfg(
+    scan_block_masked(
         block,
         block_idx,
         plan,
-        cfg.scan_config(),
+        cfg,
         shortlist,
         filter,
+        u64::MAX,
         stats,
     );
 }
@@ -2012,8 +2013,60 @@ pub(crate) fn scan_block_filtered_with_scan_cfg(
     scan: ScanConfig,
     shortlist: &mut Shortlist,
     filter: BlockFilter,
+    stats: Option<&mut ScanStats>,
+) {
+    scan_block_masked_with_scan_cfg(
+        block,
+        block_idx,
+        plan,
+        scan,
+        shortlist,
+        filter,
+        u64::MAX,
+        stats,
+    );
+}
+
+/// Scan a single [`PaxBlock64`] with an explicit 64-bit metadata active mask
+/// intersected directly with `!block.header.tombstone_mask` (zero overhead when `block_mask == u64::MAX`).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_block_masked(
+    block: &PaxBlock64,
+    block_idx: u32,
+    plan: &QueryPlan,
+    cfg: &EngineConfig,
+    shortlist: &mut Shortlist,
+    filter: BlockFilter,
+    block_mask: u64,
+    stats: Option<&mut ScanStats>,
+) {
+    scan_block_masked_with_scan_cfg(
+        block,
+        block_idx,
+        plan,
+        cfg.scan_config(),
+        shortlist,
+        filter,
+        block_mask,
+        stats,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_block_masked_with_scan_cfg(
+    block: &PaxBlock64,
+    block_idx: u32,
+    plan: &QueryPlan,
+    scan: ScanConfig,
+    shortlist: &mut Shortlist,
+    filter: BlockFilter,
+    block_mask: u64,
     mut stats: Option<&mut ScanStats>,
 ) {
+    let active = block_mask & !block.header.tombstone_mask;
+    if active == 0 {
+        return;
+    }
     if scan.temporal_filter_enable {
         if let Some(lo) = filter.time_lo {
             if block.header.max_timestamp < lo {
@@ -2034,10 +2087,6 @@ pub(crate) fn scan_block_filtered_with_scan_cfg(
 
     let tau = shortlist.threshold();
     let alpha = scan.cs_tolerance;
-    let active = !block.header.tombstone_mask;
-    if active == 0 {
-        return;
-    }
     if let Some(s) = stats.as_deref_mut() {
         s.blocks += 1;
         s.active_vecs += active.count_ones() as u64;
