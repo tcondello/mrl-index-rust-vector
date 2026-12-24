@@ -223,6 +223,12 @@ impl DeltaBuffer {
         self.wal_sync_all
     }
 
+    /// Synchronize WAL data blocks to stable storage (`sync_data`).
+    pub fn sync_wal(&self) -> Result<(), DeltaError> {
+        self.wal.sync_data()?;
+        Ok(())
+    }
+
     /// Sealed blocks only (query also merges an ephemeral open block via [`Self::encode_open_block_opt`]).
     pub fn sealed_blocks(&self) -> &[PaxBlock64] {
         &self.blocks
