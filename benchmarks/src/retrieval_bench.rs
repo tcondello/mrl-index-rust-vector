@@ -1003,7 +1003,9 @@ fn eval_retrieval_on_blocks(args: EvalRetrievalArgs<'_>) -> RetrievalBenchReport
 
         if let Some(s2) = stage2 {
             let t_s2 = Instant::now();
-            let top = s2.rerank_top_k(q, &ids, params.stage2_top_k);
+            let top = s2
+                .rerank_top_k(q, &ids, params.stage2_top_k)
+                .expect("stage2 rerank");
             stage2_ms_sum += t_s2.elapsed().as_secs_f64() * 1000.0;
             ids = top.into_iter().map(|(i, _)| i).collect();
         }
