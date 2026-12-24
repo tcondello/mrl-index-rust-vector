@@ -1,6 +1,6 @@
 [package]
 name = "mrl_index"
-version = "0.3.5"
+version = "0.4.0"
 edition = "2021"
 description = "Local-first bitplane-transposed vector retrieval engine (mrl-index)"
 license = "MIT"
@@ -13,6 +13,10 @@ exclude = [
     "data/",
     "docs/",
     "benchmarks/",
+    "bench_data/",
+    "bench_indexes/",
+    "bench_results/",
+    "scripts/",
     "python/",
     "notebooks/",
     ".github/",

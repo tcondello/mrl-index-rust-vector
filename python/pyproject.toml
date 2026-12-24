@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "mrl-index"
-version = "0.3.5"
+version = "0.4.0"
 description = "Local-first Matryoshka vector retrieval engine (PaxBlock64 v2 FastScan + Int8 Stage-2 + FSST)"
 readme = "README.md"
 license = { text = "MIT" }
