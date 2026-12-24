@@ -31,3 +31,5 @@ bench_results/*
 
 # Local Hub shard downloads
 bench_data/
+snapshots/
+.qdrant-initialized
