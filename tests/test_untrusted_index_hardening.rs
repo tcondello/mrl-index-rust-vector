@@ -136,7 +136,17 @@ fn rejects_malformed_ivf_json_without_panic() {
         IndexBuilder::build_from_slice(dir.path(), &vecs, 64, dims, None, Some(16)).unwrap();
 
     // 1. cluster_dims < 64
+    // Current builds persist `ivf.bin`. Materialize the legacy `ivf.json` fallback
+    // so the same malformed-metadata cases still exercise untrusted loading.
     let ivf_path = dir.path().join("ivf.json");
+    if !ivf_path.exists() {
+        let (_blocks, ivf) = load_ivf_index(dir.path()).unwrap();
+        let bin_path = dir.path().join("ivf.bin");
+        if bin_path.exists() {
+            fs::remove_file(&bin_path).unwrap();
+        }
+        fs::write(&ivf_path, serde_json::to_string(&ivf).unwrap()).unwrap();
+    }
     let orig = fs::read_to_string(&ivf_path).unwrap();
     let mut ivf: IvfIndex = serde_json::from_str(&orig).unwrap();
     ivf.cluster_dims = 32;

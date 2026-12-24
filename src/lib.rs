@@ -56,7 +56,7 @@ pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};
 #[cfg(feature = "embed-gemma")]
 pub use gemma_embed::{Gemma2Config, Gemma2Embedder, PrefixKVCache};
 pub use geometry::SketchGeometry;
-pub use ivf::IvfIndex;
+pub use ivf::{BlockSlab, IvfIndex};
 pub use live_ivf::{
     CompactStats, LiveIvfError, LiveIvfIndex, QueryDiagnostics, QueryVectorResult,
     ScoredQueryResult, StageCeiling,
