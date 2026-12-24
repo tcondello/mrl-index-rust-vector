@@ -1764,8 +1764,9 @@ fn decode_ivf_bin(path: &Path) -> std::io::Result<IvfIndex> {
         Vec::new()
     };
     let ranges_flat = take_u32(&mut pos, nlist * 2);
-    let cluster_ranges: Vec<(u32, u32)> =
-        ranges_flat.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+    let cluster_ranges: Vec<(u32, u32)> = (0..n_ranges)
+        .map(|i| (ranges_flat[i * 2], ranges_flat[i * 2 + 1]))
+        .collect();
     let row_perm = take_u32(&mut pos, row_perm_len);
     let cluster_radius = take_f32(&mut pos, nlist);
     let omeans = if has_omeans {
