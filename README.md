@@ -10,13 +10,13 @@ Local-first **bitplane-transposed** vector + text retrieval engine in Rust, vert
 
 > **Try it now:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tcondello/mrl-index-rust-vector/blob/main/notebooks/colab_quickstart.ipynb) (Free 12 GB Runtime) · **Prebuilt Index (`6.61 GiB` total on Hugging Face Hub):** [`astr010/enwiki-embeddinggemma2-mrl-index`](https://huggingface.co/datasets/astr010/enwiki-embeddinggemma2-mrl-index)
 >
-> All **6,407,418 English Wikipedia articles** (`20231101.en`, title + lead text, `google/embeddinggemma-2` 768-d) + `FSST`-compressed UTF-8 passages open in **`374.7 ms`** (**`0.75 GiB` RSS** on free 12.7 GiB Colab / **`0.86 GiB`** on Apple M3 Pro) and search in **`2.72 ms` mean (`3.44 ms` p99)** with **`< 10 ms` live `idx.add()`**.
+> All **6,407,418 English Wikipedia articles** (`20231101.en`, title + lead text, `google/embeddinggemma-2` 768-d) + `FSST`-compressed UTF-8 passages open in **`374.7 ms`** (**`0.75 GiB` Query RAM** on free 12.7 GiB Colab / **`0.86 GiB`** on Apple M3 Pro) and search in **`2.72 ms` mean (`3.44 ms` p99)** with **`< 10 ms` live `idx.add()`**.
 
 ### 3-Way Comparison — 6.41M English Wikipedia (`mrl-index` vs. `FAISS 1.16.0` vs. `kANNolo 0.19.0`)
 
 > **Hardware:** Apple M3 Pro (`12` vCPUs, ARM64 NEON, `36.0 GiB` RAM, macOS) · **Dataset:** `wikimedia/wikipedia` (`20231101.en`, `N = 6,407,418`, `d = 768`, `google/embeddinggemma-2`, `Q = 12` held-out queries, `k = 100`, exact FP32 GA102 top-100 ground truth; external benchmark run).
 
-| System | Config | Text Included? | Build (s) | Peak Build RSS (GiB) | Disk (GiB) | Open (ms) | Clean Query RSS (GiB) | Search Param | Mean (ms) | p99 (ms) | `R@10` | `R@100` |
+| System | Config | Text Included? | Build (s) | Peak Build RAM (GiB) | Disk (GiB) | Open (ms) | Clean Query RAM (GiB) | Search Param | Mean (ms) | p99 (ms) | `R@10` | `R@100` |
 | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
 | **`mrl-index`** | **`Pax v2 + Q_init + Int8 512-d (ParallelPread)` + `FSST`** | **Yes (6.41M UTF-8)** | **`121.6`** | **`3.22`** | `3.63` vec / `6.61` total | **`374.7`** | **`0.86`** (`883.8 MiB`) | `np64, sl1024` | **`2.720`** | **`3.442`** | **`0.8250`** | `0.7250` |
 | **`mrl-index`** | **`Pax v2 + Q_init + Int8 512-d (ParallelPread)` + `FSST`** | **Yes (6.41M UTF-8)** | **`121.6`** | **`3.22`** | `3.63` vec / `6.61` total | **`374.7`** | **`0.86`** (`883.8 MiB`) | `np128, sl1024` | `4.811` | `7.184` | **`0.8250`** | `0.7633` |
@@ -39,10 +39,10 @@ Local-first **bitplane-transposed** vector + text retrieval engine in Rust, vert
 
 #### Methodology & Takeaways
 - **Threading & Text Scope:** `kANNolo 0.19.0` (`TusKANNy/kannolo@8757ca3`) was compiled natively (`-C target-cpu=native`, Apple Silicon NEON) and ran `1T` single-query search (`num_threads=1`); `mrl-index` and `FAISS 1.16.0` ran `12T` (with `mrl-index` also decompressing all 100 `FSST` UTF-8 Wikipedia passages per query).
-- **\* / † macOS Physical RSS Caveat:** `FAISS HNSW32` (`19.96 GiB` in-RAM graph) and `kANNolo Rerank(f16)` (`10.38 GiB` in-RAM `nbytes`, `17.5 s` cold open) report lower physical RSS (`10.09 GiB` / `3.40 GiB`) under macOS kernel memory compression and lazy page residency over `Q = 12` queries, whereas `mrl-index` genuinely holds only `0.86 GiB` in RAM (`stage2.bin` stays on NVMe via `ParallelPread`).
+- **\* / † macOS Physical Memory Caveat:** `FAISS HNSW32` (`19.96 GiB` in-RAM graph) and `kANNolo Rerank(f16)` (`10.38 GiB` in-RAM `nbytes`, `17.5 s` cold open) report lower physical resident memory (`10.09 GiB` / `3.40 GiB`) under macOS kernel memory compression and lazy page residency over `Q = 12` queries, whereas `mrl-index` genuinely holds only `0.86 GiB` in RAM (`stage2.bin` stays on NVMe via `ParallelPread`).
 - **IVF Dominance:** `mrl-index` beats every compressed IVF baseline (`FAISS IVF-PQ64`, `FAISS IVF-RaBitQ 1b/4b`, `kANNolo IVF-RaBitQ 1b`) on `R@10` (`0.8250` vs. `0.45–0.81`) while returning full UTF-8 passages in `0.86 GiB` RAM (vs. `2.52 GiB` for `FAISS IVF-RaBitQ4` at `1.8×` slower latency).
-- **Build Time & Build RSS:** Streaming `mrl-index` builds in **`2.0 min`** at **`3.22 GiB` peak RSS** — **`5.0–7.9×` lower build RSS** than every `FAISS` (`16.0–24.3 GiB`) and `kANNolo` (`24.1–25.6 GiB`) config, and **`8.9–34×` faster** than HNSW builds (`18–69 min`).
-- **Honest HNSW Trade-Off:** When the full graph fits in RAM and static read-only vector IDs suffice, `FAISS HNSW32` and `kANNolo HNSW + RaBitQ(4) / Rerank(f16)` achieve sub-millisecond search (`0.22–1.06 ms`, `0.95–0.99 R@10`) at the cost of `18–69 min` builds, `24–26 GiB` build RSS, `3–17.5 s` cold opens, no live inserts, and no text store.
+- **Build Time & Build RAM:** Streaming `mrl-index` builds in **`2.0 min`** at **`3.22 GiB` peak Build RAM** — **`5.0–7.9×` lower Build RAM** than every `FAISS` (`16.0–24.3 GiB`) and `kANNolo` (`24.1–25.6 GiB`) config, and **`8.9–34×` faster** than HNSW builds (`18–69 min`).
+- **Honest HNSW Trade-Off:** When the full graph fits in RAM and static read-only vector IDs suffice, `FAISS HNSW32` and `kANNolo HNSW + RaBitQ(4) / Rerank(f16)` achieve sub-millisecond search (`0.22–1.06 ms`, `0.95–0.99 R@10`) at the cost of `18–69 min` builds, `24–26 GiB` Build RAM, `3–17.5 s` cold opens, no live inserts, and no text store.
 
 ---
 
@@ -74,50 +74,49 @@ Query (f32[768])
 
 ---
 
-## Quick Start (Zero-Config Default Stack)
+## Quick Start (Zero-Config `MrlDatabase`)
 
-`EngineConfig::default()` locks `embed_dims = 768`, `Stage2Bits::Bit8` (`Int8`), `Stage2IoMode::ParallelPread`, `PassageCompression::Fsst`, `shortlist_cand >= 256`, and auto-rank `stage2_dims`.
+`MrlDatabase` wraps the full locked production stack (`Q_init` SVD + IVF + `PaxBlock64` v2 + auto-rank `Int8` Stage-2 `ParallelPread` + `FSST` passages + WAL delta) in one zero-config Rust API—and supports plugging in any custom encoder via `VectorEmbedder` (`EmbedInput::{Text, ImageBytes, AudioPcm, VideoFrame, Custom}`).
 
 ```rust
-use mrl_index::eden::EdenFit;
-use mrl_index::{EngineConfig, LiveIvfIndex, OrthogonalRotation};
+use mrl_index::{MrlDatabase, SearchOpts};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Zero-config production defaults (768-d, Int8 ParallelPread, FSST, auto-rank Stage-2)
-    let mut cfg = EngineConfig::default();
-    cfg.stage2_rerank = true;
-    cfg.shortlist_cand = 1024;
-    cfg.stage2_top_k = 256;
-    cfg.ivf_nlist = Some(1024);
-    cfg.ivf_nprobe = Some(128);
-    cfg.validate()?;
-
-    // 2. Fit mandatory covariance SVD rotation from a Pass-1 sample
-    let (n_sample, dims) = (64, cfg.embed_dims);
-    let sample: Vec<f32> = (0..n_sample * dims)
+    let (n, dims) = (256, 768);
+    let vecs: Vec<f32> = (0..n * dims)
         .map(|i| (((i * 2654435761) % 1000) as f32 / 500.0) - 1.0)
         .collect();
-    let rotation = OrthogonalRotation::fit_svd_from_sample(&sample, n_sample, dims)?;
-    let _stage2_dims = cfg.resolve_stage2_dims(&rotation); // 512 on Gemma-2, 768 on full-rank
+    let texts: Vec<String> = (0..n).map(|i| format!("Doc #{i}: local-first MRL retrieval")).collect();
 
-    // 3. Create live IVF index (rotates inserts & queries automatically, persists rotation.f32)
-    let eden = EdenFit::default_prefix(cfg.eden_seed);
-    let mut index = LiveIvfIndex::create_bootstrap("./my-index", cfg, eden, rotation)?;
-    let doc_emb = &sample[..dims];
-    let _id = index.insert_vector(doc_emb, 0, 0)?;
+    // 1. Build (auto-fits SVD Q_init, EDEN prefix, IVF, auto-rank Int8 Stage-2 & FSST)
+    let mut db = MrlDatabase::build_from_slice("./my-index", &vecs, n, dims, Some(&texts), None)?;
 
-    // 4. Query and inspect top hits (`QueryVectorResult`)
-    let hits = index.query_vector(doc_emb, 128, 1024)?;
-    println!("top_ids={:?} scan_ms={:.3}", &hits.ids[..hits.ids.len().min(5)], hits.scan_ms);
+    // 2. Search with text return & optional temporal/source filters
+    let res = db.search(&vecs[7 * dims..8 * dims], SearchOpts::default())?;
+    println!("top hit: id={} score={:.4} text={:?}", res.hits[0].id, res.hits[0].score, res.hits[0].text);
+
+    // 3. Live WAL insert, soft-delete, compact, and stage-ceiling diagnostics
+    let new_id = db.add(&vecs[..dims], Some("Fresh live doc"), 1000, 0)?;
+    let _diag = db.explain_search(&vecs[..dims], SearchOpts::default(), None)?;
+    db.delete(new_id)?;
+    db.compact()?;
     Ok(())
 }
+```
+
+Run the included Rust examples directly:
+
+```bash
+cargo run --release --example quickstart
+cargo run --release --example streaming_build
+cargo run --release --example custom_embedder
 ```
 
 ### Python Quickstart
 
 ```bash
 pip install maturin numpy
-maturin develop --release --manifest-path python/Cargo.toml
+RUSTFLAGS="-C target-cpu=native" maturin develop --release --manifest-path python/Cargo.toml
 ```
 
 ```python
@@ -130,6 +129,9 @@ texts = [f"Doc #{i}: local-first Matryoshka retrieval" for i in range(512)]
 
 idx = MrlIndex.build("./my_index", vecs, texts=texts)  # auto-fits SVD + Int8 + FSST
 ids, scores, hits = idx.search(vecs[7], k=3)
+diag = idx.explain_search(vecs[7], k=3)                # per-stage µs timings & ceilings
+idx.delete(7)
+idx.compact()
 ```
 
 ### CLI
@@ -173,9 +175,9 @@ All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated; `se
 
 > **Hardware:** `4` vCPU Xeon AVX2 · **`15.6 GiB` RAM (zero swap)** · **Dataset:** `unum-cloud/USearchWiki` (`nomic-embed-text-v1.5`, `N = 61,550,610`, `d = 768`, `Q = 1,000`, `nlist = 16,384`, `nprobe = 64`).
 
-| System | Config | Status | `R@10` | Latency | QPS | Query RAM | Peak Build RSS / Notes |
+| System | Config | Status | `R@10` | Latency | QPS | Query RAM | Peak Build RAM / Notes |
 | :--- | :--- | :---: | ---: | ---: | ---: | ---: | :--- |
-| **`mrl-index`** | **`Pax v2 + Int8 ParallelPread (np64, sl1024→256, 4T)`** | **OK** | **`0.858`** | **`7.79 ms`** | **`128`** | **`~4.0 GiB`** | **`0.62 GiB` peak build RSS** · `TTFQ p50 = 8.0 ms / p99 = 20.1 ms` |
+| **`mrl-index`** | **`Pax v2 + Int8 ParallelPread (np64, sl1024→256, 4T)`** | **OK** | **`0.858`** | **`7.79 ms`** | **`128`** | **`~4.0 GiB`** | **`0.62 GiB` peak Build RAM** · `TTFQ p50 = 8.0 ms / p99 = 20.1 ms` |
 | `mrl-index` | `Pax v2 + Full4Bit (4T)` | **OK** | `0.658` | `20.8 ms` | `48` | `~4.0 GiB` | Superseded by default `Int8` (`+20.0 pts R@10`, `2.7×` faster) |
 | `FAISS 1.16.0` | `IVF-RaBitQ (1b)` (no rerank) | **OK** | `0.6617` | `84.7 ms` (`1T`) / `26.0 ms` (`4T`) | `38.5` (`4T`) | `~6.7 GiB` | No exact rerank fits in 15.6 GiB |
 | `FAISS 1.16.0` | `RefineFlat (f32)` / `HNSW32 (f32)` | **`OOM-B / OOM-L`** | — | — | — | `183–191 GiB` req | Exceeds 15.6 GiB VM by `>11×` |
@@ -205,9 +207,9 @@ All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated; `se
 
 #### 4a. Consumer Laptop — Apple M3 Pro (`12T` / `36.0 GiB` RAM, macOS)
 
-> **Build:** `9.7 min` (`5.66 GiB` peak build RSS) · **Query RSS (`ParallelPread`):** `3.00 GiB`
+> **Build:** `9.7 min` (`5.66 GiB` peak Build RAM) · **Query RAM (`ParallelPread`):** `3.00 GiB`
 
-| Config (`nlist = 8,192`, `sl = 1024`) | Stage-2 I/O | `R@10` | `12T` Mean (ms) | `12T` QPS | Query RSS | Notes |
+| Config (`nlist = 8,192`, `sl = 1024`) | Stage-2 I/O | `R@10` | `12T` Mean (ms) | `12T` QPS | Query RAM | Notes |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
 | **`mrl-index` (`np64`, default)** | **`ParallelPread`** | **`0.9524`** | **`12.43 ms`** | **`80.5`** | **`3.00 GiB`** | `0 GiB` extra Stage-2 RAM |
 | **`mrl-index` (`np128`)** | **`ParallelPread`** | **`0.9575`** | **`14.67 ms`** | **`68.2`** | **`3.00 GiB`** | High-recall disk-backed |
@@ -215,9 +217,9 @@ All results below use **canonical `k-recall@k`** (`truth[:k]`, deduplicated; `se
 
 #### 4b. Zero-Swap Cloud VM — `4` vCPU Xeon AVX2 (`4T` / `15.6 GiB` RAM, Linux)
 
-> **Build:** `9.7 min` (`7.43 GiB` peak build RSS) · **Query RSS (`ParallelPread`):** **`2.40 GiB`**
+> **Build:** `9.7 min` (`7.43 GiB` peak Build RAM) · **Query RAM (`ParallelPread`):** **`2.40 GiB`**
 
-| Config (`nlist = 8,192`, `sl = 1024`) | Stage-2 I/O | `R@10` | Cold Mean (ms) | Steady Mean (ms) | Steady `4T` QPS | Query RSS |
+| Config (`nlist = 8,192`, `sl = 1024`) | Stage-2 I/O | `R@10` | Cold Mean (ms) | Steady Mean (ms) | Steady `4T` QPS | Query RAM |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | **`mrl-index` (`np64`, default)** | **`ParallelPread`** | **`0.9486`** | `8.84 ms` | **`1.64 ms`** | **`609`** | **`2.40 GiB`** |
 | **`mrl-index` (`np128`)** | **`ParallelPread`** | **`0.9559`** | `3.42 ms` | **`2.37 ms`** | **`423`** | **`2.40 GiB`** |

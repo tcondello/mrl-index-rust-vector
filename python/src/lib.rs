@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use half::f16;
 use mrl_index::block::source;
 use mrl_index::builder::{BuildFromFilesOpts, StreamDtype, TextsFormat};
-use mrl_index::db::MrlDatabase;
+use mrl_index::db::{MrlDatabase, SearchOpts};
+use mrl_index::scan::BlockFilter;
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyDict, PyTuple};
 use rayon::prelude::*;
 
 /// Raw extracted float32 or float16 buffer (f16 conversion runs outside the GIL).
@@ -266,12 +267,14 @@ impl PyMrlIndex {
     }
 
     /// Live-append a 2D `(M, D)` batch into the WAL-backed delta buffer (`<10 ms` TTFQ).
-    #[pyo3(signature = (vectors, texts=None))]
+    #[pyo3(signature = (vectors, texts=None, timestamp=0, source_mask=0))]
     fn add(
         &mut self,
         py: Python<'_>,
         vectors: &Bound<'_, PyAny>,
         texts: Option<Vec<String>>,
+        timestamp: u32,
+        source_mask: u32,
     ) -> PyResult<Vec<u64>> {
         let (raw_vecs, m, d) = extract_vectors_2d_raw(vectors)?;
         let expected = self.db.dims();
@@ -301,18 +304,43 @@ impl PyMrlIndex {
             ));
         }
 
+        let src = if source_mask == 0 {
+            source::DOC
+        } else {
+            source_mask
+        };
         let db = &mut self.db;
         let ids: Result<Vec<u64>, String> = py.detach(move || {
             let vecs = raw_vecs.into_f32();
-            db.add_batch(&vecs, m, texts.as_deref(), 0, source::DOC)
+            db.add_batch(&vecs, m, texts.as_deref(), timestamp, src)
                 .map_err(|e| e.to_string())
         });
 
         ids.map_err(PyRuntimeError::new_err)
     }
 
+    /// Soft-delete a vector by corpus ID (durable via WAL tombstone).
+    fn delete(&mut self, id: u64) -> PyResult<bool> {
+        self.db
+            .delete(id)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Compact buffered delta rows into the main IVF slab + Stage-2 store.
+    fn compact<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let db = &mut self.db;
+        let stats = py
+            .detach(move || db.compact().map_err(|e| e.to_string()))
+            .map_err(PyRuntimeError::new_err)?;
+        let d = PyDict::new(py);
+        d.set_item("n_compacted", stats.n_compacted)?;
+        d.set_item("secs", stats.secs)?;
+        Ok(d)
+    }
+
     /// Search with a 1D `(D,)` single query or 2D `(Q, D)` batch query.
-    #[pyo3(signature = (query, k=10, nprobe=64, shortlist=1024))]
+    #[pyo3(signature = (query, k=10, nprobe=64, shortlist=1024, time_lo=None, time_hi=None, source_mask=None))]
+    #[allow(clippy::too_many_arguments)]
     fn search<'py>(
         &self,
         py: Python<'py>,
@@ -320,6 +348,9 @@ impl PyMrlIndex {
         k: usize,
         nprobe: usize,
         shortlist: usize,
+        time_lo: Option<u32>,
+        time_hi: Option<u32>,
+        source_mask: Option<u32>,
     ) -> PyResult<Py<PyAny>> {
         if k == 0 {
             return Err(PyValueError::new_err("k must be >= 1"));
@@ -338,6 +369,11 @@ impl PyMrlIndex {
         // Enforce locked shortlist floor (>= 256) and scale Stage-2 top-k with k.
         let sl = shortlist.max(k).max(256);
         let stage2_k = k.max(256);
+        let filter = BlockFilter {
+            time_lo,
+            time_hi,
+            source_mask,
+        };
         let live = self.db.live();
         let passages = self.db.passages();
 
@@ -348,8 +384,8 @@ impl PyMrlIndex {
                     |qi: usize| -> Result<(Vec<i64>, Vec<f32>, Option<Vec<String>>), String> {
                         let q = &q_data[qi * d..(qi + 1) * d];
                         let res = live
-                            .query_vector_scored(q, nprobe, sl, stage2_k)
-                            .map_err(|e| format!("query_vector_scored failed: {e}"))?;
+                            .query_vector_scored_filtered(q, nprobe, sl, stage2_k, filter)
+                            .map_err(|e| format!("query_vector_scored_filtered failed: {e}"))?;
                         let take_n = res.hits.len().min(k);
                         let mut ids_out = Vec::with_capacity(k);
                         let mut scores_out = Vec::with_capacity(k);
@@ -449,6 +485,83 @@ impl PyMrlIndex {
                 Ok(tup.into_any().unbind())
             }
         }
+    }
+
+    /// Run a diagnostic 1D search exposing per-stage microsecond timings and optional recall ceilings.
+    #[pyo3(signature = (query, k=10, nprobe=64, shortlist=1024, time_lo=None, time_hi=None, source_mask=None, ground_truth=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn explain_search<'py>(
+        &self,
+        py: Python<'py>,
+        query: &Bound<'py, PyAny>,
+        k: usize,
+        nprobe: usize,
+        shortlist: usize,
+        time_lo: Option<u32>,
+        time_hi: Option<u32>,
+        source_mask: Option<u32>,
+        ground_truth: Option<Vec<usize>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if k == 0 {
+            return Err(PyValueError::new_err("k must be >= 1"));
+        }
+        let (raw_q, nq, d, is_1d) = extract_queries_raw(query)?;
+        if !is_1d || nq != 1 {
+            return Err(PyValueError::new_err(
+                "explain_search expects a 1D query vector (D,)",
+            ));
+        }
+        let expected = self.db.dims();
+        if d != expected {
+            return Err(PyValueError::new_err(format!(
+                "query dim {d} does not match index dims {expected}"
+            )));
+        }
+        let opts = SearchOpts {
+            k,
+            nprobe,
+            shortlist: shortlist.max(k).max(256),
+            filter: BlockFilter {
+                time_lo,
+                time_hi,
+                source_mask,
+            },
+        };
+        let db = &self.db;
+        let diag = py
+            .detach(move || {
+                let q = raw_q.into_f32();
+                db.explain_search(&q, opts, ground_truth.as_deref())
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(PyRuntimeError::new_err)?;
+
+        let out = PyDict::new(py);
+        out.set_item("probed_clusters", diag.probed_clusters)?;
+        out.set_item("blocks_scanned", diag.blocks_scanned)?;
+        out.set_item(
+            "vectors_in_probed_clusters",
+            diag.vectors_in_probed_clusters,
+        )?;
+        out.set_item("shortlist_len", diag.shortlist_ids.len())?;
+        out.set_item("rotate_us", diag.rotate_us)?;
+        out.set_item("centroid_us", diag.centroid_us)?;
+        out.set_item("scan_us", diag.scan_us)?;
+        out.set_item("stage2_us", diag.stage2_us)?;
+        out.set_item("total_us", diag.total_us)?;
+        if let Some(c) = diag.ceiling {
+            let cd = PyDict::new(py);
+            cd.set_item("k", c.k)?;
+            cd.set_item("cluster_cov_at_k", c.cluster_cov_at_k)?;
+            cd.set_item("shortlist_cov_at_k", c.shortlist_cov_at_k)?;
+            cd.set_item("recall_at_k", c.recall_at_k)?;
+            cd.set_item("stage2_retention_at_k", c.stage2_retention_at_k)?;
+            cd.set_item("bottleneck", c.bottleneck())?;
+            out.set_item("ceiling", cd)?;
+        } else {
+            out.set_item("ceiling", py.None())?;
+        }
+        Ok(out)
     }
 
     /// Total number of live vectors (base IVF + WAL delta).
