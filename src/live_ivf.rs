@@ -1461,13 +1461,6 @@ impl LiveIvfIndex {
         ivf.cluster_ranges = ranges;
     }
 
-    fn repack_blocks_by_cluster(&mut self) {
-        let mut blocks = std::mem::replace(&mut self.blocks, BlockSlab::empty());
-        Self::repack_blocks_by_cluster_in(blocks.make_owned(), &mut self.ivf);
-        self.blocks = blocks;
-        self.id_to_packed = None;
-    }
-
     /// Snapshot delta rows and read-only IVF routing metadata under a shared read lock
     /// so heavy centroid assignment and `PaxBlock64` encoding can run lock-free off to
     /// the side during background shadow compaction.
@@ -1529,7 +1522,7 @@ impl LiveIvfIndex {
             if let Some(s2) = self.stage2.as_mut() {
                 let bits = s2.meta().bits;
                 let expected_start = s2.meta().n as u64;
-                if let Some(&bad_id) = surviving_indices
+                if let Some(bad_id) = surviving_indices
                     .iter()
                     .map(|&idx| plan.ids[idx])
                     .find(|&id| id < expected_start)
