@@ -13,7 +13,7 @@ An `mrl-index` database is a **self-contained directory** with no external daemo
 | `eden_prefix.json` | UTF-8 JSON | EDEN-prod 4-bit prefix quantizer parameters (prefix mean, seed, bit-depth). | Yes (< 2 KiB) |
 | `blocks.bin` | Contiguous `4,096 B` `PaxBlock64` v2 slabs | Stage-1 bitplane-transposed quantized vectors (`64` vectors per `4 KiB` block = `64 B/vec`). | Yes (`64 B/vec` resident) |
 | `ivf.json` | UTF-8 JSON | IVF centroids (`centroids`, `centroids_mrl`), optional `omeans` coarse cells, `cluster_ranges`, `row_perm` (`packed_slot → corpus_id`), and monotonic `next_id`. | Yes |
-| `stage2.bin` | Binary header (`64 B`) + fixed-stride rows | Auto-rank `Int8` Stage-2 quantized vectors (`4 B f32 scale + stage2_dims × i8` = `516 B/vec` @ 512-d, `772 B/vec` @ 768-d). | **No** (`ParallelPread` / `IoUring` default = `0 GiB` extra RAM) |
+| `stage2.bin` | Binary header (`64 B` v1/v2 or `4,096 B` v3) + fixed-stride rows | Auto-rank `Int8` Stage-2 quantized vectors (`f16 min + f16 scale + stage2_dims × u8` = `516 B/vec` @ 512-d in v2, or `512 B/vec` page-aligned @ 508-d in v3). | **No** (`ParallelPread` / `IoUring` default = `0 GiB` extra RAM) |
 | `delta/delta.wal` | CRC32-framed append-only WAL | Uncompacted live inserts (full-dim rotated `f32`, `timestamp`, `source_mask`) and durable tombstones. | Replayed into in-memory `DeltaBuffer` on `open()` |
 | `passages/` | `passages.bin`, `passages.idx`, `fsst.table`, `manifest.json` | Optional `FSST`-compressed UTF-8 passages/payloads with `O(1)` offset table. | `passages.idx` + `2 KiB` FSST table only (`passages.bin` read via `pread`) |
 
@@ -31,17 +31,18 @@ An `mrl-index` database is a **self-contained directory** with no external daemo
 - Payload: row-major `rows × cols` `f32` matrix $Q$.
 - Version `2` appends `mean_rot: [f32; rows]` (`Q · μ`) after the matrix (retained for compatibility; production IVF routing uses uncentered $Q x$).
 
-### `stage2.bin` (v2)
-- Header (`64 B`, little-endian):
-  - `0..4`: `magic = "STG2"`
-  - `4..8`: `version` (`2` current, `1` legacy)
+### `stage2.bin` (v1, v2 & v3)
+- Header (`64 B` for v1/v2, `4,096 B` zero-padded for v3; little-endian):
+  - `0..4`: `magic = "S2QR"`
+  - `4..8`: `version` (`1` legacy, `2` default, `3` opt-in 4 KiB page-aligned)
   - `8..16`: `n: u64` (corpus-id ordinal count)
   - `16..20`: `dims: u32` (stored Stage-2 dims)
   - `20..24`: `bits: u32` (`2`, `4`, or `8`)
-  - `24..28`: `bytes_per_vec: u32`
+  - `24..28`: `bytes_per_vec: u32` (exact encoded length for v1/v2; power-of-two 4 KiB divisor stride for v3)
   - `28..32`: `quant_mode: u32` (`Full4Bit` / `Residual4Bit` / `Residual2Bit`)
   - `32..36`: `stage2_dims: u32`
-- Rows begin at byte offset `64`, indexed directly by corpus ID `id` at `64 + id * bytes_per_vec`. Tombstoned gaps during sparse compaction are zero-padded so corpus IDs remain 1:1 ordinal-aligned.
+  - `36..40`: `data_offset: u32` (`4096` for v3; omitted / `64` for v1/v2)
+- Rows begin at `data_offset` (`64` in v1/v2, `4096` in v3), indexed directly by corpus ID `id` at `data_offset + id * bytes_per_vec`. In v3, `STAGE2_V3_BIT8_512B_DIMS = 508` packs `4 B (f16 min + f16 scale) + 508 × u8` = exact `512 B/vec` (`8` rows per 4 KiB page, `0.00%` split-page reads). Tombstoned gaps during sparse compaction are zero-padded so corpus IDs remain 1:1 ordinal-aligned.
 
 ### `delta/delta.wal`
 - Header (`16 B`): `magic = "DLT1"`, `version = 1`, `dims: u32`, `reserved = 0`.

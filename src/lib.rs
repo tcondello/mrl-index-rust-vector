@@ -41,7 +41,8 @@ pub use config::{
     Stage2IoMode, StrataDepth,
 };
 pub use db::{
-    DbError, EmbedInput, MrlDatabase, SearchHit, SearchOpts, SearchResult, VectorEmbedder,
+    ConcurrentMrlDatabase, DbError, EmbedInput, MrlDatabase, SearchHit, SearchOpts, SearchResult,
+    VectorEmbedder,
 };
 pub use delta::{DeltaBuffer, DeltaError};
 pub use embed::HashingEmbedder;
@@ -73,4 +74,7 @@ pub use scan::{
     avx2_prefix_fastscan_available, set_force_scalar_prefix_scan, BlockFilter, QueryPlan,
     ScanStats, ScoredHit, Shortlist,
 };
-pub use stage2::{Stage2Bits, Stage2Fp16Store, Stage2Meta, Stage2QuantMode, Stage2Store};
+pub use stage2::{
+    stage2_v3_aligned_stride, Stage2Bits, Stage2Fp16Store, Stage2Meta, Stage2QuantMode,
+    Stage2Store, STAGE2_V3_BIT8_512B_DIMS, STAGE2_V3_HEADER_BYTES, STAGE2_VERSION_V3,
+};

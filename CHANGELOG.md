@@ -6,6 +6,8 @@ All notable changes to `mrl-index` are documented in this file.
 
 ### Added
 - **Unified `MrlDatabase` Facade & `VectorEmbedder` Trait (`src/db.rs`):** Single ergonomic Rust API combining `LiveIvfIndex`, optional `FSST` `PassageStore`, and pluggable modality-agnostic embedders (`EmbedInput::{Text, ImageBytes, AudioPcm, VideoFrame, Custom}`).
+- **Non-Blocking Background Compaction (`ConcurrentMrlDatabase` in `src/db.rs`):** Opt-in `parking_lot::RwLock`-backed concurrent wrapper with a background compaction worker so live `add()` / `add_batch()` / `add_input()` inserts return immediately without blocking on IVF compaction.
+- **4 KiB Page-Aligned Stage-2 `v3` (`src/stage2.rs`):** Opt-in `STAGE2_VERSION_V3 = 3` (`4096`-byte header + power-of-two row stride, e.g., `508-d` `Int8` = exact `512 B/vec`, 8 vecs per 4 KiB page, `0.00%` split-page reads) with full backward compatibility for `v1`/`v2` files.
 - **Stage-Boundary Telemetry (`QueryDiagnostics`, `StageCeiling`, `explain_search`):** Reports probed IVF clusters, blocks scanned, microsecond per-stage timings, `cluster_cov@k`, `shortlist_cov@k`, `recall@k`, `stage2_retention@k`, and bottleneck classification.
 - **Omnidirectional Filtering (`BlockFilter`):** Active block-level `source_mask` and temporal `[time_lo, time_hi]` pruning across `LiveIvfIndex`, `IvfIndex`, `PaxBlock64`, and `RingBuffer`.
 - **Feature-Gated Embedders (`--features embed-gemma`):** `Gemma2Embedder` moved behind an opt-in feature flag (included in `cli`) and implements `VectorEmbedder`.
