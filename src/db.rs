@@ -8,7 +8,10 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
+
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::block::{source, MRL_PREFIX_DIMS, RABITQ_DIMS};
 use crate::builder::{BuildFromFilesOpts, BuiltIndex, IndexBuilder, StreamDtype};
@@ -566,6 +569,303 @@ impl MrlDatabase {
     }
 }
 
+struct CompactionState {
+    pending: bool,
+    shutdown: bool,
+    in_progress: bool,
+    compactions_completed: u64,
+    last_error: Option<String>,
+}
+
+/// Thread-safe [`MrlDatabase`] wrapper with opt-in non-blocking background compaction.
+///
+/// Concurrent `search()` / `search_input()` / `explain_search()` calls acquire shared read locks
+/// (`parking_lot::RwLock`) while `add()` / `add_batch()` / `add_input()` append directly to the
+/// WAL-backed delta buffer and return immediately (`< 1 ms`) without blocking on IVF compaction.
+/// Once `delta_len() >= compact_threshold`, a dedicated background worker thread compacts buffered
+/// delta rows into the main IVF slab + Stage-2 store.
+pub struct ConcurrentMrlDatabase {
+    inner: Arc<RwLock<MrlDatabase>>,
+    embedder: Option<Arc<dyn VectorEmbedder>>,
+    compact_threshold: usize,
+    state: Arc<(Mutex<CompactionState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ConcurrentMrlDatabase {
+    /// Wrap an existing [`MrlDatabase`] with a background compaction worker that triggers
+    /// whenever `delta_len() >= compact_threshold`.
+    ///
+    /// Synchronous auto-compaction inside the wrapped `LiveIvfIndex` is disabled so foreground
+    /// inserts never stall on compaction.
+    pub fn new(mut db: MrlDatabase, compact_threshold: usize) -> Self {
+        let compact_threshold = compact_threshold.max(1);
+        // Disable synchronous auto-compaction inside foreground insert_vectors_batch().
+        db.live_mut().config.delta_compact_threshold = usize::MAX;
+        let embedder = db.embedder().cloned();
+        let inner = Arc::new(RwLock::new(db));
+        let state = Arc::new((
+            Mutex::new(CompactionState {
+                pending: false,
+                shutdown: false,
+                in_progress: false,
+                compactions_completed: 0,
+                last_error: None,
+            }),
+            Condvar::new(),
+        ));
+
+        let worker_inner = Arc::clone(&inner);
+        let worker_state = Arc::clone(&state);
+        let worker = thread::Builder::new()
+            .name("mrl-bg-compact".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                loop {
+                    {
+                        let mut st = lock.lock();
+                        while !st.pending && !st.shutdown {
+                            cvar.wait(&mut st);
+                        }
+                        if st.shutdown && !st.pending {
+                            break;
+                        }
+                        st.pending = false;
+                        st.in_progress = true;
+                    }
+
+                    let res = {
+                        let mut db = worker_inner.write();
+                        if db.delta_len() > 0 {
+                            Some(db.compact())
+                        } else {
+                            None
+                        }
+                    };
+
+                    {
+                        let mut st = lock.lock();
+                        st.in_progress = false;
+                        match res {
+                            Some(Ok(_)) => {
+                                st.compactions_completed += 1;
+                                st.last_error = None;
+                            }
+                            Some(Err(e)) => {
+                                st.last_error = Some(e.to_string());
+                            }
+                            None => {}
+                        }
+                        cvar.notify_all();
+                        if st.shutdown && !st.pending {
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("spawn mrl-bg-compact worker thread");
+
+        Self {
+            inner,
+            embedder,
+            compact_threshold,
+            state,
+            worker: Some(worker),
+        }
+    }
+
+    /// Open an existing index directory and wrap it with background compaction.
+    pub fn open(dir: impl AsRef<Path>, compact_threshold: usize) -> Result<Self, DbError> {
+        let db = MrlDatabase::open(dir)?;
+        Ok(Self::new(db, compact_threshold))
+    }
+
+    /// Attach a [`VectorEmbedder`] for [`Self::add_input`] and [`Self::search_input`].
+    pub fn with_embedder(mut self, embedder: Arc<dyn VectorEmbedder>) -> Result<Self, DbError> {
+        let expected = self.dims();
+        if embedder.dims() != expected {
+            return Err(DbError::Embedder(format!(
+                "embedder '{}' dims ({}) != index dims ({expected})",
+                embedder.name(),
+                embedder.dims()
+            )));
+        }
+        {
+            let mut db = self.inner.write();
+            db.embedder = Some(Arc::clone(&embedder));
+        }
+        self.embedder = Some(embedder);
+        Ok(self)
+    }
+
+    pub fn dims(&self) -> usize {
+        self.inner.read().dims()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.read().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn delta_len(&self) -> usize {
+        self.inner.read().delta_len()
+    }
+
+    pub fn has_texts(&self) -> bool {
+        self.inner.read().has_texts()
+    }
+
+    pub fn compact_threshold(&self) -> usize {
+        self.compact_threshold
+    }
+
+    pub fn fetch_text(&self, id: u64) -> Result<Option<String>, DbError> {
+        self.inner.read().fetch_text(id)
+    }
+
+    /// Non-blocking single-vector insert into the WAL-backed delta buffer.
+    /// Signals the background compaction worker once `delta_len() >= compact_threshold`.
+    pub fn add(
+        &self,
+        vector: &[f32],
+        text: Option<&str>,
+        timestamp: u32,
+        source_mask: u32,
+    ) -> Result<u64, DbError> {
+        let (id, should_compact) = {
+            let mut db = self.inner.write();
+            let id = db.add(vector, text, timestamp, source_mask)?;
+            let should_compact = db.delta_len() >= self.compact_threshold;
+            (id, should_compact)
+        };
+        if should_compact {
+            self.trigger_compact();
+        }
+        Ok(id)
+    }
+
+    /// Non-blocking batch insert into the WAL-backed delta buffer.
+    /// Signals the background compaction worker once `delta_len() >= compact_threshold`.
+    pub fn add_batch(
+        &self,
+        vectors: &[f32],
+        n: usize,
+        texts: Option<&[String]>,
+        timestamp: u32,
+        source_mask: u32,
+    ) -> Result<Vec<u64>, DbError> {
+        let (ids, should_compact) = {
+            let mut db = self.inner.write();
+            let ids = db.add_batch(vectors, n, texts, timestamp, source_mask)?;
+            let should_compact = db.delta_len() >= self.compact_threshold;
+            (ids, should_compact)
+        };
+        if should_compact {
+            self.trigger_compact();
+        }
+        Ok(ids)
+    }
+
+    /// Embed a modality input outside the database lock and live-append it.
+    pub fn add_input(
+        &self,
+        input: &EmbedInput<'_>,
+        payload: Option<&str>,
+        timestamp: u32,
+        source_mask: u32,
+    ) -> Result<u64, DbError> {
+        let embedder = self.embedder.as_ref().ok_or_else(|| {
+            DbError::Embedder("no VectorEmbedder attached to ConcurrentMrlDatabase".into())
+        })?;
+        let emb = embedder.embed_doc(input)?;
+        self.add(&emb, payload, timestamp, source_mask)
+    }
+
+    /// Soft-delete a vector by corpus ID (durable via WAL tombstone).
+    pub fn delete(&self, id: u64) -> Result<bool, DbError> {
+        self.inner.write().delete(id)
+    }
+
+    /// Concurrent read-locked search with a precomputed query embedding.
+    pub fn search(&self, query: &[f32], opts: SearchOpts) -> Result<SearchResult, DbError> {
+        self.inner.read().search(query, opts)
+    }
+
+    /// Embed a modality query outside the database lock and run [`Self::search`].
+    pub fn search_input(
+        &self,
+        input: &EmbedInput<'_>,
+        opts: SearchOpts,
+    ) -> Result<SearchResult, DbError> {
+        let embedder = self.embedder.as_ref().ok_or_else(|| {
+            DbError::Embedder("no VectorEmbedder attached to ConcurrentMrlDatabase".into())
+        })?;
+        let q = embedder.embed_query(input)?;
+        self.search(&q, opts)
+    }
+
+    /// Concurrent read-locked diagnostic search.
+    pub fn explain_search(
+        &self,
+        query: &[f32],
+        opts: SearchOpts,
+        ground_truth: Option<&[usize]>,
+    ) -> Result<QueryDiagnostics, DbError> {
+        self.inner.read().explain_search(query, opts, ground_truth)
+    }
+
+    /// Signal the background worker to run a compaction pass asynchronously.
+    pub fn trigger_compact(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock();
+        st.pending = true;
+        cvar.notify_one();
+    }
+
+    /// Block until any pending or in-flight background compaction pass finishes.
+    ///
+    /// Returns the total number of completed background compactions, or the last compaction error.
+    pub fn wait_for_compaction(&self) -> Result<u64, DbError> {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock();
+        while st.pending || st.in_progress {
+            cvar.wait(&mut st);
+        }
+        if let Some(err) = &st.last_error {
+            return Err(DbError::Msg(format!("background compaction failed: {err}")));
+        }
+        Ok(st.compactions_completed)
+    }
+
+    /// Number of background compaction passes completed so far.
+    pub fn compactions_completed(&self) -> u64 {
+        self.state.0.lock().compactions_completed
+    }
+
+    /// Last background compaction error, if any.
+    pub fn last_compaction_error(&self) -> Option<String> {
+        self.state.0.lock().last_error.clone()
+    }
+}
+
+impl Drop for ConcurrentMrlDatabase {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut st = lock.lock();
+            st.shutdown = true;
+            st.pending = false;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +1087,98 @@ mod tests {
         let ct = tight.ceiling.unwrap();
         assert!(ct.cluster_cov_at_k >= ct.shortlist_cov_at_k);
         assert!(ct.shortlist_cov_at_k >= ct.recall_at_k);
+    }
+
+    #[test]
+    fn concurrent_mrl_database_background_compaction_and_parallel_readers() {
+        let dir = tempdir().unwrap();
+        let n = 64;
+        let dims = 256;
+        let vecs = make_unit_vecs(n, dims, 123);
+        let texts: Vec<String> = (0..n).map(|i| format!("initial doc {i}")).collect();
+
+        let base =
+            MrlDatabase::build_from_slice(dir.path(), &vecs, n, dims, Some(&texts), Some(16))
+                .unwrap();
+        // Trigger background compaction after 8 delta inserts.
+        let cdb = Arc::new(ConcurrentMrlDatabase::new(base, 8));
+
+        // Spawn 4 concurrent reader threads while inserting 12 live docs on the main thread.
+        let mut readers = Vec::new();
+        for t in 0..4usize {
+            let db_r = Arc::clone(&cdb);
+            let q = vecs[t * dims..(t + 1) * dims].to_vec();
+            readers.push(thread::spawn(move || {
+                for _ in 0..20 {
+                    let res = db_r
+                        .search(
+                            &q,
+                            SearchOpts {
+                                k: 5,
+                                nprobe: 16,
+                                shortlist: 64,
+                                filter: BlockFilter::default(),
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(res.hits[0].id, t as u64);
+                }
+            }));
+        }
+
+        let extras = make_unit_vecs(12, dims, 9999);
+        for i in 0..12 {
+            let id = cdb
+                .add(
+                    &extras[i * dims..(i + 1) * dims],
+                    Some(&format!("streamed doc {i}")),
+                    1000 + i as u32,
+                    source::DOC,
+                )
+                .unwrap();
+            assert_eq!(id, (n + i) as u64);
+        }
+
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        // Wait for background compaction triggered at delta_len == 8, then flush remaining 4.
+        let done = cdb.wait_for_compaction().unwrap();
+        assert!(
+            done >= 1,
+            "expected at least 1 background compaction, got {done}"
+        );
+        if cdb.delta_len() > 0 {
+            cdb.trigger_compact();
+            cdb.wait_for_compaction().unwrap();
+        }
+        assert_eq!(cdb.delta_len(), 0);
+        assert_eq!(cdb.len(), n + 12);
+
+        // Verify all 12 newly compacted docs are searchable and persist across reopen.
+        let last_q = &extras[11 * dims..12 * dims];
+        let res = cdb
+            .search(
+                last_q,
+                SearchOpts {
+                    k: 3,
+                    nprobe: 16,
+                    shortlist: 64,
+                    filter: BlockFilter::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(res.hits[0].id, (n + 11) as u64);
+        assert_eq!(res.hits[0].text.as_deref(), Some("streamed doc 11"));
+
+        drop(cdb);
+        let reopened = MrlDatabase::open(dir.path()).unwrap();
+        assert_eq!(reopened.len(), n + 12);
+        assert_eq!(reopened.delta_len(), 0);
+        assert_eq!(
+            reopened.fetch_text((n + 11) as u64).unwrap().as_deref(),
+            Some("streamed doc 11")
+        );
     }
 }

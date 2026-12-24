@@ -23,10 +23,38 @@ use crate::block::MRL_PREFIX_DIMS;
 use crate::config::Stage2IoMode;
 
 pub const STAGE2_MAGIC: u32 = u32::from_le_bytes(*b"S2QR");
+/// On-disk version for 4 KiB page-aligned Stage-2 files (`data_offset = 4096`, power-of-two row stride).
+pub const STAGE2_VERSION_V3: u32 = 3;
 /// On-disk version for residual quant modes (`quant_mode` in header bytes 28..32).
 pub const STAGE2_VERSION: u32 = 2;
 pub const STAGE2_VERSION_LEGACY: u32 = 1;
 pub const STAGE2_HEADER_BYTES: usize = 64;
+/// Header size for `v3` page-aligned Stage-2 files (row 0 begins at byte offset 4096).
+pub const STAGE2_V3_HEADER_BYTES: usize = 4096;
+/// Recommended `Bit8` dimension count for exact `512 B/vec` v3 rows (`4 B` header + `508 × u8` = `512 B`,
+/// fitting 8 vectors per 4 KiB page with `0.00%` split-page reads and zero padding waste).
+pub const STAGE2_V3_BIT8_512B_DIMS: usize = 508;
+
+/// Compute the 4 KiB page-aligned row stride for a `v3` Stage-2 row of `raw_bpv` encoded bytes.
+///
+/// Any `raw_bpv <= 4096` rounds up to a power-of-two in `[64, 4096]` (an exact divisor of 4096),
+/// guaranteeing every row lies inside a single 4 KiB page (`0.00%` split-page reads).
+#[inline]
+pub fn stage2_v3_aligned_stride(raw_bpv: usize) -> usize {
+    if raw_bpv <= 4096 {
+        raw_bpv.next_power_of_two().max(64)
+    } else {
+        raw_bpv.div_ceil(4096) * 4096
+    }
+}
+
+fn default_stage2_data_offset() -> usize {
+    STAGE2_HEADER_BYTES
+}
+
+fn default_stage2_version() -> u32 {
+    STAGE2_VERSION
+}
 
 /// Which dimensions Stage-2 quantizes (full 768 vs residual tail only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -174,13 +202,21 @@ pub struct Stage2Meta {
     pub n: usize,
     /// Encoded/scored dimensions (equals `stage2_dims`; may be `< embed_dims` when truncated).
     pub dims: usize,
-    /// Explicit Stage-2 dimensions persisted in v2 header bytes `32..36` (same as `dims`).
+    /// Explicit Stage-2 dimensions persisted in v2/v3 header bytes `32..36` (same as `dims`).
     /// Legacy v1 headers (`Full4Bit + Bit4`) omit bytes `28..36` and infer `stage2_dims = dims`.
     #[serde(default)]
     pub stage2_dims: usize,
     pub bits: Stage2Bits,
     pub quant_mode: Stage2QuantMode,
+    /// On-disk row stride in bytes (equals encoded byte length for v1/v2, or power-of-two
+    /// 4 KiB-aligned stride for v3).
     pub bytes_per_vec: usize,
+    /// Byte offset where row 0 begins (`64` for v1/v2, `4096` for v3).
+    #[serde(default = "default_stage2_data_offset")]
+    pub data_offset: usize,
+    /// On-disk format version (`1`, `2`, or `3`).
+    #[serde(default = "default_stage2_version")]
+    pub version: u32,
     /// Always corpus-row major for bench remapped ids.
     pub ordering: String,
 }
@@ -196,6 +232,11 @@ impl Stage2Meta {
         quant_mode: Stage2QuantMode,
         bits: Stage2Bits,
     ) -> Self {
+        let version = if quant_mode.residual_encoding() || bits != Stage2Bits::Bit4 {
+            STAGE2_VERSION
+        } else {
+            STAGE2_VERSION_LEGACY
+        };
         Self {
             n,
             dims,
@@ -203,20 +244,45 @@ impl Stage2Meta {
             bits,
             quant_mode,
             bytes_per_vec: quant_mode.bytes_per_vec(dims, bits),
+            data_offset: STAGE2_HEADER_BYTES,
+            version,
             ordering: "corpus_row".into(),
         }
     }
 
-    pub fn for_bits(n: usize, dims: usize, bits: Stage2Bits) -> Self {
+    /// Metadata for a 4 KiB page-aligned `v3` Stage-2 file (`data_offset = 4096`,
+    /// power-of-two row stride dividing 4096 with `0.00%` split-page reads).
+    pub fn for_v3_aligned(
+        n: usize,
+        dims: usize,
+        quant_mode: Stage2QuantMode,
+        bits: Stage2Bits,
+    ) -> Self {
+        let raw_bpv = quant_mode.bytes_per_vec(dims, bits);
         Self {
             n,
             dims,
             stage2_dims: dims,
             bits,
-            quant_mode: Stage2QuantMode::Full4Bit,
-            bytes_per_vec: bits.bytes_per_vec(dims),
+            quant_mode,
+            bytes_per_vec: stage2_v3_aligned_stride(raw_bpv),
+            data_offset: STAGE2_V3_HEADER_BYTES,
+            version: STAGE2_VERSION_V3,
             ordering: "corpus_row".into(),
         }
+    }
+
+    /// Returns `true` when row 0 starts on a 4 KiB page boundary and no row crosses a 4 KiB page.
+    #[inline]
+    pub fn is_page_aligned(&self) -> bool {
+        self.data_offset.is_multiple_of(4096)
+            && self.bytes_per_vec > 0
+            && (4096usize.is_multiple_of(self.bytes_per_vec)
+                || self.bytes_per_vec.is_multiple_of(4096))
+    }
+
+    pub fn for_bits(n: usize, dims: usize, bits: Stage2Bits) -> Self {
+        Self::for_quant_mode_bits(n, dims, Stage2QuantMode::Full4Bit, bits)
     }
 }
 
@@ -286,6 +352,40 @@ impl Stage2Writer {
         })
     }
 
+    /// Create a new 4 KiB page-aligned `v3` Stage-2 file at `path` (`data_offset = 4096`,
+    /// power-of-two row stride dividing 4096 so zero rows cross a 4 KiB page boundary).
+    pub fn create_v3_aligned(
+        path: impl AsRef<Path>,
+        total_n: usize,
+        stage2_dims: usize,
+        quant_mode: Stage2QuantMode,
+        bits: Stage2Bits,
+    ) -> std::io::Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let meta = Stage2Meta::for_v3_aligned(total_n, stage2_dims, quant_mode, bits);
+        let file = File::create(path)?;
+        let mut writer = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
+        let mut header = vec![0u8; STAGE2_V3_HEADER_BYTES];
+        header[0..4].copy_from_slice(&STAGE2_MAGIC.to_le_bytes());
+        header[4..8].copy_from_slice(&STAGE2_VERSION_V3.to_le_bytes());
+        header[8..16].copy_from_slice(&(total_n as u64).to_le_bytes());
+        header[16..20].copy_from_slice(&(stage2_dims as u32).to_le_bytes());
+        header[20..24].copy_from_slice(&(bits.as_u8() as u32).to_le_bytes());
+        header[24..28].copy_from_slice(&(meta.bytes_per_vec as u32).to_le_bytes());
+        header[28..32].copy_from_slice(&quant_mode.as_u32().to_le_bytes());
+        header[32..36].copy_from_slice(&(stage2_dims as u32).to_le_bytes());
+        header[36..40].copy_from_slice(&(STAGE2_V3_HEADER_BYTES as u32).to_le_bytes());
+        writer.write_all(&header)?;
+        Ok(Self {
+            writer,
+            meta,
+            written: 0,
+        })
+    }
+
     pub fn meta(&self) -> &Stage2Meta {
         &self.meta
     }
@@ -302,6 +402,7 @@ impl Stage2Writer {
         let bpv = self.meta.bytes_per_vec;
         let qm = self.meta.quant_mode;
         let bits = self.meta.bits;
+        let raw_bpv = qm.bytes_per_vec(dims, bits);
         assert!(
             full_dims >= dims,
             "full_dims ({full_dims}) < stage2_dims ({dims})"
@@ -313,7 +414,7 @@ impl Stage2Writer {
             .enumerate()
             .for_each(|(i, dst)| {
                 let row = &rows_f32[i * full_dims..i * full_dims + dims];
-                encode_row(row, qm, bits, dims, dst);
+                encode_row(row, qm, bits, dims, &mut dst[..raw_bpv]);
             });
         self.writer.write_all(&encoded)?;
         self.written += n_rows;
@@ -503,6 +604,58 @@ impl Stage2Store {
         Self::open(path)
     }
 
+    /// Build a 4 KiB page-aligned `v3` Stage-2 file (`data_offset = 4096`, power-of-two row stride
+    /// dividing 4096, `0.00%` split-page reads).
+    ///
+    /// For zero-waste `512 B/vec` (`8` vectors per 4 KiB page) with `Bit8`, pass
+    /// `dims = STAGE2_V3_BIT8_512B_DIMS` (`508`).
+    pub fn build_from_f32_v3_aligned<'a, F>(
+        path: impl AsRef<Path>,
+        rows: F,
+        n: usize,
+        dims: usize,
+        quant_mode: Stage2QuantMode,
+        bits: Stage2Bits,
+    ) -> std::io::Result<Self>
+    where
+        F: Fn(usize) -> &'a [f32],
+    {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let meta = Stage2Meta::for_v3_aligned(n, dims, quant_mode, bits);
+        let raw_bpv = quant_mode.bytes_per_vec(dims, bits);
+        let mut file = File::create(path)?;
+        let mut header = vec![0u8; STAGE2_V3_HEADER_BYTES];
+        header[0..4].copy_from_slice(&STAGE2_MAGIC.to_le_bytes());
+        header[4..8].copy_from_slice(&STAGE2_VERSION_V3.to_le_bytes());
+        header[8..16].copy_from_slice(&(n as u64).to_le_bytes());
+        header[16..20].copy_from_slice(&(dims as u32).to_le_bytes());
+        header[20..24].copy_from_slice(&(bits.as_u8() as u32).to_le_bytes());
+        header[24..28].copy_from_slice(&(meta.bytes_per_vec as u32).to_le_bytes());
+        header[28..32].copy_from_slice(&quant_mode.as_u32().to_le_bytes());
+        header[32..36].copy_from_slice(&(dims as u32).to_le_bytes());
+        header[36..40].copy_from_slice(&(STAGE2_V3_HEADER_BYTES as u32).to_le_bytes());
+        file.write_all(&header)?;
+
+        let mut buf = vec![0u8; meta.bytes_per_vec];
+        for i in 0..n {
+            buf[raw_bpv..].fill(0);
+            encode_row(
+                &rows(i)[..dims],
+                quant_mode,
+                bits,
+                dims,
+                &mut buf[..raw_bpv],
+            );
+            file.write_all(&buf)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        Self::open(path)
+    }
+
     /// Open with default [`Stage2IoMode::Auto`] and 2 GiB Auto budget.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         Self::open_with_mode(path, Stage2IoMode::Auto, 2 * 1024 * 1024 * 1024)
@@ -657,7 +810,7 @@ impl Stage2Store {
 
     #[inline]
     fn row_offset(&self, row: usize) -> u64 {
-        (STAGE2_HEADER_BYTES + row * self.meta.bytes_per_vec) as u64
+        (self.meta.data_offset + row * self.meta.bytes_per_vec) as u64
     }
 
     /// Asymmetric IP: fp32 query × quantized corpus row.
@@ -668,7 +821,7 @@ impl Stage2Store {
         debug_assert!(row < self.meta.n);
         match &self.backing {
             Stage2Backing::Mmap(mmap) => {
-                let start = STAGE2_HEADER_BYTES + row * self.meta.bytes_per_vec;
+                let start = self.meta.data_offset + row * self.meta.bytes_per_vec;
                 self.score_bytes(query, &mmap[start..start + self.meta.bytes_per_vec], 0.0)
             }
             Stage2Backing::File(file) => {
@@ -695,17 +848,26 @@ impl Stage2Store {
         let dims = self.meta.dims;
         let quant_mode = self.meta.quant_mode;
         let bpv = self.meta.bytes_per_vec;
+        let raw_bpv = quant_mode.bytes_per_vec(dims, bits);
+        let data_offset = self.meta.data_offset as u64;
         let mode = self.io_mode;
-        let start_off = STAGE2_HEADER_BYTES as u64 + (self.meta.n as u64) * (bpv as u64);
+        let start_off = data_offset + (self.meta.n as u64) * (bpv as u64);
         let new_n = self.meta.n + n;
-        let new_end = STAGE2_HEADER_BYTES as u64 + (new_n as u64) * (bpv as u64);
-        // Seek explicitly to `64 + meta.n * bpv` (never `O_APPEND`) so orphaned trailing bytes
-        // from an interrupted prior append are overwritten instead of shifting row offsets.
+        let new_end = data_offset + (new_n as u64) * (bpv as u64);
+        // Seek explicitly to `data_offset + meta.n * bpv` (never `O_APPEND`) so orphaned trailing
+        // bytes from an interrupted prior append are overwritten instead of shifting row offsets.
         let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
         file.seek(std::io::SeekFrom::Start(start_off))?;
         let mut buf = vec![0u8; bpv];
         for i in 0..n {
-            encode_row(&rows(i)[..dims], quant_mode, bits, dims, &mut buf);
+            buf[raw_bpv..].fill(0);
+            encode_row(
+                &rows(i)[..dims],
+                quant_mode,
+                bits,
+                dims,
+                &mut buf[..raw_bpv],
+            );
             file.write_all(&buf)?;
         }
         file.set_len(new_end)?;
@@ -746,13 +908,14 @@ impl Stage2Store {
         };
         let qsum: f32 = q_eff.iter().copied().sum();
         let bpv = self.meta.bytes_per_vec;
+        let data_offset = self.meta.data_offset;
         let n = self.meta.n;
         let mode = self.meta.quant_mode;
         let bits = self.meta.bits;
 
         let scored = match &self.backing {
             Stage2Backing::Mmap(mmap) => {
-                score_mmap_monomorphic(mmap, pairs, n, bpv, q_eff, qsum, mode, bits)
+                score_mmap_monomorphic(mmap, pairs, n, data_offset, bpv, q_eff, qsum, mode, bits)
             }
             Stage2Backing::File(file) => {
                 let mut order: Vec<(usize, f32)> =
@@ -770,7 +933,7 @@ impl Stage2Store {
                         return scored;
                     }
                 }
-                score_pread_monomorphic(file, &order, bpv, q_eff, qsum, mode, bits)
+                score_pread_monomorphic(file, &order, data_offset, bpv, q_eff, qsum, mode, bits)
             }
         };
         let mut scored = scored;
@@ -1107,7 +1270,8 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
         ));
     }
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
-    if version != STAGE2_VERSION && version != STAGE2_VERSION_LEGACY {
+    if version != STAGE2_VERSION && version != STAGE2_VERSION_LEGACY && version != STAGE2_VERSION_V3
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("unsupported stage2 version {version}"),
@@ -1140,7 +1304,19 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
     } else {
         dims
     };
-    let expected_bpv = quant_mode.bytes_per_vec(dims, bits);
+    let raw_expected_bpv = quant_mode.bytes_per_vec(dims, bits);
+    let (data_offset, expected_bpv) = if version == STAGE2_VERSION_V3 {
+        let off = u32::from_le_bytes(header[36..40].try_into().unwrap()) as usize;
+        if off < STAGE2_V3_HEADER_BYTES || !off.is_multiple_of(4096) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("bad stage2 v3 data_offset {off} (must be >= 4096 and 4 KiB-aligned)"),
+            ));
+        }
+        (off, stage2_v3_aligned_stride(raw_expected_bpv))
+    } else {
+        (STAGE2_HEADER_BYTES, raw_expected_bpv)
+    };
     if bytes_per_vec != expected_bpv {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1149,7 +1325,7 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
             ),
         ));
     }
-    let expected = STAGE2_HEADER_BYTES as u64 + n as u64 * bytes_per_vec as u64;
+    let expected = data_offset as u64 + n as u64 * bytes_per_vec as u64;
     if file_bytes < expected {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1163,6 +1339,8 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
         bits,
         quant_mode,
         bytes_per_vec,
+        data_offset,
+        version,
         ordering: "corpus_row".into(),
     })
 }
@@ -1300,6 +1478,7 @@ fn score_mmap_monomorphic(
     mmap: &[u8],
     pairs: &[(usize, f32)],
     n: usize,
+    data_offset: usize,
     bpv: usize,
     q_eff: &[f32],
     qsum: f32,
@@ -1311,7 +1490,7 @@ fn score_mmap_monomorphic(
             .par_iter()
             .filter(|&&(id, _)| id < n)
             .map(|&(id, _)| {
-                let start = STAGE2_HEADER_BYTES + id * bpv;
+                let start = data_offset + id * bpv;
                 let bytes = &mmap[start..start + bpv];
                 let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
                 let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
@@ -1327,7 +1506,7 @@ fn score_mmap_monomorphic(
                 .par_iter()
                 .filter(|&&(id, _)| id < n)
                 .map(|&(id, _)| {
-                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let start = data_offset + id * bpv;
                     let bytes = &mmap[start..start + bpv];
                     let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
                     (
@@ -1343,7 +1522,7 @@ fn score_mmap_monomorphic(
                 .par_iter()
                 .filter(|&&(id, _)| id < n)
                 .map(|&(id, _)| {
-                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let start = data_offset + id * bpv;
                     let bytes = &mmap[start..start + bpv];
                     let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
                     (
@@ -1358,7 +1537,7 @@ fn score_mmap_monomorphic(
             .par_iter()
             .filter(|&&(id, _)| id < n)
             .map(|&(id, prefix_ip)| {
-                let start = STAGE2_HEADER_BYTES + id * bpv;
+                let start = data_offset + id * bpv;
                 let bytes = &mmap[start..start + bpv];
                 let min_val = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
                 let scale = f16::from_le_bytes([bytes[2], bytes[3]]).to_f32();
@@ -1374,7 +1553,7 @@ fn score_mmap_monomorphic(
                 .par_iter()
                 .filter(|&&(id, _)| id < n)
                 .map(|&(id, prefix_ip)| {
-                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let start = data_offset + id * bpv;
                     let bytes = &mmap[start..start + bpv];
                     let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
                     (
@@ -1390,7 +1569,7 @@ fn score_mmap_monomorphic(
                 .par_iter()
                 .filter(|&&(id, _)| id < n)
                 .map(|&(id, prefix_ip)| {
-                    let start = STAGE2_HEADER_BYTES + id * bpv;
+                    let start = data_offset + id * bpv;
                     let bytes = &mmap[start..start + bpv];
                     let scale = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
                     (
@@ -1407,6 +1586,7 @@ fn score_mmap_monomorphic(
 fn score_pread_monomorphic(
     file: &File,
     order: &[(usize, f32)],
+    data_offset: usize,
     bpv: usize,
     q_eff: &[f32],
     qsum: f32,
@@ -1420,7 +1600,7 @@ fn score_pread_monomorphic(
             .map_init(
                 || vec![0u8; bpv],
                 |buf, &(id, _)| {
-                    file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                    file.read_exact_at(buf, (data_offset + id * bpv) as u64)
                         .expect("stage2 parallel pread");
                     let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
                     let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
@@ -1438,7 +1618,7 @@ fn score_pread_monomorphic(
                 .map_init(
                     || vec![0u8; bpv],
                     |buf, &(id, _)| {
-                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                        file.read_exact_at(buf, (data_offset + id * bpv) as u64)
                             .expect("stage2 parallel pread");
                         let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
                         (
@@ -1456,7 +1636,7 @@ fn score_pread_monomorphic(
                 .map_init(
                     || vec![0u8; bpv],
                     |buf, &(id, _)| {
-                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                        file.read_exact_at(buf, (data_offset + id * bpv) as u64)
                             .expect("stage2 parallel pread");
                         let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
                         (
@@ -1473,7 +1653,7 @@ fn score_pread_monomorphic(
             .map_init(
                 || vec![0u8; bpv],
                 |buf, &(id, prefix_ip)| {
-                    file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                    file.read_exact_at(buf, (data_offset + id * bpv) as u64)
                         .expect("stage2 parallel pread");
                     let min_val = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
                     let scale = f16::from_le_bytes([buf[2], buf[3]]).to_f32();
@@ -1491,7 +1671,7 @@ fn score_pread_monomorphic(
                 .map_init(
                     || vec![0u8; bpv],
                     |buf, &(id, prefix_ip)| {
-                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                        file.read_exact_at(buf, (data_offset + id * bpv) as u64)
                             .expect("stage2 parallel pread");
                         let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
                         (
@@ -1509,7 +1689,7 @@ fn score_pread_monomorphic(
                 .map_init(
                     || vec![0u8; bpv],
                     |buf, &(id, prefix_ip)| {
-                        file.read_exact_at(buf, (STAGE2_HEADER_BYTES + id * bpv) as u64)
+                        file.read_exact_at(buf, (data_offset + id * bpv) as u64)
                             .expect("stage2 parallel pread");
                         let scale = f16::from_le_bytes([buf[0], buf[1]]).to_f32();
                         (
@@ -2122,5 +2302,101 @@ mod tests {
                 top[0].1
             );
         }
+    }
+
+    #[test]
+    fn stage2_v3_page_aligned_zero_split_reads_and_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_builder = dir.path().join("s2_v3_build.bin");
+        let path_writer = dir.path().join("s2_v3_writer.bin");
+        let n = 40;
+        let dims = STAGE2_V3_BIT8_512B_DIMS; // 508 dims + 4B header = exact 512 B/vec (8 per 4 KiB page)
+        let rows: Vec<Vec<f32>> = (0..n + 8)
+            .map(|i| {
+                let mut v = unit_vec(i);
+                v.truncate(dims);
+                let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+                for x in &mut v {
+                    *x /= norm;
+                }
+                v
+            })
+            .collect();
+
+        // Build via Stage2Store::build_from_f32_v3_aligned
+        let store = Stage2Store::build_from_f32_v3_aligned(
+            &path_builder,
+            |i| rows[i].as_slice(),
+            n,
+            dims,
+            Stage2QuantMode::Full4Bit,
+            Stage2Bits::Bit8,
+        )
+        .unwrap();
+        assert_eq!(store.meta().version, STAGE2_VERSION_V3);
+        assert_eq!(store.meta().data_offset, STAGE2_V3_HEADER_BYTES);
+        assert_eq!(store.meta().bytes_per_vec, 512);
+        assert!(store.meta().is_page_aligned());
+
+        // Verify zero rows cross a 4 KiB page boundary.
+        for r in 0..n {
+            let start = store.row_offset(r);
+            let end = start + store.meta().bytes_per_vec as u64 - 1;
+            assert_eq!(start / 4096, end / 4096, "row {r} crossed 4 KiB page");
+        }
+
+        // Build identical file via streaming Stage2Writer::create_v3_aligned
+        let mut flat = Vec::with_capacity(n * dims);
+        for row in &rows[..n] {
+            flat.extend_from_slice(row);
+        }
+        let mut writer = Stage2Writer::create_v3_aligned(
+            &path_writer,
+            n,
+            dims,
+            Stage2QuantMode::Full4Bit,
+            Stage2Bits::Bit8,
+        )
+        .unwrap();
+        writer.write_batch(&flat, n, dims).unwrap();
+        let wmeta = writer.finish().unwrap();
+        assert_eq!(wmeta.version, STAGE2_VERSION_V3);
+        assert_eq!(wmeta.bytes_per_vec, 512);
+        assert_eq!(
+            std::fs::read(&path_builder).unwrap(),
+            std::fs::read(&path_writer).unwrap(),
+            "Stage2Store and Stage2Writer v3 outputs must be byte-identical"
+        );
+
+        // Verify Mmap vs ParallelPread bit-exact parity
+        let s_mmap = Stage2Store::open_with_mode(&path_builder, Stage2IoMode::Mmap, 0).unwrap();
+        let s_pread =
+            Stage2Store::open_with_mode(&path_builder, Stage2IoMode::ParallelPread, 0).unwrap();
+        let ids: Vec<usize> = (0..n).collect();
+        let q = &rows[7];
+        let r_mmap = s_mmap.rerank_top_k(q, &ids, 10);
+        let r_pread = s_pread.rerank_top_k(q, &ids, 10);
+        assert_eq!(r_mmap[0].0, 7);
+        assert!((r_mmap[0].1 - 1.0).abs() < 0.02);
+        assert_eq!(r_mmap.len(), r_pread.len());
+        for (a, b) in r_mmap.iter().zip(&r_pread) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.to_bits(), b.1.to_bits());
+        }
+
+        // Verify append_rows preserves 4 KiB alignment and exact scoring
+        let mut s_mut =
+            Stage2Store::open_with_mode(&path_builder, Stage2IoMode::ParallelPread, 0).unwrap();
+        s_mut
+            .append_rows(|i| rows[n + i].as_slice(), 8, Stage2Bits::Bit8)
+            .unwrap();
+        assert_eq!(s_mut.meta().n, n + 8);
+        assert_eq!(
+            std::fs::metadata(&path_builder).unwrap().len(),
+            STAGE2_V3_HEADER_BYTES as u64 + ((n + 8) * 512) as u64
+        );
+        let top_new = s_mut.rerank_top_k(&rows[n + 5], &(0..n + 8).collect::<Vec<_>>(), 1);
+        assert_eq!(top_new[0].0, n + 5);
+        assert!((top_new[0].1 - 1.0).abs() < 0.02);
     }
 }
