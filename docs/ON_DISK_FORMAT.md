@@ -11,9 +11,10 @@ An `mrl-index` database is a **self-contained directory** with no external daemo
 | `config.json` | UTF-8 JSON | Persisted `EngineConfig` (`embed_dims`, `ivf_nlist`, `stage2_*`, `passage_compression`, `wal_sync_all`). | Parsed once on `open()` |
 | `rotation.f32` + `rotation.json` | Little-endian binary + JSON | Mandatory orthogonal SVD matrix $Q \in O(d)$ (`rotation.f32` v1/v2) + singular-value metadata & `recommended_stage2_dims`. | Yes (`d × d × 4 B`, ~2.25 MiB @ 768-d) |
 | `eden_prefix.json` | UTF-8 JSON | EDEN-prod 4-bit prefix quantizer parameters (prefix mean, seed, bit-depth). | Yes (< 2 KiB) |
-| `blocks.bin` | Contiguous `4,096 B` `PaxBlock64` v2 slabs | Stage-1 bitplane-transposed quantized vectors (`64` vectors per `4 KiB` block = `64 B/vec`). | Yes (`64 B/vec` resident) |
-| `ivf.json` | UTF-8 JSON | IVF centroids (`centroids`, `centroids_mrl`), optional `omeans` coarse cells, `cluster_ranges`, `row_perm` (`packed_slot → corpus_id`), and monotonic `next_id`. | Yes |
+| `blocks.bin` | Contiguous `4,096 B` `PaxBlock64` v2 slabs | Stage-1 bitplane-transposed quantized vectors (`64` vectors per `4 KiB` block = `64 B/vec`). | Yes (`MAP_PRIVATE` `mmap`, `64 B/vec`) |
+| `ivf.bin` *(or legacy `ivf.json`)* | Binary `IVF1` + CRC32 (JSON fallback) | IVF centroids (`centroids`, `centroids_mrl`), optional `omeans` coarse cells, `cluster_ranges`, `row_perm` (`packed_slot → corpus_id`), and monotonic `next_id`. | Yes |
 | `stage2.bin` | Binary header (`64 B` v1/v2 or `4,096 B` v3) + fixed-stride rows | Auto-rank `Int8` Stage-2 quantized vectors (`f16 min + f16 scale + stage2_dims × u8` = `516 B/vec` @ 512-d in v2, or `512 B/vec` page-aligned @ 508-d in v3). | **No** (`ParallelPread` / `IoUring` default = `0 GiB` extra RAM) |
+| `metadata.bin` *(optional)* | Binary Roaring-bitmap index + CRC32 | Physical-slot-aligned Roaring bitmaps for categorical fields + opt-in sorted numeric range columns (`FilterExpr`). | Only when present |
 | `delta/delta.wal` | CRC32-framed append-only WAL | Uncompacted live inserts (full-dim rotated `f32`, `timestamp`, `source_mask`) and durable tombstones. | Replayed into in-memory `DeltaBuffer` on `open()` |
 | `passages/` | `passages.bin`, `passages.idx`, `fsst.table`, `manifest.json` | Optional `FSST`-compressed UTF-8 passages/payloads with `O(1)` offset table. | `passages.idx` + `2 KiB` FSST table only (`passages.bin` read via `pread`) |
 
@@ -22,9 +23,14 @@ An `mrl-index` database is a **self-contained directory** with no external daemo
 ## 2. Binary File Headers
 
 ### `blocks.bin` (`PaxBlock64` v2 — `4,096 B` aligned)
-- Sequence of `4,096`-byte `#[repr(C, align(64))]` `PaxBlock64` structs (`64` vectors per block).
-- Each block header stores `magic`, `version`, `crc32`, `tombstone_mask: u64`, `min_timestamp: u32`, `max_timestamp: u32`, `source_mask: u32`, and `coarse_cluster_id: u16`.
+- Sequence of `4,096`-byte `#[repr(C, align(64))]` `PaxBlock64` structs (`64` vectors per block), loaded via `MAP_PRIVATE` `mmap`.
+- Each 64-byte `BlockHeader` stores `min_timestamp: u32`, `max_timestamp: u32`, `source_mask: u32` (`SLACK`/`EMAIL`/`CODE`/`DOC`/`IMAGE`/`AUDIO`/`VIDEO`), `coarse_cluster_id: u16`, `block_flags: u16` (carries the v2 layout flag), `tombstone_mask: u64`, `crc32c: u32`, and `36 B` reserved padding.
 - Payload stores pre-packed 4-bit EDEN-prod prefix nibbles (`0..64`), 1-bit RaBitQ mid-band (`64..192`), and folded 1-bit tail (`192..D`) for AVX2/NEON FastScan.
+
+### `ivf.bin` (Default `IVF1` Binary Sidecar; `ivf.json` Legacy Fallback)
+- Header: `magic = "IVF1"`, format version, CRC32 checksum, and validated section lengths before allocation.
+- Payload: raw little-endian `f32` `centroids` / `centroids_mrl`, optional `omeans` coarse cells + CSR member table, `cluster_ranges`, `row_perm: [u32]`, and monotonic `next_id: u64`.
+- `load_ivf_index` prefers `ivf.bin` and falls back to `ivf.json` when opening older indexes, applying identical cross-file shape validation (`centroids`, `omeans`, `cluster_ranges`, `row_perm` vs. `blocks.bin`) to both.
 
 ### `rotation.f32` (v1 & v2)
 - Header (`16 B`): `magic = "ROT1"` (`u32`), `version` (`1` or `2`), `rows: u32`, `cols: u32`.
